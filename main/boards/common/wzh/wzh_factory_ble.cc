@@ -18,6 +18,7 @@
 #include <cJSON.h>
 #include <esp_attr.h>
 #include <esp_bt.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_partition.h>
@@ -60,6 +61,7 @@ constexpr size_t kFrameOverhead = 4 + 16;
 constexpr size_t kMaxFrame = kMaxPayload + kFrameOverhead;
 constexpr unsigned kInvalidConn = BLE_HS_CONN_HANDLE_NONE;
 constexpr std::string_view kOk = R"({"ok":true})";
+constexpr uint32_t kInternalRam = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 
 constexpr ble_uuid128_t MakeUuid(uint8_t low) {
     return BLE_UUID128_INIT(0xa1, 0x77, 0x23, 0x19, 0xde, 0xa6, 0x62, 0x8f, 0x41, 0x4a,
@@ -78,6 +80,25 @@ std::atomic<bool> running{false};
 
 constexpr uint32_t kFactoryExit = 0x57424c45;
 RTC_NOINIT_ATTR uint32_t factory_exit;
+
+struct FactoryPartitionGuard {
+    ~FactoryPartitionGuard() {
+        const auto result = nvs_flash_deinit_partition(kPartition);
+        if (result != ESP_OK)
+            ESP_LOGW(kTag, "Cannot release factory NVS: %s", esp_err_to_name(result));
+    }
+};
+
+void LogFactoryMemory(const char* phase) {
+    ESP_LOGI(kTag,
+             "%s memory: internal_free=%zu internal_min=%zu internal_largest=%zu "
+             "psram_free=%zu main_stack_min_free=%u",
+             phase, heap_caps_get_free_size(kInternalRam),
+             heap_caps_get_minimum_free_size(kInternalRam),
+             heap_caps_get_largest_free_block(kInternalRam),
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+}
 
 enum Op : uint8_t {
     kStatus = 1,
@@ -771,6 +792,7 @@ void Session::Run() {
     if (started) {
         ESP_LOGI(kTag, "Factory BLE ready for commissioning, supported audio storage=%s",
                  audio_ready_ ? "yes" : "no");
+        LogFactoryMemory("factory start");
         while (!Expired() && !radio_failed_.load() && finish_deadline_ == 0) {
             Request request;
             if (ReadRequest(request))
@@ -789,6 +811,7 @@ void Session::Run() {
             while (true)
                 vTaskDelay(pdMS_TO_TICKS(1000));
         }
+        LogFactoryMemory("factory exit");
         factory_exit = kFactoryExit;
         esp_restart();
     }
@@ -814,6 +837,7 @@ void TryFactorySession() {
         std::all_of(header.begin(), header.end(), [](uint8_t value) { return value == 0xff; }) ||
         nvs_flash_init_partition(kPartition) != ESP_OK)
         return;
+    FactoryPartitionGuard factory_partition;
 
     nvs_handle_t settings = 0;
     if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &settings) != ESP_OK)
@@ -851,9 +875,13 @@ void RunFactoryBle() {
     TryFactorySession();
 #if !CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
     // The ordinary product session never starts the factory controller.
+    const size_t before = heap_caps_get_free_size(kInternalRam);
     const esp_err_t released = esp_bt_mem_release(ESP_BT_MODE_BLE);
     if (released != ESP_OK)
         ESP_LOGW(kTag, "Cannot release idle BLE memory: %s", esp_err_to_name(released));
+    else
+        ESP_LOGI(kTag, "Normal boot BLE release: internal_free=%zu -> %zu", before,
+                 heap_caps_get_free_size(kInternalRam));
 #endif
 }
 

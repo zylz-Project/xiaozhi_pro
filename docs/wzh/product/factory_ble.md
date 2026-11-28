@@ -30,3 +30,9 @@ python scripts/flash_prebuilt.py wzh-tailredpanda \
 - 查看每台设备的结果，重试失败的设备。离线回执表示设备完成本地写入，Key 的云端可用性和 Wi-Fi 联网结果在设备正式联网后验收。
 
 音频传输将临时占用设备的出厂配置窗口。首批样机应断开网络测试三款设备的扫描、既有 Key 保留、离线写入、文件中断重试、完成后重启以及正常对话。工位以整批完成时间和失败率评估是否需要增加蓝牙适配器或工位。
+
+## USB 日志核对内存
+
+NimBLE 的动态内存使用 PSRAM。音频分块写入外置 Flash，同一个 4 KiB 回读缓冲用于文件页和目录校验，优先从 PSRAM 分配。正常启动会归还可释放的蓝牙内存，并关闭工位使用的独立 NVS 分区。
+
+完整下发前后查看 `factory start memory` 和 `factory exit memory`。记录 `internal_min`、`internal_largest` 和 `main_stack_min_free`，分别对应内部 SRAM 最低余量、最大连续块和工位主任务栈的最低余量。重启后查看 `Normal boot BLE release`，再用 `SystemInfo` 的运行日志核对 Wi-Fi 或 4G 对话时的堆内存。

@@ -114,9 +114,9 @@ private:
     bool TryParseLegacy(const uint8_t* slot, std::vector<AudioFileInfo>* out) const;
     bool LoadToc();
     // 用 entries 的内容重写目录（v3 双槽/单槽提交）。成功后更新 files_。
-    bool CommitToc(const std::vector<AudioFileInfo>& entries);
+    bool CommitToc(const std::vector<AudioFileInfo>& entries, uint8_t* readback);
     bool SlotIsVirgin(uint32_t slot_index);
-    bool ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size);
+    bool ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size, uint8_t* readback);
 
     mutable std::mutex mutex_;
     std::vector<AudioFileInfo> files_;  // Init 时 reserve(kMaxFiles)，之后不扩容

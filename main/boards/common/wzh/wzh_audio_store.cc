@@ -1,10 +1,12 @@
 #include "wzh_audio_store.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <new>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_rom_crc.h>
@@ -19,13 +21,23 @@ namespace {
 constexpr uint32_t kLegacyMagic = 0x41444E50;  // "PNDA"（小端）
 constexpr size_t kLegacyHeaderSize = 12;
 constexpr size_t kReadChunk = 4096;
+constexpr size_t kOpusHeaderSize = 64;
+
+using ReadbackBuffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
+
+ReadbackBuffer AllocateReadback() {
+    return ReadbackBuffer(static_cast<uint8_t*>(heap_caps_malloc_prefer(
+                              kReadChunk, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                              MALLOC_CAP_DEFAULT | MALLOC_CAP_8BIT)),
+                          heap_caps_free);
+}
 
 // 容器标记校验：OGG 页 + OpusHead 头。
 bool LooksLikeOggOpus(const uint8_t* data, size_t size) {
     if (size < 4 || std::memcmp(data, "OggS", 4) != 0) {
         return false;
     }
-    const size_t scan = std::min<size_t>(size, 64);
+    const size_t scan = std::min(size, kOpusHeaderSize);
     for (size_t i = 0; i + 8 <= scan; ++i) {
         if (std::memcmp(data + i, "OpusHead", 8) == 0) {
             return true;
@@ -245,16 +257,16 @@ bool AudioStore::SlotIsVirgin(uint32_t slot_index) {
     return true;
 }
 
-bool AudioStore::ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size) {
-    std::vector<uint8_t> readback(kReadChunk);
+bool AudioStore::ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size,
+                                   uint8_t* readback) {
     size_t done = 0;
     while (done < size) {
         const size_t chunk = std::min<size_t>(kReadChunk, size - done);
         if (wzh_flash_write(addr + done, data + done, chunk) != ESP_OK) {
             return false;
         }
-        if (!ReadFlash(addr + done, readback.data(), chunk) ||
-            std::memcmp(readback.data(), data + done, chunk) != 0) {
+        if (!ReadFlash(addr + done, readback, chunk) ||
+            std::memcmp(readback, data + done, chunk) != 0) {
             ESP_LOGE(TAG, "写入校验失败 @ 0x%08lX", static_cast<unsigned long>(addr + done));
             return false;
         }
@@ -263,23 +275,27 @@ bool AudioStore::ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t si
     return true;
 }
 
-bool AudioStore::CommitToc(const std::vector<AudioFileInfo>& entries) {
+bool AudioStore::CommitToc(const std::vector<AudioFileInfo>& entries, uint8_t* readback) {
     if (entries.size() > static_cast<size_t>(kMaxFiles)) {
         return false;
     }
-    std::vector<uint8_t> image(kTocSlotSize, 0xFF);
+    std::unique_ptr<uint8_t[]> image(new (std::nothrow) uint8_t[kTocSlotSize]);
+    if (!image) {
+        return false;
+    }
+    std::memset(image.get(), 0xFF, kTocSlotSize);
     TocHeaderV3 header = {};
     header.magic = kTocV3Magic;
     header.version = 3;
     header.seq = ++toc_seq_;
     header.count = static_cast<uint32_t>(entries.size());
     for (uint32_t i = 0; i < header.count; ++i) {
-        SerializeEntry(image.data() + kTocV3HeaderSize + i * kEntrySize, entries[i]);
+        SerializeEntry(image.get() + kTocV3HeaderSize + i * kEntrySize, entries[i]);
     }
-    header.crc = esp_rom_crc32_le(0, image.data() + kTocV3HeaderSize, header.count * kEntrySize);
+    header.crc = esp_rom_crc32_le(0, image.get() + kTocV3HeaderSize, header.count * kEntrySize);
     header.crc = esp_rom_crc32_le(header.crc, reinterpret_cast<const uint8_t*>(&header.seq),
                                   sizeof(header.seq));
-    std::memcpy(image.data(), &header, sizeof(header));
+    std::memcpy(image.get(), &header, sizeof(header));
 
     // 选择目标槽：v3 滚动到下一槽；legacy/空目录从 1 号槽开始（NOR 单槽
     // 只能原地擦写）。所有槽用尽后压实：擦除 TOC 区并从 0 号槽重新开始。
@@ -306,7 +322,7 @@ bool AudioStore::CommitToc(const std::vector<AudioFileInfo>& entries) {
             target = 0;
         }
     }
-    if (!ProgramWithVerify(target * kTocSlotSize, image.data(), image.size())) {
+    if (!ProgramWithVerify(target * kTocSlotSize, image.get(), kTocSlotSize, readback)) {
         ESP_LOGE(TAG, "TOC 写入校验失败，保留旧目录");
         --toc_seq_;
         return false;
@@ -413,6 +429,9 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
         return fail("另一个写入正在进行");
     }
     WritingGuard guard{writing_};
+    if (capacity_ == 0 || erase_size_ == 0 || program_size_ == 0) {
+        return fail("外部音频 Flash 未就绪");
+    }
     if (name.empty() || name.size() >= sizeof(AudioFileInfo::name)) {
         return fail("文件名长度非法");
     }
@@ -446,7 +465,7 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
     }
 
     // 先读头部做 OGG/Opus 校验，避免把垃圾数据写进 Flash。
-    std::vector<uint8_t> first(kReadChunk);
+    std::array<uint8_t, kOpusHeaderSize> first{};
     size_t first_len = reader(first.data(), std::min<size_t>(first.size(), size));
     if (first_len == 0 || first_len == static_cast<size_t>(-1) ||
         first_len > std::min<size_t>(first.size(), size)) {
@@ -454,6 +473,15 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
     }
     if (!LooksLikeOggOpus(first.data(), first_len)) {
         return fail("内容不是 OGG/Opus");
+    }
+    auto readback = AllocateReadback();
+    if (!readback) {
+        return fail("校验缓冲内存不足");
+    }
+    const size_t page_size = program_size_;
+    std::unique_ptr<uint8_t[]> page(new (std::nothrow) uint8_t[page_size]);
+    if (!page) {
+        return fail("页写入缓冲内存不足");
     }
 
     // 追加到目录末尾，按擦除粒度对齐；NAND 逐单元跳过坏块。
@@ -483,26 +511,26 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
     }
 
     // 流式写入 + 逐页回读校验。programmed 是已编程进 Flash 的字节数。
-    std::vector<uint8_t> page(program_size_);
     size_t page_fill = 0;
     size_t programmed = 0;
     auto program_full = [&]() {
-        if (!ProgramWithVerify(data_start_ + offset + programmed, page.data(), page.size())) {
+        if (!ProgramWithVerify(data_start_ + offset + programmed, page.get(), page_size,
+                               readback.get())) {
             return false;
         }
-        programmed += page.size();
+        programmed += page_size;
         page_fill = 0;
         return true;
     };
     size_t written = 0;
     auto feed_bytes = [&](const uint8_t* data, size_t len) {
         while (len > 0) {
-            const size_t take = std::min(len, page.size() - page_fill);
-            std::memcpy(page.data() + page_fill, data, take);
+            const size_t take = std::min(len, page_size - page_fill);
+            std::memcpy(page.get() + page_fill, data, take);
             page_fill += take;
             data += take;
             len -= take;
-            if (page_fill == page.size() && !program_full()) {
+            if (page_fill == page_size && !program_full()) {
                 return false;
             }
         }
@@ -513,8 +541,8 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
     }
     written = first_len;
     while (written < size) {
-        const size_t want = std::min<size_t>(page.size() - page_fill, size - written);
-        const size_t got = reader(page.data() + page_fill, want);
+        const size_t want = std::min<size_t>(page_size - page_fill, size - written);
+        const size_t got = reader(page.get() + page_fill, want);
         if (got == static_cast<size_t>(-1) || got > want) {
             return fail("数据源读取失败");
         }
@@ -523,16 +551,17 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
         }
         page_fill += got;
         written += got;
-        if (page_fill == page.size() && !program_full()) {
+        if (page_fill == page_size && !program_full()) {
             return fail("写入校验失败");
         }
     }
     if (page_fill > 0) {
-        std::memset(page.data() + page_fill, 0xFF, page.size() - page_fill);
+        std::memset(page.get() + page_fill, 0xFF, page_size - page_fill);
         if (!program_full()) {
             return fail("写入校验失败");
         }
     }
+    page.reset();
 
     AudioFileInfo file = {};
     std::strncpy(file.name, name.c_str(), sizeof(file.name) - 1);
@@ -548,7 +577,7 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
         entries.push_back(file);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!CommitToc(entries)) {
+        if (!CommitToc(entries, readback.get())) {
             return fail("目录提交失败");
         }
     }
@@ -582,9 +611,13 @@ bool AudioStore::DeleteFile(const std::string& name, std::string* error) {
     if (!removed) {
         return fail("文件不存在");
     }
+    auto readback = AllocateReadback();
+    if (!readback) {
+        return fail("校验缓冲内存不足");
+    }
     // 数据不回收（孤儿数据由下次同步或整体擦除处理）；count==0 的空目录
     // 是合法 v3 状态，重启后仍然成立。
-    if (!CommitToc(entries)) {
+    if (!CommitToc(entries, readback.get())) {
         return fail("目录提交失败");
     }
     return true;

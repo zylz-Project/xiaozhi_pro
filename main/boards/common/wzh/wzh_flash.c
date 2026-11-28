@@ -351,7 +351,10 @@ esp_err_t wzh_flash_unit_ok(uint32_t addr, bool* ok)
     }
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         uint32_t block = addr / W25N01GV_BLOCK_SIZE;
-        return w25n01gv_is_bad_block(block, ok);
+        bool bad = false;
+        esp_err_t ret = w25n01gv_is_bad_block(block, &bad);
+        *ok = ret == ESP_OK && !bad;
+        return ret;
     }
     *ok = true;
     return ESP_OK;

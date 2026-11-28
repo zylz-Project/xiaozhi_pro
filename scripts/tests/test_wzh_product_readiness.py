@@ -258,16 +258,24 @@ int main(){
 #include <cassert>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 template<class... T>void log_stub(const T&...){}
 #define ESP_LOGI(...) log_stub(__VA_ARGS__)
 #define ESP_LOGW(...) log_stub(__VA_ARGS__)
-const char* TAG="test";constexpr int ESP_OK=0;constexpr size_t kReadChunk=4096;
+const char* TAG="test";constexpr int ESP_OK=0;constexpr size_t kOpusHeaderSize=64;
 std::array<uint8_t,65536> flash;
+bool allocation_fails=false;int allocations=0, erases=0;
+uint8_t* verify_buffer=nullptr;
+std::unique_ptr<uint8_t[]> AllocateReadback(){
+    ++allocations;
+    auto storage=allocation_fails?nullptr:std::make_unique<uint8_t[]>(4096);
+    verify_buffer=storage.get();return storage;
+}
 int wzh_flash_unit_ok(uint32_t,bool* ok){*ok=true;return ESP_OK;}
-int wzh_flash_erase_unit(uint32_t address){assert(address>=512);std::fill_n(flash.data()+address,256,0xFF);return ESP_OK;}
+int wzh_flash_erase_unit(uint32_t address){++erases;assert(address>=512);std::fill_n(flash.data()+address,256,0xFF);return ESP_OK;}
 struct AudioFileInfo{char name[64]={};uint32_t offset=0,size=0,sample_rate=0,duration_ms=0;char category[16]={};};
 struct WritingGuard{std::atomic<bool>&flag;~WritingGuard(){flag=false;}};
 struct AudioStore{
@@ -275,8 +283,8 @@ struct AudioStore{
     std::vector<AudioFileInfo>files_;uint32_t erase_size_=256,program_size_=16,data_start_=256;
     uint64_t capacity_=65536;bool commit_fail=false;
     uint64_t UsedBytesLocked(){uint64_t n=0;for(auto& f:files_)n=std::max(n,uint64_t(f.offset)+f.size);return n;}
-    bool ProgramWithVerify(uint32_t address,const uint8_t* bytes,size_t count){assert(address>=512);std::memcpy(flash.data()+address,bytes,count);return true;}
-    bool CommitToc(const std::vector<AudioFileInfo>& entries){if(commit_fail)return false;files_=entries;return true;}
+    bool ProgramWithVerify(uint32_t address,const uint8_t* bytes,size_t count,uint8_t* verify){assert(address>=512);assert(verify&&verify==verify_buffer);std::memcpy(flash.data()+address,bytes,count);return true;}
+    bool CommitToc(const std::vector<AudioFileInfo>& entries,uint8_t* verify){assert(verify&&verify==verify_buffer);if(commit_fail)return false;files_=entries;return true;}
     std::vector<AudioFileInfo> Snapshot(){std::lock_guard<std::mutex>lock(mutex_);return files_;}
     bool WriteFile(const std::string&,uint32_t,uint32_t,uint32_t,const std::string&,
                    const std::function<size_t(uint8_t*,size_t)>&,std::string*);
@@ -294,19 +302,58 @@ int main(){
         size_t n=std::min(size,audio.size()-read);if(fail)n=std::min(n,size_t(24));
         std::memcpy(out,audio.data()+read,n);read+=n;return n;
     };
-    for(int failure=0;failure<3;++failure){
+    for(int failure=0;failure<4;++failure){
         read=0;fail=failure==0;store.commit_fail=failure==1;oversized=failure==2;
+        allocation_fails=failure==3;int previous_erases=erases;
         assert(!store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+        if(allocation_fails)assert(erases==previous_erases);
         assert(!store.writing_&&store.files_.size()==1&&store.files_[0].offset==0);
         for(int i=256;i<320;++i)assert(flash[i]==0x5A);
     }
     // A full directory still permits replacing an existing item, without a delete first.
-    store.files_.resize(32);read=0;fail=false;oversized=false;store.commit_fail=false;
+    store.files_.resize(32);read=0;fail=false;oversized=false;store.commit_fail=false;allocation_fails=false;
+    int previous_allocations=allocations;
     assert(store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+    assert(allocations==previous_allocations+1);
     assert(store.files_.size()==32&&store.files_[0].offset==256);
     for(int i=256;i<320;++i)assert(flash[i]==0x5A);
     assert(std::memcmp(flash.data()+512,audio.data(),64)==0);
     assert(!store.WriteFile("new",64,48000,1000,"animal",reader,nullptr));
+    store.program_size_=0;
+    assert(!store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+}
+''')
+
+    def test_flash_unit_check_maps_nand_bad_block_marker_to_usable(self):
+        source=(COMMON/'wzh_flash.c').read_text()
+        method=queue_function(source, 'esp_err_t wzh_flash_unit_ok(')
+        self.run_cpp(r'''
+#include <cassert>
+#include <cstdint>
+using esp_err_t=int;
+constexpr esp_err_t ESP_OK=0,ESP_ERR_INVALID_ARG=-1,ESP_ERR_FLASH_READ=-2;
+constexpr uint32_t W25N01GV_BLOCK_SIZE=128*1024;
+enum FlashType{WZH_FLASH_NAND_W25N01GV,WZH_FLASH_NOR_W25Q256};
+FlashType s_type=WZH_FLASH_NAND_W25N01GV;
+bool bad_block=false;
+esp_err_t read_result=ESP_OK;
+esp_err_t w25n01gv_is_bad_block(uint32_t block,bool* bad){
+    assert(block==3);
+    if(read_result==ESP_OK)*bad=bad_block;
+    return read_result;
+}
+'''+method+r'''
+int main(){
+    bool usable=false;
+    const auto address=3*W25N01GV_BLOCK_SIZE+256;
+    assert(wzh_flash_unit_ok(address,&usable)==ESP_OK&&usable);
+    bad_block=true;
+    assert(wzh_flash_unit_ok(address,&usable)==ESP_OK&&!usable);
+    read_result=ESP_ERR_FLASH_READ;usable=true;
+    assert(wzh_flash_unit_ok(address,&usable)==ESP_ERR_FLASH_READ&&!usable);
+    s_type=WZH_FLASH_NOR_W25Q256;
+    assert(wzh_flash_unit_ok(0,&usable)==ESP_OK&&usable);
+    assert(wzh_flash_unit_ok(0,nullptr)==ESP_ERR_INVALID_ARG);
 }
 ''')
 
