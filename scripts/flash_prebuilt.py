@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flash a prebuilt WZH release over USB without rebuilding or touching NVS."""
+"""Flash a prebuilt WZH release over USB, with optional factory enrollment."""
 
 import argparse
 import subprocess
@@ -15,6 +15,7 @@ from wzh_firmware_image import (
     PARTITION_TABLE_OFFSET,
     VARIANTS,
     FirmwareImage,
+    partition_table_bytes,
     read_firmware,
 )
 
@@ -29,7 +30,7 @@ def latest_archive(releases: Path, variant: str) -> Path:
     return max(archives, key=lambda path: (path.stat().st_mtime_ns, path.as_posix()))
 
 
-def flash_firmware(firmware: FirmwareImage, port: str, baud: int) -> None:
+def flash_firmware(firmware: FirmwareImage, port: str, baud: int, *, allow_new: bool = False) -> None:
     try:
         legacy = int(version('esptool').split('.')[0]) < 5
     except PackageNotFoundError as exc:
@@ -48,7 +49,13 @@ def flash_firmware(firmware: FirmwareImage, port: str, baud: int) -> None:
         subprocess.run(esptool + ['--after', after_hard_reset, read_flash,
                                   hex(PARTITION_TABLE_OFFSET), hex(len(firmware.partition_table)),
                                   str(device_table)], check=True)
-        if device_table.read_bytes() != firmware.partition_table:
+        current_table = device_table.read_bytes()
+        old_table, factory_table = partition_table_bytes(False), partition_table_bytes(True)
+        fresh = (allow_new and bool(firmware.bootloader) and
+                 current_table == b'\xff' * len(firmware.partition_table))
+        update_table = fresh or (current_table == old_table and firmware.partition_table == factory_table)
+        compatible = {current_table, firmware.partition_table} == {old_table, factory_table}
+        if current_table != firmware.partition_table and not (compatible or fresh):
             raise ValueError('设备分区表与固件包不一致，已停止烧录。新设备或旧布局需要先烧录完整固件包。')
 
         app = work / 'app.bin'
@@ -57,12 +64,22 @@ def flash_firmware(firmware: FirmwareImage, port: str, baud: int) -> None:
         app.write_bytes(firmware.app)
         assets.write_bytes(firmware.assets)
         otadata.write_bytes(firmware.otadata)
-        subprocess.run(esptool + ['--after', after_no_reset, write_flash, '-fs', 'detect',
+        boot = []
+        if fresh:
+            bootloader = work / 'bootloader.bin'
+            bootloader.write_bytes(firmware.bootloader)
+            boot = ['0x0', str(bootloader)]
+        subprocess.run(esptool + ['--after', after_no_reset, write_flash, '-fs', 'detect', *boot,
                                   hex(APP_OFFSET), str(app), hex(ASSETS_OFFSET), str(assets)],
                        check=True)
         # The bootloader selects ota_0 after otadata is reset. Switch only after
         # esptool has written and verified the matching app and assets.
-        subprocess.run(esptool + ['--after', after_hard_reset, write_flash,
+        partitions = []
+        if update_table:
+            new_table = work / 'factory-partitions.bin'
+            new_table.write_bytes(firmware.partition_table)
+            partitions = [hex(PARTITION_TABLE_OFFSET), str(new_table)]
+        subprocess.run(esptool + ['--after', after_hard_reset, write_flash, *partitions,
                                   hex(OTADATA_OFFSET), str(otadata)], check=True)
 
 
@@ -73,6 +90,7 @@ def main(argv=None) -> int:
     parser.add_argument('--baud', type=int, default=460800)
     parser.add_argument('--archive', type=Path, help='指定固件 ZIP，默认使用 releases 中最近构建的对应型号')
     parser.add_argument('--dry-run', action='store_true', help='验证固件包，不访问串口')
+    parser.add_argument('--factory-registry', type=Path, help='烧录后登记到工位私有的 ble_devices.json')
     args = parser.parse_args(argv)
     if not args.dry_run and not args.port:
         parser.error('请先设置 ESP-IDF 串口或提供 --port')
@@ -82,11 +100,19 @@ def main(argv=None) -> int:
     try:
         archive = args.archive or latest_archive(RELEASES, args.variant)
         firmware = read_firmware(archive, args.variant)
+        factory = args.factory_registry is not None
+        if factory and firmware.partition_table != partition_table_bytes(True):
+            raise ValueError('选中的固件包缺少蓝牙工位分区')
         print(f'{args.variant} v{firmware.version} · {archive}', flush=True)
         print(f'应用 {len(firmware.app):,} B，语音资源 {len(firmware.assets):,} B', flush=True)
         if args.dry_run:
             return 0
-        flash_firmware(firmware, args.port, args.baud)
+        flash_firmware(firmware, args.port, args.baud, allow_new=factory)
+        if factory:
+            from enroll_ble_factory import PRODUCTS, enroll
+
+            mac = enroll(args.port, args.baud, PRODUCTS[args.variant], args.factory_registry, False)
+            print(f'蓝牙工位已登记设备 {mac}。')
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f'烧录停止：{error}', file=sys.stderr)
         return 1

@@ -101,6 +101,7 @@ public:
     virtual void SetVoiceEnrollmentRecording(bool) {}
     virtual bool KeepAudioOutputEnabled() const { return false; }
     virtual bool IsAudioMaintenanceActive() { return false; }
+    virtual bool FactoryWritePowerReady() const { return false; }
     virtual bool IsLocalPlaybackPending() { return false; }
     // Optional notification; implementations must not block the protocol callback.
     virtual void OnConversationChannelOpened() {}

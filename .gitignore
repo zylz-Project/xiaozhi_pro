@@ -11,6 +11,8 @@ sdkconfig.old
 sdkconfig
 dependencies.lock
 .env
+ble_devices.json
+ble_devices.json.lock
 releases/
 main/assets/lang_config.h
 main/mmap_generate_emoji.h

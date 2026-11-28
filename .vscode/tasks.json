@@ -17,6 +17,23 @@
       "options": { "cwd": "${workspaceFolder}" },
       "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
       "problemMatcher": []
+    },
+    {
+      "label": "WZH 量产烧录并登记蓝牙",
+      "type": "process",
+      "command": "bash",
+      "args": [
+        "-c",
+        "source \"$1/export.sh\" && python \"$2\" \"$3\" --port \"$4\" --factory-registry \"$HOME/.local/share/audio-hub/ble_devices.json\"",
+        "wzh-factory-flash",
+        "${config:idf.currentSetup}",
+        "${workspaceFolder}/scripts/flash_prebuilt.py",
+        "${input:wzhFirmware}",
+        "${config:idf.port}"
+      ],
+      "options": { "cwd": "${workspaceFolder}" },
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
     }
   ],
   "inputs": [

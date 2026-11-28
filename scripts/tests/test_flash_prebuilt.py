@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 import flash_prebuilt
-from wzh_firmware_image import FirmwareImage
+from wzh_firmware_image import FirmwareImage, partition_table_bytes
 
 
 class FlashPrebuiltTests(unittest.TestCase):
@@ -71,6 +71,32 @@ class FlashPrebuiltTests(unittest.TestCase):
                 flash_prebuilt.flash_firmware(self.firmware, '/dev/test', 460800)
         self.assertEqual(run.call_count, 2)
         self.assertNotIn('0xd000', run.call_args.args[0])
+
+    def test_factory_table_upgrade_and_rollback_preserve_device_nvs(self):
+        legacy, factory = partition_table_bytes(False), partition_table_bytes(True)
+        for current, target, allow_new, expected in (
+            (legacy, factory, False, [['0x20000', '0x880000'], ['0x8000', '0xd000']]),
+            (factory, legacy, False, [['0x20000', '0x880000'], ['0xd000']]),
+            (b'\xff' * len(factory), factory, True,
+             [['0x0', '0x20000', '0x880000'], ['0x8000', '0xd000']]),
+        ):
+            with self.subTest(expected=expected):
+                calls = []
+
+                def esptool(args, *, check):
+                    if 'read-flash' in args:
+                        Path(args[-1]).write_bytes(current)
+                    else:
+                        index = args.index('write-flash') + 1
+                        if args[index] == '-fs':
+                            index += 2
+                        calls.append(args[index::2])
+
+                with mock.patch.object(flash_prebuilt, 'version', return_value='5.3.0'), \
+                        mock.patch.object(flash_prebuilt.subprocess, 'run', side_effect=esptool):
+                    firmware = FirmwareImage(target, b'app', b'assets', b'ota', '2.4.1', b'boot')
+                    flash_prebuilt.flash_firmware(firmware, '/dev/test', 460800, allow_new=allow_new)
+                self.assertEqual(calls, expected)
 
     def test_latest_archive_matches_exact_variant_in_release_subdirectories(self):
         with tempfile.TemporaryDirectory() as temporary:

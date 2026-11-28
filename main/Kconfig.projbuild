@@ -576,6 +576,15 @@ if BOARD_TYPE_WZH_DINOSAUR
         default y
 endif
 
+config WZH_FACTORY_BLE
+    bool "Enable BLE factory commissioning"
+    depends on BT_NIMBLE_ENABLED
+    depends on BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA || BOARD_TYPE_WZH_DINOSAUR
+    default y
+    help
+        Run the factory service before normal startup when a per-device
+        commissioning credential is provisioned in the factory NVS partition.
+
 config WZH_AUDIO_SYNC_SERVER
     string
     depends on BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA || BOARD_TYPE_WZH_DINOSAUR

@@ -225,6 +225,11 @@ public:
         return wzh::ConversationExitSound();
     }
 
+    bool FactoryWritePowerReady() const override {
+        const auto sample = power_.battery_sampling();
+        return !power_.IsShuttingDown() && sample.valid && sample.live_mv >= BATTERY_LOW_MV;
+    }
+
     bool IsAudioMaintenanceActive() override {
         return power_.IsShuttingDown() || web_console_.maintenance_active() ||
                local_audio_.audio_store().IsWriting() || wzh::VoiceManagementBusy();

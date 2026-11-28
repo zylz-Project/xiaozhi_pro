@@ -9,6 +9,7 @@
 | 修改动作 | [动作库与运行机制](motion/motion_libraries.md) · [声音与动作预览](motion/audio_motion_preview.html) |
 | 修改音频或首次播报 | [音频架构](../../main/audio/README.md) · [播报制作与校验](audio/system_prompts.md) · [播报试听](audio/system_prompts_preview.html) |
 | 修改配网页和开发者台 | [设备网页](web/README.md) |
+| 批量下发 Key、音频或 Wi-Fi | [蓝牙出厂配置](product/factory_ble.md) |
 | 验收或查日志 | [整机验收](product/product_acceptance.md) · [运行日志](product/运行日志说明.md) |
 | 查看角色或历史记录 | [角色提示词](product/character_roles.md) · [历史归档](archive/README.md) |
 

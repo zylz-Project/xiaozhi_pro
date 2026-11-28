@@ -718,7 +718,13 @@ int main(){
 #include <cassert>
 #include <cstdint>
 #include <functional>
-namespace wzh {bool OnboardingBlocksConversation(){return false;}void PrepareOnboardingDoubleClick(){}void NotifyIdleInteraction(){}}
+namespace wzh {
+bool factory_ble_running=false;
+bool FactoryBleRunning(){return factory_ble_running;}
+bool OnboardingBlocksConversation(){return false;}
+void PrepareOnboardingDoubleClick(){}
+void NotifyIdleInteraction(){}
+}
 template<class... T>void log_stub(const T&...){}
 #define ESP_LOGI(...) log_stub(__VA_ARGS__)
 #define ESP_LOGW(...) log_stub(__VA_ARGS__)
@@ -806,6 +812,14 @@ int main(){
     sample(separate,3300,true,5);sample(separate,100,true,3);sample(separate,3300,true,38);
     sample(separate,100,true,3);sample(separate,3300,true,4);
     assert(Application::GetInstance().toggles==2&&separate.shutdowns==0);
+    // Commissioning owns the radio and audio has not started. Keep the
+    // shutdown gesture available, but do not queue a conversation toggle.
+    wzh::factory_ble_running=true;
+    Power factory;
+    sample(factory,3300,true,10);sample(factory,100,true,5);sample(factory,3300,true,5);
+    sample(factory,100,true,5);sample(factory,3300,true,5);
+    assert(Application::GetInstance().toggles==2&&factory.shutdowns==0);
+    sample(factory,100,true,85);assert(factory.shutdowns>=1);
 }
 '''
         for board,stem,_ in BOARDS:
