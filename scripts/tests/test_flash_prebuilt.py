@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 import flash_prebuilt
+import enroll_ble_factory
 from wzh_firmware_image import FirmwareImage, partition_table_bytes
 
 
@@ -117,4 +118,21 @@ class FlashPrebuiltTests(unittest.TestCase):
     def test_vscode_picker_covers_all_supported_variants(self):
         tasks = json.loads((ROOT / '.vscode/tasks.json').read_text())
         options = tasks['inputs'][0]['options']
+        self.assertEqual(len(tasks['tasks']), 1)
         self.assertCountEqual([option['value'] for option in options], flash_prebuilt.VARIANTS)
+
+    def test_station_picker_burns_and_enrolls_once(self):
+        variant = 'wzh-crawlpanda'
+        firmware = FirmwareImage(partition_table_bytes(True), b'app', b'assets', b'ota', '2.4.1')
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / 'station-key'
+            key.touch()
+            with mock.patch.object(enroll_ble_factory, 'STATION_KEY', key), \
+                    mock.patch.object(flash_prebuilt, 'read_firmware', return_value=firmware), \
+                    mock.patch.object(flash_prebuilt, 'flash_firmware') as burn, \
+                    mock.patch.object(enroll_ble_factory, 'enroll', return_value='021122334455') as enroll:
+                self.assertEqual(flash_prebuilt.main([variant, '--archive', 'test.zip',
+                                                     '--port', '/dev/test', '--auto-factory']), 0)
+            burn.assert_called_once_with(firmware, '/dev/test', 460800, allow_new=True)
+            enroll.assert_called_once_with('/dev/test', 460800, 'crawling-panda',
+                                           enroll_ble_factory.DEFAULT_REGISTRY, False, sync=True)

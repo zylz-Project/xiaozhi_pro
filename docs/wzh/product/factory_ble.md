@@ -2,26 +2,21 @@
 
 操作电脑从局域网打开 Audio Hub。香橙派用 BLE 扫描和配置附近的爬爬熊猫、摇尾小熊猫和小恐龙。设备在出厂配置阶段可以使用空白的 Wi-Fi 设置，也可以在没有 SIM 卡时写入 Key 和离线音频。
 
-## 首次烧录和登记
+## USB 烧录
 
-1. 为设备烧录匹配型号的固件。已出厂设备升级时使用 ESP-IDF 的分段烧录或 `scripts/flash_prebuilt.py`，以保留设备 NVS。带蓝牙的分区表在现有 Flash 空档增加了 `wzh_factory`，原应用槽、资源区和 NVS 的地址一致。仅通过 OTA 更新应用的旧设备需要再通过 USB 更新分区表。
-2. 在 ESP-IDF 的 Python 环境运行登记命令。型号参数可选 `wzh-crawlpanda`、`wzh-tailredpanda`、`wzh-dinosaur-270-servo`。
+每款产品使用同一份带 USB 日志和蓝牙工位的固件。当前工位电脑的 VS Code 已接入 ESP-IDF 的烧录后任务，点火焰会烧录当前构建的型号。切换型号时也可运行 `WZH 选择产品并烧录现成固件`。
 
-   ```sh
-   python scripts/enroll_ble_factory.py wzh-tailredpanda \
-     --port /dev/ttyACM0 --registry "$HOME/.local/share/audio-hub/ble_devices.json"
-   ```
+首次烧录会自动识别型号，将独立工位凭据同步到 Audio Hub，然后写入设备的 `wzh_factory` 分区。已登记设备沿用原有凭据和工位完成状态。设备开机后可进入蓝牙工位，等待页面扫描和下发。
 
-3. 将同一份 `ble_devices.json` 通过 SSH 放到 Audio Hub 的运行时数据目录，权限设为 `0600`。登记文件含每台设备的独立授权凭据，工位应维护一个统一版本并私下备份。在香橙派上直接登记时，可以把运行时数据目录作为 `--registry` 的目标。
+工位电脑和香橙派之间通过受限 SSH 凭据逐台合并记录。工位登记文件保存在电脑的 `~/.local/share/audio-hub/ble_devices.json` 和香橙派的运行时数据目录，均应私下备份。工位分区位于 Flash 的原有空档，原应用槽、资源区和设备 NVS 地址一致。仅通过 OTA 升级的旧设备需要通过 USB 更新分区表。
 
-新板可使用 VS Code 的 `WZH 量产烧录并登记蓝牙` 任务，将烧录与登记合为一次 USB 操作。命令行等效操作如下。
+如果固件已烧好，需要单独补做登记，则在 ESP-IDF 终端运行以下命令。
 
 ```sh
-python scripts/flash_prebuilt.py wzh-tailredpanda \
-  --port /dev/ttyACM0 --factory-registry "$HOME/.local/share/audio-hub/ble_devices.json"
+python scripts/enroll_ble_factory.py auto --port /dev/ttyACM0 --sync
 ```
 
-已登记的设备开机后可被工位扫描。设备完成出厂配置并退出工位模式后，返工可用 `--reopen` 重开配置窗口。该操作复用原登记凭据。
+设备完成出厂配置并退出工位模式后，返工可在此命令上加 `--reopen`，用原登记凭据重开配置窗口。
 
 ## 批量下发
 

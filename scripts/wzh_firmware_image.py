@@ -104,11 +104,17 @@ def _esp_image(image: bytes, start: int, limit: int, label: str) -> bytes:
     return image[start:end]
 
 
-def _app_version(app: bytes, variant: str) -> str:
+def app_variant(app: bytes) -> str:
     # SystemInfo emits BOARD_NAME followed by '/' as the user-agent prefix.
     # Unlike BOARD_TYPE, this literal includes the full build variant.
     identities = [name for name in VARIANTS if name.encode("ascii") + b"/\0" in app]
-    if identities != [variant]:
+    if len(identities) != 1:
+        raise ValueError("application does not identify one WZH build variant")
+    return identities[0]
+
+
+def _app_version(app: bytes, variant: str) -> str:
+    if app_variant(app) != variant:
         raise ValueError(f"application build identity does not match {variant}")
     # The esp_app_desc_t lives at the beginning of the first image segment.
     if len(app) < 32 + 256 or struct.unpack_from("<I", app, 32)[0] != 0xABCD5432:

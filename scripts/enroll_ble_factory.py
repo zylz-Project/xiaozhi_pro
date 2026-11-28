@@ -2,63 +2,47 @@
 """Enroll a USB-connected WZH device for Audio Hub BLE commissioning."""
 
 import argparse
-import fcntl
 from importlib.metadata import PackageNotFoundError, version
 import json
-import os
 from pathlib import Path
 import re
 import secrets
-import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 
+from wzh_factory_registry import PRODUCTS, locked_registry, save_registry
 from wzh_firmware_image import (
     FACTORY_NVS_OFFSET,
     FACTORY_NVS_SIZE,
     PARTITION_TABLE_LENGTH,
     PARTITION_TABLE_OFFSET,
+    app_variant,
     partition_table_bytes,
 )
 
-PRODUCTS = {
-    'wzh-crawlpanda': 'crawling-panda',
-    'wzh-tailredpanda': 'tail-wagging-panda',
-    'wzh-dinosaur-270-servo': 'dinosaur',
-}
+DEFAULT_REGISTRY = Path.home() / '.local/share/audio-hub/ble_devices.json'
+STATION_KEY = Path.home() / '.ssh/wzh-audio-hub-enroll'
+STATION = 'orangepi@192.168.1.111'
 
 
-def load_registry(path: Path) -> dict:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return {}
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-        raise ValueError('凭据文件必须是仅当前用户可访问的普通文件（权限 0600）')
-    data = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(data, dict):
-        raise ValueError('凭据文件格式错误')
-    return data
+def built_variant(build: Path) -> str:
+    config = json.loads((build / 'config/sdkconfig.json').read_text(encoding='utf-8'))
+    table = (build / 'partition_table/partition-table.bin').read_bytes()
+    if config.get('WZH_FACTORY_BLE') is not True or table != partition_table_bytes(True):
+        raise ValueError('当前构建缺少蓝牙工位功能，请先构建对应型号')
+    return app_variant((build / 'xiaozhi.bin').read_bytes())
 
 
-def save_registry(path: Path, data: dict) -> None:
-    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
-                            prefix='.ble-devices-', delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(data, stream, indent=2, sort_keys=True)
-            stream.write('\n')
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            directory = os.open(path.parent, os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+def sync_registration(mac: str, product: str, secret: str) -> None:
+    command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+               '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5',
+               '-i', str(STATION_KEY), STATION]
+    payload = json.dumps({'mac': mac, 'product': product, 'secret': secret})
+    result = subprocess.run(command, input=payload, capture_output=True, text=True, timeout=12)
+    if result.returncode != 0 or result.stdout.strip() != 'OK':
+        detail = result.stderr.strip()
+        raise ValueError('Audio Hub 登记同步失败' + (f' · {detail}' if detail else ''))
 
 
 def choose_secret(registry: dict, mac: str, product: str, current: bytes, reopen: bool) -> str:
@@ -78,7 +62,8 @@ def choose_secret(registry: dict, mac: str, product: str, current: bytes, reopen
     return secret
 
 
-def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool) -> str:
+def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool,
+           *, sync: bool = False) -> str:
     try:
         legacy = int(version('esptool').split('.')[0]) < 5
     except PackageNotFoundError as exc:
@@ -89,12 +74,7 @@ def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool
     hard_reset = 'hard_reset' if legacy else 'hard-reset'
     cli = [sys.executable, '-m', 'esptool', '--chip', 'esp32s3', '--port', port,
            '--baud', str(baud)]
-    registry_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = registry_path.with_name(registry_path.name + '.lock')
-    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock_fd, 'r+b') as lock, TemporaryDirectory(prefix='wzh-ble-') as temp:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        registry = load_registry(registry_path)
+    with locked_registry(registry_path) as registry, TemporaryDirectory(prefix='wzh-ble-') as temp:
         work = Path(temp)
         output = subprocess.check_output(cli + ['--after', no_reset, read_mac], text=True)
         match = re.search(r'(?im)^\s*MAC:\s*((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s*$', output)
@@ -109,7 +89,18 @@ def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool
             raise ValueError('设备缺少受支持的工位分区。请先通过 USB 烧录支持 BLE 的固件')
         subprocess.run(cli + ['--after', hard_reset, read_flash, hex(FACTORY_NVS_OFFSET),
                               hex(FACTORY_NVS_SIZE), str(current)], check=True)
-        secret = choose_secret(registry, mac, product, current.read_bytes(), reopen)
+        contents = current.read_bytes()
+        if len(contents) != FACTORY_NVS_SIZE:
+            raise ValueError('设备工位分区读取不完整')
+        if sync and not reopen and contents != b'\xff' * FACTORY_NVS_SIZE:
+            # A normal update leaves both the credential and the device's done flag intact.
+            if mac in registry:
+                secret = choose_secret(registry, mac, product, contents, reopen=True)
+                sync_registration(mac, product, secret)
+            else:
+                print(f'{mac} 已有蓝牙工位凭据，保留原登记。')
+            return mac
+        secret = choose_secret(registry, mac, product, contents, reopen)
         csv.write_text('key,type,encoding,value\nwzh_ble,namespace,,\n'
                        f'secret,data,hex2bin,{secret}\ndone,data,u8,0\n', encoding='ascii')
         subprocess.run([sys.executable, '-m', 'esp_idf_nvs_partition_gen', 'generate',
@@ -118,6 +109,9 @@ def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool
         # Persist the seed before flashing, so interrupted USB writes can be retried.
         registry[mac] = {'product': product, 'secret': secret}
         save_registry(registry_path, registry)
+        # Write the factory seed only when the station already knows how to authenticate it.
+        if sync:
+            sync_registration(mac, product, secret)
         subprocess.run(cli + ['--after', hard_reset, write_flash,
                               hex(FACTORY_NVS_OFFSET), str(image)], check=True)
     return mac
@@ -125,20 +119,27 @@ def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('variant', choices=PRODUCTS)
+    parser.add_argument('variant', choices=(*PRODUCTS, 'auto'))
     parser.add_argument('--port', required=True)
-    parser.add_argument('--registry', required=True, type=Path, help='工位私有的 ble_devices.json')
+    parser.add_argument('--registry', default=DEFAULT_REGISTRY, type=Path,
+                        help='工位私有的 ble_devices.json')
+    parser.add_argument('--build-dir', default=Path('build'), type=Path, help='自动识别型号的构建目录')
     parser.add_argument('--baud', type=int, default=460800)
+    parser.add_argument('--sync', action='store_true', help='同步 Audio Hub，保留已有登记状态')
     parser.add_argument('--reopen', action='store_true', help='复用已登记的凭据并重新打开工位模式')
     args = parser.parse_args()
     if args.baud <= 0:
         parser.error('--baud 必须为正数')
     try:
-        mac = enroll(args.port, args.baud, PRODUCTS[args.variant], args.registry, args.reopen)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        if args.sync and not STATION_KEY.is_file():
+            raise ValueError('本机缺少 Audio Hub 工位同步凭据')
+        variant = built_variant(args.build_dir) if args.variant == 'auto' else args.variant
+        mac = enroll(args.port, args.baud, PRODUCTS[variant], args.registry, args.reopen,
+                     sync=args.sync)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'登记停止：{error}', file=sys.stderr)
         return 1
-    print(f'{args.variant} {mac} 已登记，设备重启后可用蓝牙配置。')
+    print(f'{variant} {mac} 蓝牙工位登记检查完成。')
     return 0
 
 

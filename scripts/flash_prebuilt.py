@@ -91,6 +91,7 @@ def main(argv=None) -> int:
     parser.add_argument('--archive', type=Path, help='指定固件 ZIP，默认使用 releases 中最近构建的对应型号')
     parser.add_argument('--dry-run', action='store_true', help='验证固件包，不访问串口')
     parser.add_argument('--factory-registry', type=Path, help='烧录后登记到工位私有的 ble_devices.json')
+    parser.add_argument('--auto-factory', action='store_true', help='工位电脑烧录后自动登记并同步 Audio Hub')
     args = parser.parse_args(argv)
     if not args.dry_run and not args.port:
         parser.error('请先设置 ESP-IDF 串口或提供 --port')
@@ -100,7 +101,12 @@ def main(argv=None) -> int:
     try:
         archive = args.archive or latest_archive(RELEASES, args.variant)
         firmware = read_firmware(archive, args.variant)
-        factory = args.factory_registry is not None
+        sync = False
+        if args.auto_factory:
+            from enroll_ble_factory import STATION_KEY
+
+            sync = STATION_KEY.is_file()
+        factory = args.factory_registry is not None or sync
         if factory and firmware.partition_table != partition_table_bytes(True):
             raise ValueError('选中的固件包缺少蓝牙工位分区')
         print(f'{args.variant} v{firmware.version} · {archive}', flush=True)
@@ -109,11 +115,16 @@ def main(argv=None) -> int:
             return 0
         flash_firmware(firmware, args.port, args.baud, allow_new=factory)
         if factory:
-            from enroll_ble_factory import PRODUCTS, enroll
+            from enroll_ble_factory import DEFAULT_REGISTRY, PRODUCTS, enroll
 
-            mac = enroll(args.port, args.baud, PRODUCTS[args.variant], args.factory_registry, False)
-            print(f'蓝牙工位已登记设备 {mac}。')
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            try:
+                mac = enroll(args.port, args.baud, PRODUCTS[args.variant],
+                             args.factory_registry or DEFAULT_REGISTRY, False, sync=sync)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f'固件已烧录，工位登记失败：{error}', file=sys.stderr)
+                return 1
+            print(f'{mac} 蓝牙工位登记检查完成。')
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'烧录停止：{error}', file=sys.stderr)
         return 1
 
