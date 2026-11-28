@@ -8,9 +8,6 @@
 #include <freertos/task.h>
 
 #include "application.h"
-#if CONFIG_WZH_FACTORY_BLE
-#include "boards/common/wzh/wzh_factory_ble.h"
-#endif
 
 #define TAG "main"
 
@@ -24,10 +21,6 @@ extern "C" void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
-
-#if CONFIG_WZH_FACTORY_BLE
-    wzh::RunFactoryBle();
-#endif
 
     // Initialize and run the application
     auto& app = Application::GetInstance();

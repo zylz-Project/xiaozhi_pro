@@ -104,3 +104,7 @@ class EnrollBleFactoryTests(unittest.TestCase):
                 self.assertEqual(enroll(), '021122334455')
                 self.assertEqual(enroll(), '021122334455')
                 self.assertEqual(events, ['sync', 'write', 'sync'])
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, '本机缺少对应记录'):
+                    enroll()
+                self.assertEqual(events, ['sync', 'write', 'sync'])

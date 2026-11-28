@@ -1,9 +1,10 @@
 #pragma once
 
+#include <functional>
+
 namespace wzh {
 
-// Optional commissioning phase before the regular application's Wi-Fi and audio tasks.
-void RunFactoryBle();
-bool FactoryBleRunning();
+class AudioStore;
+void StartFactoryBle(AudioStore& store, const std::function<bool()>& interaction_busy);
 
 }  // namespace wzh

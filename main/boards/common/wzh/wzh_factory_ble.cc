@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -16,16 +17,15 @@
 #include <string_view>
 
 #include <cJSON.h>
-#include <esp_attr.h>
 #include <esp_bt.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_partition.h>
 #include <esp_random.h>
-#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <host/ble_hs.h>
@@ -40,10 +40,12 @@
 #include <services/gap/ble_svc_gap.h>
 #include <services/gatt/ble_svc_gatt.h>
 
+#include "application.h"
 #include "board.h"
 #include "ssid_manager.h"
 #include "voice_tts/voice_config.h"
 #include "wzh_audio_store.h"
+#include "wzh_idle_power.h"
 #include "wzh_sound_score.h"
 
 namespace wzh {
@@ -52,9 +54,10 @@ namespace {
 constexpr char kTag[] = "WzhFactoryBle";
 constexpr char kPartition[] = "wzh_factory";
 constexpr char kNamespace[] = "wzh_ble";
-constexpr int64_t kBootWindowUs = 45LL * 60 * 1000000;
 constexpr int64_t kConnectionIdleUs = 45LL * 1000000;
 constexpr int64_t kFinishGraceUs = 2000000;
+constexpr int64_t kIdleRefreshUs = 5000000;
+constexpr size_t kWorkerStackSize = 8192;
 constexpr size_t kMaxChunk = 480;
 constexpr size_t kMaxPayload = kMaxChunk + 5;
 constexpr size_t kFrameOverhead = 4 + 16;
@@ -75,11 +78,6 @@ const ble_uuid128_t kResponse = MakeUuid(4);
 using Digest = std::array<uint8_t, 32>;
 using Challenge = std::array<uint8_t, 16>;
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
-
-std::atomic<bool> running{false};
-
-constexpr uint32_t kFactoryExit = 0x57424c45;
-RTC_NOINIT_ATTR uint32_t factory_exit;
 
 struct FactoryPartitionGuard {
     ~FactoryPartitionGuard() {
@@ -191,24 +189,33 @@ struct Request {
 
 class Session {
 public:
-    Session(nvs_handle_t settings, const Digest& secret, std::string mac, std::string name)
-        : settings_(settings), secret_(secret), mac_(std::move(mac)), name_(std::move(name)),
-          deadline_(esp_timer_get_time() + kBootWindowUs) {}
+    Session(AudioStore& store, const std::function<bool()>& interaction_busy, bool authorized,
+            const Digest& secret, std::string mac, std::string name)
+        : store_(store),
+          interaction_busy_(interaction_busy),
+          authorized_(authorized),
+          secret_(secret),
+          mac_(std::move(mac)),
+          name_(std::move(name)) {}
     ~Session() {
         ClearKeys();
         mbedtls_platform_zeroize(secret_.data(), secret_.size());
     }
 
-    void Run();
+    bool Start();
     static int Access(uint16_t conn, uint16_t, ble_gatt_access_ctxt* ctxt, void* arg);
     static int Gap(ble_gap_event* event, void* arg);
     static void Sync();
+    static void Reset(int reason);
     static void Host(void* param);
+    static void Worker(void* param);
+    static void RetryAdvertise(ble_npl_event* event);
 
 private:
     int Access(uint16_t conn, ble_gatt_access_ctxt* ctxt, uint8_t endpoint);
     int Gap(ble_gap_event* event);
     void Advertise();
+    void ClearConnection();
 
     bool ReadRequest(Request& request, uint32_t generation = 0);
     bool InstallKeys(const Challenge& challenge);
@@ -217,6 +224,7 @@ private:
     void Reply(const Request& request, std::string_view payload);
     void Error(const Request& request, const char* error);
     void Dispatch(const Request& request);
+    bool IsCurrent(const Request& request);
     void SendStatus(const Request& request);
     void WriteKey(const Request& request, const cJSON* args);
     void WriteWifi(const Request& request, const cJSON* args);
@@ -224,21 +232,17 @@ private:
     bool SameAudio(const AudioFileInfo& info, std::string_view hash);
     void AudioAck(const Request& request, uint32_t offset, bool done);
     bool PowerReady() const { return Board::GetInstance().FactoryWritePowerReady(); }
-    bool Expired() const {
-        return esp_timer_get_time() >= deadline_ || Board::GetInstance().IsAudioMaintenanceActive();
-    }
+    const char* WriteError(bool audio) const;
 
-    nvs_handle_t settings_;
+    AudioStore& store_;
+    std::function<bool()> interaction_busy_;
+    const bool authorized_;
     Digest secret_;
     std::string mac_;
     std::string name_;
-    int64_t deadline_;
-    int64_t finish_deadline_ = 0;
-    AudioStore store_;
-    bool audio_ready_ = false;
+    std::atomic<int64_t> finish_deadline_{0};
 
-    // GATT callbacks only enqueue data and read cached replies. Flash and crypto
-    // execute on the commissioning task by way of the single bounded frame slot.
+    // GATT callbacks only enqueue data and read cached replies through one bounded frame slot.
     std::mutex mutex_;
     SemaphoreHandle_t signal_ = nullptr;
     uint16_t conn_ = kInvalidConn;
@@ -257,8 +261,9 @@ private:
     uint32_t key_generation_ = 0;
     uint32_t next_seq_ = 1;
     int64_t last_request_ = 0;
-    std::atomic<bool> radio_failed_{false};
+    int64_t next_idle_refresh_ = 0;
     uint8_t own_addr_type_ = 0;
+    ble_npl_callout advertise_retry_{};
 
     static Session* active_;
 };
@@ -361,15 +366,10 @@ int Session::Gap(ble_gap_event* event) {
         connected_at_ = esp_timer_get_time();
         incoming_size_ = response_size_ = 0;
         request_ready_ = processing_ = false;
+        if (signal_)
+            xSemaphoreGive(signal_);
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
-        {
-            std::lock_guard lock(mutex_);
-            conn_ = kInvalidConn;
-            ++generation_;
-            incoming_size_ = response_size_ = 0;
-            request_ready_ = processing_ = false;
-        }
-        xSemaphoreGive(signal_);
+        ClearConnection();
         Advertise();
     } else if (event->type == BLE_GAP_EVENT_CONNECT || event->type == BLE_GAP_EVENT_ADV_COMPLETE) {
         Advertise();
@@ -377,7 +377,26 @@ int Session::Gap(ble_gap_event* event) {
     return 0;
 }
 
+void Session::ClearConnection() {
+    {
+        std::lock_guard lock(mutex_);
+        conn_ = kInvalidConn;
+        ++generation_;
+        incoming_size_ = response_size_ = 0;
+        request_ready_ = processing_ = false;
+    }
+    if (signal_)
+        xSemaphoreGive(signal_);
+}
+
 void Session::Advertise() {
+    if (ble_gap_adv_active())
+        return;
+    {
+        std::lock_guard lock(mutex_);
+        if (conn_ != kInvalidConn)
+            return;
+    }
     ble_hs_adv_fields fields{};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.uuids128 = &kService;
@@ -388,15 +407,14 @@ void Session::Advertise() {
     response.name_len = name_.size();
     response.name_is_complete = 1;
     ble_gap_adv_params params{};
-    params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    params.conn_mode = authorized_ ? BLE_GAP_CONN_MODE_UND : BLE_GAP_CONN_MODE_NON;
     params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    params.itvl_min = 160;
-    params.itvl_max = 320;
+    params.itvl_min = 320;
+    params.itvl_max = 480;
     if (ble_gap_adv_set_fields(&fields) != 0 || ble_gap_adv_rsp_set_fields(&response) != 0 ||
         ble_gap_adv_start(own_addr_type_, nullptr, BLE_HS_FOREVER, &params, Gap, this) != 0) {
         ESP_LOGW(kTag, "Could not advertise factory BLE service");
-        radio_failed_.store(true);
-        xSemaphoreGive(signal_);
+        ble_npl_callout_reset(&advertise_retry_, ble_npl_time_ms_to_ticks32(2000));
     }
 }
 
@@ -405,9 +423,19 @@ void Session::Sync() {
         ble_hs_id_infer_auto(0, &active_->own_addr_type_) == 0) {
         active_->Advertise();
     } else {
-        active_->radio_failed_.store(true);
-        xSemaphoreGive(active_->signal_);
+        ESP_LOGW(kTag, "Bluetooth advertising address unavailable");
+        ble_npl_callout_reset(&active_->advertise_retry_, ble_npl_time_ms_to_ticks32(2000));
     }
+}
+
+void Session::RetryAdvertise(ble_npl_event*) {
+    if (ble_hs_synced())
+        Sync();
+}
+
+void Session::Reset(int reason) {
+    active_->ClearConnection();
+    ESP_LOGW(kTag, "Bluetooth host reset: %d", reason);
 }
 
 void Session::Host(void*) {
@@ -434,8 +462,11 @@ bool Session::ReadRequest(Request& request, uint32_t generation) {
     std::array<uint8_t, kMaxFrame> frame{};
     size_t frame_size = 0;
     Challenge challenge{};
-    while (!Expired() && !radio_failed_.load()) {
+    while (finish_deadline_.load() == 0) {
+        if (generation != 0 && WriteError(true))
+            return false;
         bool idle = false;
+        TickType_t wait = portMAX_DELAY;
         {
             std::lock_guard lock(mutex_);
             if (generation != 0 && (generation_ != generation || conn_ == kInvalidConn))
@@ -454,16 +485,20 @@ bool Session::ReadRequest(Request& request, uint32_t generation) {
                    esp_timer_get_time() - (generation_ == key_generation_ ? last_request_
                                                                          : connected_at_) >=
                        kConnectionIdleUs;
+            if (conn_ != kInvalidConn) {
+                wait = pdMS_TO_TICKS(100);
+            } else if (key_generation_ != 0) {
+                ClearKeys();
+                key_generation_ = 0;
+            }
         }
         if (idle) {
             Disconnect();
             return false;
         }
-        if (finish_deadline_ != 0)
-            return false;
-        xSemaphoreTake(signal_, pdMS_TO_TICKS(100));
+        xSemaphoreTake(signal_, wait);
     }
-    if (frame_size <= kFrameOverhead || (generation != 0 && !PowerReady())) {
+    if (frame_size <= kFrameOverhead) {
         if (frame_size != 0)
             Disconnect();
         return false;
@@ -488,7 +523,27 @@ bool Session::ReadRequest(Request& request, uint32_t generation) {
     }
     ++next_seq_;
     last_request_ = esp_timer_get_time();
+    if (last_request_ >= next_idle_refresh_) {
+        NotifyIdleInteraction();
+        next_idle_refresh_ = last_request_ + kIdleRefreshUs;
+    }
     return true;
+}
+
+bool Session::IsCurrent(const Request& request) {
+    std::lock_guard lock(mutex_);
+    return request.generation == generation_ && processing_;
+}
+
+const char* Session::WriteError(bool audio) const {
+    if (!PowerReady())
+        return "low_power";
+    const auto& app = Application::GetInstance();
+    const auto state = app.GetDeviceState();
+    if ((state != kDeviceStateIdle && state != kDeviceStateWifiConfiguring) ||
+        app.IsVoiceEnrollmentActive() || (audio && interaction_busy_ && interaction_busy_()))
+        return "device_busy";
+    return nullptr;
 }
 
 void Session::Reply(const Request& request, std::string_view payload) {
@@ -523,11 +578,11 @@ void Session::SendStatus(const Request& request) {
         hash.Finish(key_digest))
         fingerprint = Hex(key_digest.data(), key_digest.size());
     char text[260];
-    std::snprintf(text, sizeof(text),
-                  R"({"ok":true,"mac":"%s","product":"%s","has_key":%s,"key_sha256":"%s","audio_ready":%s,"power_ready":%s})",
-                  mac_.c_str(), Product().hub_product_id, key.empty() ? "false" : "true",
-                  fingerprint.c_str(), audio_ready_ ? "true" : "false",
-                  PowerReady() ? "true" : "false");
+    std::snprintf(
+        text, sizeof(text),
+        R"({"ok":true,"mac":"%s","product":"%s","has_key":%s,"key_sha256":"%s","audio_ready":%s,"power_ready":%s})",
+        mac_.c_str(), Product().hub_product_id, key.empty() ? "false" : "true", fingerprint.c_str(),
+        store_.capacity() != 0 ? "true" : "false", PowerReady() ? "true" : "false");
     mbedtls_platform_zeroize(key.data(), key.size());
     Reply(request, text);
 }
@@ -583,8 +638,9 @@ bool Session::SameAudio(const AudioFileInfo& info, std::string_view expected_has
     std::array<uint8_t, 1024> buffer{};
     for (uint32_t offset = 0; offset < info.size;) {
         const size_t amount = std::min<size_t>(buffer.size(), info.size - offset);
-        if (Expired() || wzh_flash_read(store_.data_start() + info.offset + offset, buffer.data(),
-                                        amount) != ESP_OK ||
+        if (WriteError(true) ||
+            wzh_flash_read(store_.data_start() + info.offset + offset, buffer.data(), amount) !=
+                ESP_OK ||
             !hash.Add(buffer.data(), amount))
             return false;
         offset += amount;
@@ -602,7 +658,7 @@ void Session::AudioAck(const Request& request, uint32_t offset, bool done) {
 }
 
 void Session::WriteAudio(const Request& request, const cJSON* args) {
-    if (!audio_ready_) {
+    if (store_.capacity() == 0) {
         Error(request, "audio_unavailable");
         return;
     }
@@ -632,8 +688,8 @@ void Session::WriteAudio(const Request& request, const cJSON* args) {
         Reply(request, R"({"ok":true,"skip":true})");
         return;
     }
-    if (!PowerReady() || Expired()) {
-        Error(request, "low_power");
+    if (const auto* reason = WriteError(true)) {
+        Error(request, reason);
         return;
     }
 
@@ -647,8 +703,8 @@ void Session::WriteAudio(const Request& request, const cJSON* args) {
     Hash hash;
     Digest actual_hash{};
     auto reader = [&](uint8_t* dst, size_t max) -> size_t {
-        if (!PowerReady() || Expired()) {
-            error = "low_power";
+        if (const auto* reason = WriteError(true)) {
+            error = reason;
             return SIZE_MAX;
         }
         // A new or invalid write can fail before the first call to reader.
@@ -711,17 +767,14 @@ void Session::Dispatch(const Request& request) {
         SendStatus(request);
         return;
     }
-    if (!PowerReady()) {
-        Error(request, "low_power");
+    if (const auto* reason = WriteError(opcode == kAudioBegin || opcode == kFinish)) {
+        Error(request, reason);
         return;
     }
     if (opcode == kFinish && request.size == 1) {
-        if (nvs_set_u8(settings_, "done", 1) != ESP_OK || nvs_commit(settings_) != ESP_OK) {
-            Error(request, "finish_write");
-        } else {
-            finish_deadline_ = esp_timer_get_time() + kFinishGraceUs;
-            Reply(request, kOk);
-        }
+        finish_deadline_.store(esp_timer_get_time() + kFinishGraceUs);
+        Reply(request, kOk);
+        xSemaphoreGive(signal_);
         return;
     }
 
@@ -750,85 +803,102 @@ void Session::Dispatch(const Request& request) {
     }
 }
 
-void Session::Run() {
-    if (psa_crypto_init() != PSA_SUCCESS)
-        return;
+void Session::Worker(void* param) {
+    auto& session = *static_cast<Session*>(param);
+    auto& app = Application::GetInstance();
+    for (;;) {
+        if (const auto deadline = session.finish_deadline_.load()) {
+            if (esp_timer_get_time() >= deadline) {
+                app.Schedule([&app]() { app.Reboot(); });
+                vTaskSuspend(nullptr);
+            }
+            vTaskDelay(pdMS_TO_TICKS(25));
+            continue;
+        }
 
-    // A missing TOC is expected on a new unit. The probed geometry determines
-    // whether the hardware can accept its first audio file.
-    store_.Init();
-    audio_ready_ = store_.capacity() != 0;
-    signal_ = xSemaphoreCreateBinary();
-    if (!signal_)
-        return;
-    if (nimble_port_init() != ESP_OK) {
-        vSemaphoreDelete(signal_);
-        return;
+        Request request;
+        if (!session.ReadRequest(request))
+            continue;
+        if (request.data[0] == kAudioBegin) {
+            session.Dispatch(request);
+        } else {
+            // Key and Wi-Fi configuration read and write internal flash. Run
+            // these short operations on the application's internal-RAM stack.
+            app.Schedule([&session, request]() {
+                if (session.IsCurrent(request))
+                    session.Dispatch(request);
+            });
+        }
     }
+}
+
+bool Session::Start() {
+    if (authorized_) {
+        if (psa_crypto_init() != PSA_SUCCESS)
+            return false;
+        signal_ = xSemaphoreCreateBinary();
+        if (!signal_)
+            return false;
+    }
+    if (nimble_port_init() != ESP_OK) {
+        if (signal_)
+            vSemaphoreDelete(signal_);
+        return false;
+    }
+
     ble_svc_gap_init();
     ble_svc_gatt_init();
     ble_hs_cfg.sync_cb = Sync;
-    const ble_gatt_chr_def chars[] = {
-        {.uuid = &kChallenge.u, .access_cb = Access, .arg = reinterpret_cast<void*>(2),
+    ble_hs_cfg.reset_cb = Reset;
+    static const ble_gatt_chr_def chars[] = {
+        {.uuid = &kChallenge.u,
+         .access_cb = Access,
+         .arg = reinterpret_cast<void*>(2),
          .flags = BLE_GATT_CHR_F_READ},
-        {.uuid = &kRequest.u, .access_cb = Access, .arg = reinterpret_cast<void*>(3),
+        {.uuid = &kRequest.u,
+         .access_cb = Access,
+         .arg = reinterpret_cast<void*>(3),
          .flags = BLE_GATT_CHR_F_WRITE},
-        {.uuid = &kResponse.u, .access_cb = Access, .arg = reinterpret_cast<void*>(4),
+        {.uuid = &kResponse.u,
+         .access_cb = Access,
+         .arg = reinterpret_cast<void*>(4),
          .flags = BLE_GATT_CHR_F_READ},
         {},
     };
-    const ble_gatt_svc_def services[] = {
+    static const ble_gatt_svc_def services[] = {
         {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &kService.u, .characteristics = chars},
         {},
     };
     active_ = this;
-    const bool started = ble_att_set_preferred_mtu(247) == 0 &&
-                         ble_svc_gap_device_name_set(name_.c_str()) == 0 &&
-                         ble_gatts_count_cfg(services) == 0 &&
-                         ble_gatts_add_svcs(services) == 0 &&
-                         xTaskCreatePinnedToCore(Host, "factory_ble", CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE,
-                                                 this, 5, nullptr, CONFIG_BT_NIMBLE_PINNED_TO_CORE) ==
-                             pdPASS;
+    ble_npl_callout_init(&advertise_retry_, nimble_port_get_dflt_eventq(), RetryAdvertise, this);
+    TaskHandle_t worker = nullptr;
+    const bool started =
+        ble_svc_gap_device_name_set(name_.c_str()) == 0 &&
+        (!authorized_ ||
+         (ble_att_set_preferred_mtu(247) == 0 && ble_gatts_count_cfg(services) == 0 &&
+          ble_gatts_add_svcs(services) == 0 &&
+          xTaskCreateWithCaps(Worker, "wzh_ble_config", kWorkerStackSize, this, 1, &worker,
+                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS)) &&
+        xTaskCreatePinnedToCore(Host, "wzh_ble_host", CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, this,
+                                5, nullptr, CONFIG_BT_NIMBLE_PINNED_TO_CORE) == pdPASS;
     if (started) {
-        ESP_LOGI(kTag, "Factory BLE ready for commissioning, supported audio storage=%s",
-                 audio_ready_ ? "yes" : "no");
-        LogFactoryMemory("factory start");
-        while (!Expired() && !radio_failed_.load() && finish_deadline_ == 0) {
-            Request request;
-            if (ReadRequest(request))
-                Dispatch(request);
-        }
-        while (finish_deadline_ != 0 && esp_timer_get_time() < finish_deadline_ &&
-               !Board::GetInstance().IsAudioMaintenanceActive())
-            vTaskDelay(pdMS_TO_TICKS(25));
-        // Restart from a clean heap before starting the regular Wi-Fi/AFE
-        // tasks. If the window expired without FINISH, the next cold boot
-        // can retry commissioning.
-        if (Board::GetInstance().IsAudioMaintenanceActive()) {
-            // The board's normal power task is already releasing the latch.
-            Disconnect();
-            ble_gap_adv_stop();
-            while (true)
-                vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-        LogFactoryMemory("factory exit");
-        factory_exit = kFactoryExit;
-        esp_restart();
+        ESP_LOGI(kTag, "Bluetooth Audio Hub enabled, authorized=%s audio_storage=%s",
+                 authorized_ ? "yes" : "no", store_.capacity() != 0 ? "yes" : "no");
+        LogFactoryMemory("BLE startup");
+        return true;
     }
-    if (nimble_port_deinit() != ESP_OK) {
-        factory_exit = kFactoryExit;
-        esp_restart();
-    }
+
+    if (worker)
+        vTaskDeleteWithCaps(worker);
+    ble_npl_callout_deinit(&advertise_retry_);
+    nimble_port_deinit();
     active_ = nullptr;
-    vSemaphoreDelete(signal_);
-    return;
+    if (signal_)
+        vSemaphoreDelete(signal_);
+    return false;
 }
 
-void TryFactorySession() {
-    const bool exiting = esp_reset_reason() == ESP_RST_SW && factory_exit == kFactoryExit;
-    factory_exit = 0;
-    if (exiting)
-        return;
+bool LoadCredential(Digest& secret) {
     const auto* partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
                                                      ESP_PARTITION_SUBTYPE_DATA_NVS, kPartition);
     std::array<uint8_t, 32> header{};
@@ -836,64 +906,54 @@ void TryFactorySession() {
         esp_partition_read(partition, 0, header.data(), header.size()) != ESP_OK ||
         std::all_of(header.begin(), header.end(), [](uint8_t value) { return value == 0xff; }) ||
         nvs_flash_init_partition(kPartition) != ESP_OK)
-        return;
+        return false;
     FactoryPartitionGuard factory_partition;
 
     nvs_handle_t settings = 0;
-    if (nvs_open_from_partition(kPartition, kNamespace, NVS_READWRITE, &settings) != ESP_OK)
-        return;
-    Digest secret{};
+    if (nvs_open_from_partition(kPartition, kNamespace, NVS_READONLY, &settings) != ESP_OK)
+        return false;
     size_t size = secret.size();
-    uint8_t done = 0;
-    const auto done_status = nvs_get_u8(settings, "done", &done);
-    if ((done_status == ESP_OK || done_status == ESP_ERR_NVS_NOT_FOUND) && done == 0 &&
-        nvs_get_blob(settings, "secret", secret.data(), &size) == ESP_OK && size == secret.size()) {
-        std::array<uint8_t, 6> address{};
-        if (esp_read_mac(address.data(), ESP_MAC_WIFI_STA) == ESP_OK) {
-            const auto mac = Hex(address.data(), address.size());
-            const std::string_view product(Product().hub_product_id);
-            const char id = product == "dinosaur" ? 'd' : product == "crawling-panda" ? 'c' : 'r';
-            running.store(true);
-            // The board's usual latch, ADC, temperature and power task stay in
-            // charge. Audio codec, motion and networks remain uninitialized.
-            Board::GetInstance();
-            auto session = std::unique_ptr<Session>(new (std::nothrow) Session(
-                settings, secret, mac, std::string("WZH-") + id + "-" + mac));
-            if (session)
-                session->Run();
-            wzh_flash_deinit();
-            running.store(false);
-        }
-    }
-    mbedtls_platform_zeroize(secret.data(), secret.size());
+    const bool valid =
+        nvs_get_blob(settings, "secret", secret.data(), &size) == ESP_OK && size == secret.size();
     nvs_close(settings);
+    return valid;
 }
 
 }  // namespace
 
-void RunFactoryBle() {
-    TryFactorySession();
+void StartFactoryBle(AudioStore& store, const std::function<bool()>& interaction_busy) {
+    static std::unique_ptr<Session> session;
+    if (session)
+        return;
+
+    std::array<uint8_t, 6> address{};
+    if (esp_read_mac(address.data(), ESP_MAC_WIFI_STA) != ESP_OK)
+        return;
+    const auto mac = Hex(address.data(), address.size());
+    const std::string_view product(Product().hub_product_id);
+    const char id = product == "dinosaur" ? 'd' : product == "crawling-panda" ? 'c' : 'r';
+    Digest secret{};
+    const bool authorized = LoadCredential(secret);
+    auto candidate = std::unique_ptr<Session>(new (std::nothrow) Session(
+        store, interaction_busy, authorized, secret, mac, std::string("WZH-") + id + "-" + mac));
+    mbedtls_platform_zeroize(secret.data(), secret.size());
+    if (candidate && candidate->Start()) {
+        session = std::move(candidate);
+        return;
+    }
+    ESP_LOGW(kTag, "Bluetooth Audio Hub initialization failed");
 #if !CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
-    // The ordinary product session never starts the factory controller.
-    const size_t before = heap_caps_get_free_size(kInternalRam);
-    const esp_err_t released = esp_bt_mem_release(ESP_BT_MODE_BLE);
-    if (released != ESP_OK)
-        ESP_LOGW(kTag, "Cannot release idle BLE memory: %s", esp_err_to_name(released));
-    else
-        ESP_LOGI(kTag, "Normal boot BLE release: internal_free=%zu -> %zu", before,
-                 heap_caps_get_free_size(kInternalRam));
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE)
+        esp_bt_mem_release(ESP_BT_MODE_BLE);
 #endif
 }
-
-bool FactoryBleRunning() { return running.load(); }
 
 }  // namespace wzh
 
 #else
 
 namespace wzh {
-void RunFactoryBle() {}
-bool FactoryBleRunning() { return false; }
+void StartFactoryBle(AudioStore&, const std::function<bool()>&) {}
 }  // namespace wzh
 
 #endif

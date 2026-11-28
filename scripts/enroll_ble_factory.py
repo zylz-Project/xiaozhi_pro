@@ -93,12 +93,10 @@ def enroll(port: str, baud: int, product: str, registry_path: Path, reopen: bool
         if len(contents) != FACTORY_NVS_SIZE:
             raise ValueError('设备工位分区读取不完整')
         if sync and not reopen and contents != b'\xff' * FACTORY_NVS_SIZE:
-            # A normal update leaves both the credential and the device's done flag intact.
-            if mac in registry:
-                secret = choose_secret(registry, mac, product, contents, reopen=True)
-                sync_registration(mac, product, secret)
-            else:
-                print(f'{mac} 已有蓝牙工位凭据，保留原登记。')
+            if mac not in registry:
+                raise ValueError(f'{mac} 的蓝牙登记分区已有内容。本机缺少对应记录，请恢复原登记文件后重试。')
+            secret = choose_secret(registry, mac, product, contents, reopen=True)
+            sync_registration(mac, product, secret)
             return mac
         secret = choose_secret(registry, mac, product, contents, reopen)
         csv.write_text('key,type,encoding,value\nwzh_ble,namespace,,\n'
@@ -139,7 +137,8 @@ def main() -> int:
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'登记停止：{error}', file=sys.stderr)
         return 1
-    print(f'{variant} {mac} 蓝牙工位登记检查完成。')
+    print(f'{variant} {mac} 已同步 Audio Hub 蓝牙登记。' if args.sync
+          else f'{variant} {mac} 蓝牙登记完成。')
     return 0
 
 

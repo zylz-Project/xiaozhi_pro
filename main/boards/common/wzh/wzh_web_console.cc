@@ -176,8 +176,10 @@ void WebConsole::Configure(Options options) {
 }
 
 bool WebConsole::Start() {
+#if !CONFIG_WZH_FACTORY_BLE
     if (options_.hub)
         options_.hub->StartLanDiscovery();
+#endif
     if (started_.exchange(true)) {
         return true;
     }

@@ -577,13 +577,13 @@ if BOARD_TYPE_WZH_DINOSAUR
 endif
 
 config WZH_FACTORY_BLE
-    bool "Enable BLE factory commissioning"
+    bool "Enable Audio Hub BLE configuration"
     depends on BT_NIMBLE_ENABLED
     depends on BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA || BOARD_TYPE_WZH_DINOSAUR
     default y
     help
-        Run the factory service before normal startup when a per-device
-        commissioning credential is provisioned in the factory NVS partition.
+        Advertise during normal operation. Allow configuration writes when
+        the factory NVS partition holds a valid per-device credential.
 
 config WZH_AUDIO_SYNC_SERVER
     string

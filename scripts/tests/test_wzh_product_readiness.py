@@ -624,6 +624,12 @@ void run_pending_task() {
 }
 
 struct AudioStore {};
+AudioStore* ble_store = nullptr;
+std::function<bool()> ble_interaction_busy;
+void StartFactoryBle(AudioStore& store, const std::function<bool()>& interaction_busy) {
+    ble_store = &store;
+    ble_interaction_busy = interaction_busy;
+}
 struct AudioHub {
     enum class Job { kCheck, kUpdate, kPresence };
     enum class Status { kIdle, kError };
@@ -657,7 +663,11 @@ struct AudioHub {
 int main() {
     AudioStore store;
     AudioHub hub;
-    hub.ConfigureForFactory(&store, [] { return false; });
+    bool interaction_busy = true;
+    hub.ConfigureForFactory(&store, [&] { return interaction_busy; });
+    assert(ble_store == &store && ble_interaction_busy());
+    interaction_busy = false;
+    assert(!ble_interaction_busy());
     assert(created == 0 && !hub.job_running_ && hub.checks == 0);
     assert(!hub.RequestUpdate({}));
     assert(hub.RequestCheck());
@@ -766,8 +776,6 @@ int main(){
 #include <cstdint>
 #include <functional>
 namespace wzh {
-bool factory_ble_running=false;
-bool FactoryBleRunning(){return factory_ble_running;}
 bool OnboardingBlocksConversation(){return false;}
 void PrepareOnboardingDoubleClick(){}
 void NotifyIdleInteraction(){}
@@ -859,14 +867,6 @@ int main(){
     sample(separate,3300,true,5);sample(separate,100,true,3);sample(separate,3300,true,38);
     sample(separate,100,true,3);sample(separate,3300,true,4);
     assert(Application::GetInstance().toggles==2&&separate.shutdowns==0);
-    // Commissioning owns the radio and audio has not started. Keep the
-    // shutdown gesture available, but do not queue a conversation toggle.
-    wzh::factory_ble_running=true;
-    Power factory;
-    sample(factory,3300,true,10);sample(factory,100,true,5);sample(factory,3300,true,5);
-    sample(factory,100,true,5);sample(factory,3300,true,5);
-    assert(Application::GetInstance().toggles==2&&factory.shutdowns==0);
-    sample(factory,100,true,85);assert(factory.shutdowns>=1);
 }
 '''
         for board,stem,_ in BOARDS:

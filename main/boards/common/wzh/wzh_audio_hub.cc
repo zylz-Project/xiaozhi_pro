@@ -1,5 +1,6 @@
 #include "wzh_audio_hub.h"
 #include "wzh_developer_session.h"
+#include "wzh_factory_ble.h"
 #include "wzh_sound_score.h"
 
 #include <algorithm>
@@ -188,6 +189,8 @@ bool AudioHub::EnsureInitialized() {
 void AudioHub::ConfigureForFactory(AudioStore* store, std::function<bool()> interaction_busy) {
     store_ = store;
     interaction_busy_ = std::move(interaction_busy);
+    if (store_)
+        StartFactoryBle(*store_, interaction_busy_);
 }
 
 void AudioHub::StartLanDiscovery() {

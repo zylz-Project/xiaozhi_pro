@@ -13,7 +13,6 @@
 #include "application.h"
 #include "assets/lang_config.h"
 #include "config.h"
-#include "wzh_factory_ble.h"
 #include "wzh_fast_battery_start.h"
 #include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
@@ -469,7 +468,7 @@ void PandaPower::Task() {
                             if (click_count >= 2) {
                                 click_count = 0;
                                 ESP_LOGI(TAG, "Power key double click: toggle chat");
-                                if (!wzh::FactoryBleRunning() && !wzh::OnboardingBlocksConversation()) {
+                                if (!wzh::OnboardingBlocksConversation()) {
                                     Application::GetInstance().ToggleConversation();
                                 }
                             }
