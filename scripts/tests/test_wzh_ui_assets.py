@@ -39,8 +39,8 @@ class AssetPackTest(unittest.TestCase):
             for name in ('device-detail', 'index-app', 'index-view'):
                 self.assertNotIn(f'js/{name}.js', files)
                 self.assertNotIn(f'js/{name}.js'.encode(), page)
-            self.assertLess(bundle.index(b'Device-backed actions'), bundle.index(b'var states ='))
-            self.assertLess(bundle.index(b'var states ='), bundle.index(b'params.get("view")'))
+            self.assertLess(bundle.index(b'Device-backed actions'), bundle.index(b'function mountAssistant()'))
+            self.assertLess(bundle.index(b'function mountAssistant()'), bundle.index(b'params.get("view")'))
             for name in ('js/theme.js', 'js/product.js', 'js/editor-focus.js', 'js/guide.js'):
                 url = f'{name}?v={revision}'.encode()
                 self.assertIn(url, page)

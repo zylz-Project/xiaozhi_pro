@@ -242,6 +242,9 @@ class BuildDefaultAssetsTest(unittest.TestCase):
         body = {
             "hui hui zuo shou": ("local:wave_left", {"crawl"}),
             "hui hui you shou": ("local:wave_right", {"crawl"}),
+            "guo lai": ("local:crawl", {"crawl"}),
+            "lai wo zhe bian": ("local:crawl", {"crawl"}),
+            "bie guo lai": ("local:stop", {"crawl"}),
             "wang qian pa": ("local:crawl", {"crawl"}),
             "shuai shuai wei ba": ("local:wag_tail", {"tail", "dinosaur"}),
             "tai tai tou": ("local:look_up", {"dinosaur"}),

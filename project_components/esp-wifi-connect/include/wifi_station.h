@@ -103,7 +103,7 @@ private:
     bool persistent_ap_ = false;
     bool was_connected_ = false;  // Track if we were connected before disconnection
 
-    void HandleScanResult();
+    void HandleScanResult(bool succeeded);
     void StartConnect();
     void UpdateScanInterval();  // Exponential backoff for scan interval
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id,

@@ -45,12 +45,13 @@
 
 ## 接入与兼容
 
-- 保留参考版本的北京地域 `qwen-audio-3.1-tts-flash`、流式 SSE 合成、受限音频缓冲、音色查询和创建结果未确认保护。模型与接口见阿里官方的 [模型说明](https://help.aliyun.com/zh/model-studio/tts-model)、[复刻接口](https://help.aliyun.com/zh/model-studio/voice-clone-design-http-api) 和 [系统音色](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list)。
+- 音色复刻使用北京地域的 `qwen-audio-3.1-tts-flash`。查询和创建音色使用 HTTP。模型与接口见阿里官方的 [模型说明](https://help.aliyun.com/zh/model-studio/tts-model)、[复刻接口](https://help.aliyun.com/zh/model-studio/voice-clone-design-http-api) 和 [系统音色](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list)。
 - 三款板通过可选 `Board` 接口获取服务；其他开发板默认没有此能力。公共模块不包含具体板型或其引脚配置。
 - 设备麦克风录音仍走现有采样器；手机上传的 PCM 进入同一上传/创建工作任务。两种方式共用音色列表和创建预留；每个入口有忙状态，跨入口同时发起时可能提示忙。播放和试听复用唯一 AudioService 播放任务，经过现有音质、增益、保护与播放参考链路，没有新增 I2S 播放通道。
 - 本地选声开始时关闭旧聊天通道，结束后在后台重连；旧回复和旧工作任务按代次隔离。新一轮继续使用既有 WebSocket 或 MQTT/UDP 协议。
 - 后台重连持有协议对象，旧对象可能比主流程存活更久。协议替换或重置时单独失效其回调代次，迟到的音频、关闭和错误不能改变新会话；网络错误和连接提示回到应用任务处理。
-- Wi-Fi 合成播放使用 24 kHz PCM，恐龙 4G 使用经 ML307 AT 传输的 Ogg/Opus。两种路径复用同一扬声器任务。 [恐龙 4G 与验收](../hardware/dinosaur_ml307_2026-11-15.md)
+- Wi-Fi 合成在同一个 WebSocket 任务里连续提交本轮文本，接收 24 kHz PCM。首批音频前连接或任务失败时可回退到 HTTP 流式合成。Wi-Fi 收到首个 60 毫秒 PCM 帧即可交给播放器。连续的小片段最多等 20 毫秒合并一次。播放中断流后，依据缺音次数将恢复缓冲提高至最多 300 毫秒。PCM 环形缓冲区优先在 PSRAM 中申请 192,000 字节；连续空间不足时依次尝试 96,000 和 48,000 字节。串口用 `Ali duplex first PCM` 和 `Ali PCM buffer underruns` 检查首包和较长的补缓冲。 [百炼 WebSocket 接入指南](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-websocket-api)
+- 恐龙 4G 使用经 ML307 AT 传输的 Ogg/Opus。两种路径复用同一扬声器任务。 [恐龙 4G 与验收](../hardware/dinosaur_ml307_2026-11-15.md)
 - 恐龙 4G 若只有一个不超过 36 字节的片段且尚未收到本轮结束，允许从入队起最多等 1.8 秒，减少重复 HTTPS 请求造成的句间停顿。收到下一段或本轮结束会立即重新检查。上一笔合成占用的排队时间计入等待窗口。启用串口日志时，`text_queue_ms` 记录最早的文本片段从入队到被取出的时间，`Ali first Opus packet` 记录发起合成到收到首个音频包的耗时。
 - 新的 PCM 流结束后，按播放代次提交尾音排空；旧工作任务不能结束新一轮声音。配置按每轮快照使用，取消和设置失败保留已有可用配置。
 - NVS 沿用参考版 `voice_tts` 命名空间，支持旧 `ali_voice` 到当前／上一音色单条记录的迁移。创建结果未确认时暂停重复创建，先刷新列表核对；不自动重发可能已经成功的创建请求。

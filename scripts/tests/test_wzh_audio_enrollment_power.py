@@ -14,6 +14,7 @@ class EnrollmentAudioPowerTest(unittest.TestCase):
         code=r'''
 #include <cassert>
 #include <chrono>
+#include <mutex>
 constexpr int AUDIO_POWER_TIMEOUT_MS=15000,AS_EVENT_AUDIO_INPUT_STOP_REQUEST=16;
 int stop_requests=0,timer_stops=0;
 void xEventGroupSetBits(void*,int){++stop_requests;}
@@ -24,6 +25,7 @@ struct Codec {bool in=true,out=true,is_duplex=false;
 struct Board {bool hold=false;static Board& GetInstance(){static Board b;return b;}
  bool KeepAudioOutputEnabled(){return hold;}};
 struct AudioService {Codec codec;Codec* codec_=&codec;void* event_group_=nullptr;void* audio_power_timer_=nullptr;
+ std::mutex audio_queue_mutex_;
  std::chrono::steady_clock::time_point last_input_time_,last_output_time_;
  void CheckAndUpdateAudioPowerState();};
 '''+body+r'''

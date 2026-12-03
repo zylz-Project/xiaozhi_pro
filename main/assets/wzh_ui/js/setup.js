@@ -24,7 +24,24 @@
     el.setAttribute('aria-hidden', String(!visible));
   }
   function save(key, value) {
-    try { sessionStorage.setItem(key, value); } catch (e) { /* The device also sends a cookie. */ }
+    try {
+      if(value===null)sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key,value);
+    } catch (e) { /* Storage may be disabled in a captive browser. */ }
+  }
+  function rememberJob(pending) {
+    save('wzh_setup_pending',pending?JSON.stringify(pending):null);
+    // Keep the setup page reachable if the device comes online during a reload.
+    try { document.cookie='wzh_setup_job='+(pending?encodeURIComponent(pending.job):'')+
+      '; Path=/setup; SameSite=Strict; Max-Age='+(pending?120:0); } catch(e) {}
+  }
+  function pendingJob() {
+    try {
+      const p=JSON.parse(sessionStorage.getItem('wzh_setup_pending'));
+      if(p && /^[a-f0-9]{32}$/.test(p.job) && typeof p.ssid==='string' &&
+        p.until>Date.now() && p.until<=Date.now()+120000)return p;
+    } catch(e) {}
+    return null;
   }
   let toastTimer;
   function toast(msg) {
@@ -48,7 +65,7 @@
     })().finally(()=>{ wifiTransport=null; });
     return wifiTransport;
   }
-  async function scan(network) {
+  async function scan() {
     if (scanning||busy) return;
     scanning=true;
     $('scanBtn').disabled=true; $('scanBtn').classList.add('spin');
@@ -58,19 +75,20 @@
     const list=$('netList'), hadResults=list.childElementCount>0;
     list.setAttribute('aria-busy','true');
     try {
-      if(!network)await ensureWifiTransport();
       // The firmware fills its scan cache asynchronously, so a single request
       // often returns the previous (empty) result. A scan can also briefly
       // switch the AP channel, so tolerate short fetch failures while the
       // phone rejoins and keep polling instead of abandoning the list.
-      let aps=[], answered=false, lastError=null;
+      let aps=[], complete=false, answered=false, lastError=null;
       const scanDeadline=Date.now()+15000;
       while (!busy&&Date.now()<scanDeadline) {
         try {
           const d=await api('/scan',undefined,Math.min(3000,scanDeadline-Date.now()));
           answered=true; lastError=null;
-          aps=(d.aps||[]).filter(ap=>!(online&&ap.current));
-          if (aps.length) break;
+          const records=d.aps||[];
+          aps=records.filter(ap=>!(online&&ap.current));
+          complete=d.fresh??(records.length>0);
+          if (complete) break;
         } catch(e) {
           if(e.status) throw e;
           lastError=e;
@@ -79,7 +97,7 @@
         if (remaining>0) await wait(Math.min(700,remaining));
       }
       if(busy)return;
-      if(!aps.length&&hadResults){
+      if(!complete&&hadResults){
         $('scanMeta').textContent='暂未收到新结果，仍显示上次扫描';
         return;
       }
@@ -110,12 +128,13 @@
           selected=ap;
           const open=ap.auth===0;
           $('pwLayer').dataset.openNetwork=String(open);
+          $('pwLayer').dataset.savedNetwork=String(!!ap.saved);
           $('pwTitle').textContent='连接到 '+ap.ssid;
           $('pwSsid').textContent=ap.ssid;
-          $('pwSub').textContent=open?'这是开放网络，可直接连接':'输入这个 Wi-Fi 的密码';
+          $('pwSub').textContent=open?'这是开放网络，可直接连接':ap.saved?'可直接用已保存的密码连接。密码改了就在下方输入新密码。':'输入这个 Wi-Fi 的密码';
           $('pwInput').value='';
           $('pwInput').type='password';
-          $('pwInput').placeholder=open?'无需密码':'请输入 Wi-Fi 密码';
+          $('pwInput').placeholder=open?'无需密码':ap.saved?'留空使用已保存的密码':'请输入 Wi-Fi 密码';
           $('pwPeek').setAttribute('aria-label','显示密码');
           $('pwError').textContent='';
           show('pwLayer',true);
@@ -123,8 +142,10 @@
         rows.append(row);
       }
       list.replaceChildren(rows);
-      $('scanMeta').textContent=aps.length+' 个网络';
+      $('scanMeta').textContent=!complete&&aps.length?'暂未收到新结果，显示已知网络':aps.length+' 个网络';
       $('netEmpty').hidden=aps.length>0;
+      if(complete&&!aps.length&&online)
+        $('netEmpty').textContent='暂未发现其他网络，可以手动输入网络名称';
       if (!aps.length && !answered && lastError)
         $('netEmpty').textContent='扫描暂时中断，请确认手机仍连接设备热点后重试';
     } catch(e) {
@@ -140,18 +161,45 @@
       $('scanBtn').disabled=busy; $('scanBtn').classList.remove('spin');
     }
   }
-  async function connect(ssid,password,error,button) {
+  async function waitForJob({job,until},progress,submitError) {
+    const path='/api/setup/status?job='+encodeURIComponent(job);
+    while(Date.now()<until) {
+      let s;
+      try { s=await api(path,undefined,Math.min(3000,until-Date.now())); }
+      catch(e) {
+        if(e.status===401)throw submitError||new Error('配网任务已结束，请重新选择网络');
+        if(e.status===403)throw e;
+        progress.textContent='手机与设备暂时断开，连回设备热点后会继续查询…';
+      }
+      if(s?.phase==='failed')throw new Error(s.error?.message||'连接失败');
+      if(s?.phase==='connecting')progress.textContent='设备正在连接 Wi-Fi，请保持手机连接设备热点…';
+      if(s?.phase==='online'&&s.net_state==='ONLINE'&&s.ctx){
+        save('wzh_done',s.ctx);
+        save('wzh_done_at',String(Date.now()));
+        rememberJob(null);
+        location.replace('/done');
+        return;
+      }
+      await wait(Math.max(0,Math.min(750,until-Date.now())));
+    }
+    throw new Error('连接状态查询超时，请确认手机连接设备热点后重试');
+  }
+  async function connect(ssid,password,error,button,useSaved=false) {
     if (busy) { error.textContent='上一项连接还在进行，请稍候'; return; } if (!ssid || new TextEncoder().encode(ssid).length>32 || new TextEncoder().encode(password).length>64) { error.textContent='请检查网络名称和密码'; return; }
     WzhEditorFocus.blurWithin(button.closest('.layer'));
     busy=true; button.disabled=true; $('scanBtn').disabled=true;
+    $('setupBanner').hidden=true;
     error.textContent='正在连接，请保持手机连接设备热点…';
     try {
       await ensureWifiTransport();
       let job=window.crypto?.getRandomValues ? Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
         byte=>byte.toString(16).padStart(2,'0')).join('') : undefined;
+      const until=Date.now()+120000;
+      save('wzh_setup_ssid',ssid);
+      if(job)rememberJob({job,ssid,until});
       let submitError;
       try {
-        const r=await api('/submit',{ssid,password,job});
+        const r=await api('/submit',useSaved?{ssid,use_saved:true,job}:{ssid,password,job});
         job=r.job||job;
       } catch(e) {
         if(!job||e.status)throw e;
@@ -159,30 +207,22 @@
         error.textContent='连接暂时中断，正在查询配网进度…';
       }
       if(!job)throw new Error('设备未返回配网任务，请重试');
-      save('wzh_setup_ssid',ssid);
-      const deadline=Date.now()+120000;
-      const jobStatus='/api/setup/status?job='+encodeURIComponent(job);
-      while(Date.now()<deadline) {
-        let s;
-        try { s=await api(jobStatus,undefined,3000); }
-        catch(e) {
-          if(e.status===401)throw submitError||e;
-          error.textContent='连接暂时中断，正在重新查询…';
-        }
-        if(s?.phase==='failed')throw new Error(s.error?.message||'连接失败');
-        if(s?.phase==='online'&&s.net_state==='ONLINE'&&s.ctx){
-          save('wzh_done',s.ctx);
-          save('wzh_done_at',String(Date.now()));
-          location.replace('/done');
-          return;
-        }
-        await wait(750);
-      }
-      throw new Error('连接状态查询超时，请确认手机连接设备热点后重试');
-    } catch(e) { if(!loginFor(e)) error.textContent=e.message; }
+      const pending={job,ssid,until};
+      rememberJob(pending);
+      await waitForJob(pending,error,submitError);
+    } catch(e) { rememberJob(null); if(!loginFor(e)) error.textContent=e.message; }
     finally { busy=false; button.disabled=false; $('scanBtn').disabled=scanning; }
   }
-  $('pwConnect').onclick=()=>connect(selected?.ssid || '', $('pwInput').value, $('pwError'), $('pwConnect'));
+  $('pwConnect').onclick=()=>{
+    if(!selected)return;
+    const open=selected.auth===0;
+    const password=open?'':$('pwInput').value;
+    if(!open&&!selected.saved&&!password){
+      $('pwError').textContent='请输入这个 Wi-Fi 的密码';
+      return;
+    }
+    return connect(selected.ssid,password,$('pwError'),$('pwConnect'),!open&&selected.saved&&!password);
+  };
   $('manualConnect').onclick=()=>connect($('manualSsid').value,$('manualPw').value,$('manualError'),$('manualConnect'));
   for (const [field, button] of [['pwInput','pwConnect'],['manualSsid','manualConnect'],['manualPw','manualConnect']]) {
     $(field).addEventListener('keydown', e=>{
@@ -191,7 +231,7 @@
   }
   $('scanBtn').onclick=()=>{
     switchNeedsRetry=false;
-    return initialized ? scan() : refreshStatus();
+    return refreshStatus(true);
   };
   $('manualSsidBtn').onclick=()=>show('manualLayer',true); $('setupBack').onclick=()=>location.href=authenticated?'/':'/login?next=/';
   document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{if(busy){toast('正在连接，请稍候');return;}show(b.dataset.close,false);});
@@ -201,20 +241,19 @@
     $(prefix+'Peek').setAttribute('aria-label',input.type==='password'?'显示密码':'隐藏密码');
   });
   function showStartupNotice(s) { const el=$('startupNotice'); const text=s.startup_notice||''; el.textContent=text; el.hidden=!text; }
-  async function refreshStatus() {
+  async function refreshStatus(rescan=false) {
     if (document.hidden || checkingStatus || busy) return;
     checkingStatus = true;
     let switching = false;
     try {
       const status = await api('/api/status', undefined, 3000);
       showStartupNotice(status);
-      if (initialized) return;
       const dinosaur = status.build === 'wzh-dinosaur';
       authenticated = status.authenticated??!!status.wifi?.connected;
       $('setupBack').hidden = !(authenticated||status.wifi?.connected||dinosaur);
       if(switchNeedsRetry&&(status.transport!=='wifi'||status.transport_switch?.state==='pending'))return;
       switching=dinosaur&&(status.transport!=='wifi'||status.transport_switch?.state==='pending');
-      const network = await ensureWifiTransport(status);
+      const network = !initialized||rescan ? await ensureWifiTransport(status) : status;
       switchNeedsRetry=false;
       online = !!network.wifi?.connected;
       authenticated = network.authenticated??online;
@@ -244,24 +283,39 @@
       if (window.PandaProduct) {
         PandaProduct.updateDeviceStatus(network);
       }
+      const firstVisit=!initialized;
       initialized = true;
-      await scan(network);
-      if (window.PandaGuide)
+      if(firstVisit||rescan)await scan();
+      if (firstVisit&&window.PandaGuide)
         PandaGuide.auto(mode === 'change' ? 'setupChange' : mode === 'offline' ? 'setupOffline' : 'setupFirst');
     } catch (e) {
-      if (!initialized && !loginFor(e)) {
+      if (!loginFor(e)) {
         if(switching)switchNeedsRetry=true;
         $('scanMeta').textContent=switching?e.message:'正在恢复与设备的连接…';
         $('netEmpty').textContent=switching?'请保持手机连接设备热点，点击刷新可重试'
                                          :'请确认手机仍连接设备热点，也可以点击刷新';
-        $('netEmpty').hidden=false;
+        $('netEmpty').hidden=$('netList').childElementCount>0;
       }
     } finally {
       checkingStatus = false;
     }
   }
-  window.addEventListener('pageshow', refreshStatus);
-  document.addEventListener('visibilitychange', refreshStatus);
-  setInterval(refreshStatus,5000);
-  refreshStatus();
+  async function start() {
+    const pending=pendingJob();
+    if(pending) {
+      busy=true;
+      $('scanBtn').disabled=$('manualSsidBtn').disabled=true;
+      $('setupBanner').hidden=false;
+      const progress=$('setupBannerText');
+      progress.textContent='正在查询「'+pending.ssid+'」的连接进度…';
+      try { await waitForJob(pending,progress); return; }
+      catch(e) { rememberJob(null); progress.textContent=e.message; }
+      finally { busy=false; $('scanBtn').disabled=$('manualSsidBtn').disabled=false; }
+    }
+    await refreshStatus();
+  }
+  window.addEventListener('pageshow',()=>refreshStatus());
+  document.addEventListener('visibilitychange',()=>refreshStatus());
+  setInterval(()=>{ if(!initialized||!$('startupNotice').hidden)refreshStatus(); },5000);
+  start();
 })();

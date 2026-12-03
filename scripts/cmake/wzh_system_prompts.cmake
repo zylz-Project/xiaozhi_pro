@@ -10,6 +10,9 @@ get_filename_component(WZH_SYSTEM_VOICE_ROOT "${CONFIG_WZH_SYSTEM_PROMPT_ROOT}"
                        ABSOLUTE BASE_DIR "${PROJECT_DIR}")
 set(WZH_SYSTEM_VOICE_DIR "${WZH_SYSTEM_VOICE_ROOT}/${WZH_SYSTEM_VOICE_PROFILE}")
 file(GLOB WZH_SYSTEM_VOICE_FILES "${WZH_SYSTEM_VOICE_DIR}/*.ogg")
+set(WZH_INTERACTION_MANIFEST "${PROJECT_DIR}/main/assets/wzh_interaction_prompts.json")
+set(WZH_INTERACTION_VOICE_DIR "${PROJECT_DIR}/main/assets/wzh_interaction_voices/${WZH_SYSTEM_VOICE_PROFILE}")
+file(GLOB WZH_INTERACTION_VOICE_FILES "${WZH_INTERACTION_VOICE_DIR}/*.ogg")
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(WZH_SYSTEM_VOICE_VALIDATE_ARGS "")
@@ -27,22 +30,51 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     if(NOT WZH_SYSTEM_VOICE_RESULT EQUAL 0)
         message(FATAL_ERROR "Product system-voice pack rejected: ${WZH_SYSTEM_VOICE_ERROR}")
     endif()
+    execute_process(
+        COMMAND python3 "${PROJECT_DIR}/scripts/audio/prepare_wzh_system_prompts.py"
+                --validate --profile "${WZH_SYSTEM_VOICE_PROFILE}"
+                --manifest "${WZH_INTERACTION_MANIFEST}" --output "${WZH_INTERACTION_VOICE_DIR}"
+        RESULT_VARIABLE WZH_INTERACTION_VOICE_RESULT
+        OUTPUT_QUIET
+        ERROR_VARIABLE WZH_INTERACTION_VOICE_ERROR
+    )
+    if(NOT WZH_INTERACTION_VOICE_RESULT EQUAL 0)
+        message(FATAL_ERROR "Product interaction-voice pack rejected: ${WZH_INTERACTION_VOICE_ERROR}")
+    endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${WZH_SYSTEM_VOICE_DIR}/pack.json"
         "${PROJECT_DIR}/main/assets/wzh_system_prompts.json"
         "${PROJECT_DIR}/scripts/audio/prepare_wzh_system_prompts.py"
-        ${WZH_SYSTEM_VOICE_FILES})
+        "${PROJECT_DIR}/scripts/audio/volcengine_tts.py"
+        ${WZH_SYSTEM_VOICE_FILES}
+        "${WZH_INTERACTION_MANIFEST}"
+        "${WZH_INTERACTION_VOICE_DIR}/pack.json"
+        ${WZH_INTERACTION_VOICE_FILES})
 endif()
+
+function(wzh_stage_voice_file source output)
+    if(CMAKE_BUILD_EARLY_EXPANSION)
+        set(${output} "${source}" PARENT_SCOPE)
+        return()
+    endif()
+    get_filename_component(name "${source}" NAME)
+    set(staged "${CMAKE_CURRENT_BINARY_DIR}/wzh_voice_assets/${name}")
+    # configure_file updates the staged copy when bytes change, even if a
+    # restored recording has a timestamp older than its embedded assembly.
+    configure_file("${source}" "${staged}" COPYONLY)
+    set(${output} "${staged}" PARENT_SCOPE)
+endfunction()
 
 foreach(VOICE_FILE IN LISTS WZH_SYSTEM_VOICE_FILES)
     get_filename_component(VOICE_NAME "${VOICE_FILE}" NAME)
+    wzh_stage_voice_file("${VOICE_FILE}" EMBEDDED_VOICE)
     set(VOICE_REPLACED FALSE)
     foreach(SOUND_LIST LANG_SOUNDS COMMON_SOUNDS)
         foreach(ORIGINAL_FILE IN LISTS ${SOUND_LIST})
             get_filename_component(ORIGINAL_NAME "${ORIGINAL_FILE}" NAME)
             if(ORIGINAL_NAME STREQUAL VOICE_NAME)
                 list(REMOVE_ITEM ${SOUND_LIST} "${ORIGINAL_FILE}")
-                list(APPEND ${SOUND_LIST} "${VOICE_FILE}")
+                list(APPEND ${SOUND_LIST} "${EMBEDDED_VOICE}")
                 set(VOICE_REPLACED TRUE)
             endif()
         endforeach()
@@ -50,4 +82,11 @@ foreach(VOICE_FILE IN LISTS WZH_SYSTEM_VOICE_FILES)
     if(NOT VOICE_REPLACED)
         message(FATAL_ERROR "Unknown product prompt basename: ${VOICE_NAME}")
     endif()
+endforeach()
+
+foreach(VOICE_FILE IN LISTS WZH_INTERACTION_VOICE_FILES)
+    wzh_stage_voice_file("${VOICE_FILE}" EMBEDDED_VOICE)
+    list(APPEND COMMON_SOUNDS "${EMBEDDED_VOICE}")
+    get_filename_component(VOICE_NAME "${VOICE_FILE}" NAME_WE)
+    list(APPEND WZH_EXTRA_COMMON_ARGS --extra-common "${VOICE_NAME}")
 endforeach()

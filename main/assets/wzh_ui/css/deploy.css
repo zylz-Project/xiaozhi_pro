@@ -48,6 +48,12 @@ body { background: #f6eadc !important; overflow-x: hidden; }
   font-size: 13px;
   line-height: 1.5;
 }
+.portal-hint a:not([hidden]) {
+  color: var(--accent-deep);
+  display: inline-block;
+  padding: 3px 2px;
+  text-underline-offset: 2px;
+}
 
 .wzh-voice-dialog {
   box-sizing: border-box; width: min(88vw, 370px); padding: 22px; border: 1px solid #dbcfc0;

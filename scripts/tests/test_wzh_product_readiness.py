@@ -279,7 +279,9 @@ int wzh_flash_erase_unit(uint32_t address){++erases;assert(address>=512);std::fi
 struct AudioFileInfo{char name[64]={};uint32_t offset=0,size=0,sample_rate=0,duration_ms=0;char category[16]={};};
 struct WritingGuard{std::atomic<bool>&flag;~WritingGuard(){flag=false;}};
 struct AudioStore{
+    enum class Layout { kTocV3, kUnreadable };
     static constexpr int kMaxFiles=32;std::atomic<bool>writing_{false};std::mutex mutex_;
+    Layout layout_=Layout::kTocV3;
     std::vector<AudioFileInfo>files_;uint32_t erase_size_=256,program_size_=16,data_start_=256;
     uint64_t capacity_=65536;bool commit_fail=false;
     uint64_t UsedBytesLocked(){uint64_t n=0;for(auto& f:files_)n=std::max(n,uint64_t(f.offset)+f.size);return n;}
@@ -299,9 +301,13 @@ int main(){
         auto snapshot=store.Snapshot();assert(snapshot[0].offset==0); // Must not wait on the network's catalogue lock.
         if(oversized)return size+1;
         if(fail&&read>0)return SIZE_MAX;
-        size_t n=std::min(size,audio.size()-read);if(fail)n=std::min(n,size_t(24));
+        size_t n=std::min({size,audio.size()-read,size_t(3)}); // Header markers span several reads.
         std::memcpy(out,audio.data()+read,n);read+=n;return n;
     };
+    store.layout_=AudioStore::Layout::kUnreadable;
+    assert(!store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+    assert(read==0&&erases==0&&!store.writing_&&store.files_[0].offset==0);
+    store.layout_=AudioStore::Layout::kTocV3;
     for(int failure=0;failure<4;++failure){
         read=0;fail=failure==0;store.commit_fail=failure==1;oversized=failure==2;
         allocation_fails=failure==3;int previous_erases=erases;
@@ -900,16 +906,17 @@ int main(){
     c.pet_.Touch(3,300);
     assert(c.pet_.PollTouch(300)==wzh::TouchResponse::kNone);
     assert(c.listens==0&&c.audio.stops==1);
+    const auto entered=c.intent_generation_.load();assert(entered==__ENTERED__);
     c.pending_expression_=2;c.speaking_=true;c.SetConversationActive(false);
-    assert(!c.speaking_&&c.pending_expression_==-1&&c.intent_generation_==1);
-    c.SetConversationActive(false);assert(c.intent_generation_==1&&c.listens==0);
+    assert(!c.speaking_&&c.pending_expression_==-1&&c.intent_generation_==entered+1);
+    c.SetConversationActive(false);assert(c.intent_generation_==entered+1&&c.listens==0);
     c.SetConversationActive(true);assert(c.listens==0&&c.audio.stops==2);
 }
 '''
         for board,stem,cls in BOARDS:
             source=(ROOT/'main/boards'/board/(stem+'_controller.cc')).read_text()
             method=queue_function(source,'void '+cls+'::SetConversationActive(').replace(cls+'::','Controller::')
-            with self.subTest(board=board):self.run_cpp(harness.replace('__METHOD__',method))
+            with self.subTest(board=board):self.run_cpp(harness.replace('__METHOD__',method).replace('__ENTERED__','1' if board=='wzh_dinosaur' else '0'))
 
     def test_factory_audio_write_waits_for_thirty_seconds_of_quiet_on_all_three_products(self):
         harness=r'''

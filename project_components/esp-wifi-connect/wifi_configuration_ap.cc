@@ -42,14 +42,9 @@ WifiConfigurationAp::WifiConfigurationAp() {
 
 void WifiConfigurationAp::UpdateAccessPoints(const wifi_ap_record_t* records, size_t count) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!records || count == 0) {
-        portal_access_point_count_ = 0;
-        return;
-    }
-
     // The station provides at most 32 records, in descending RSSI order.
     constexpr size_t kPortalScanLimit = 32;
-    const size_t record_count = std::min(count, kPortalScanLimit);
+    const size_t record_count = records ? std::min(count, kPortalScanLimit) : 0;
     if (record_count > portal_access_point_capacity_) {
         auto* cache = static_cast<PortalAccessPoint*>(heap_caps_malloc_prefer(
             record_count * sizeof(PortalAccessPoint), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
@@ -82,15 +77,17 @@ void WifiConfigurationAp::UpdateAccessPoints(const wifi_ap_record_t* records, si
         point.rssi = record.rssi;
         point.authmode = record.authmode;
     }
+    portal_scan_completed_ms_ = static_cast<uint64_t>(esp_timer_get_time()) / 1000;
 }
 
-void WifiConfigurationAp::VisitAccessPoints(
+uint64_t WifiConfigurationAp::VisitAccessPoints(
     const std::function<bool(const PortalAccessPoint&)>& visitor) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < portal_access_point_count_; ++i) {
         if (!visitor(portal_access_points_[i]))
             break;
     }
+    return portal_scan_completed_ms_;
 }
 
 WifiConfigurationAp::~WifiConfigurationAp() {

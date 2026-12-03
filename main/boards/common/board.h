@@ -17,6 +17,8 @@
 #include "camera.h"
 #include "led/led.h"
 
+struct ConversationWaitClips;
+
 /**
  * Network events for unified callback
  */
@@ -52,6 +54,14 @@ struct NetworkTransportSwitchStatus {
     State state = State::kIdle;
     bool cellular = false;
     uint32_t id = 0;
+};
+
+struct FactoryWritePowerStatus {
+    int voltage_mv = 0;
+    int minimum_mv = 0;
+    bool shutting_down = false;
+
+    bool ready() const { return !shutting_down && minimum_mv > 0 && voltage_mv >= minimum_mv; }
 };
 
 void* create_board();
@@ -94,6 +104,9 @@ public:
     virtual bool IsOnboardingFeedbackPending() const { return false; }
     // Optional bundled exit cue; empty keeps the application's default sound.
     virtual std::string_view GetConversationExitSound() const { return {}; }
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    virtual const ConversationWaitClips* GetConversationWaitClips() const { return nullptr; }
+#endif
     // Optional, bounded lookup for trusted bundled source loudness calibration.
     virtual int16_t GetAudioSourceGainQ8(const uint8_t*, size_t) const { return 0; }
     virtual ExternalTts* GetExternalTts() { return nullptr; }
@@ -101,7 +114,7 @@ public:
     virtual void SetVoiceEnrollmentRecording(bool) {}
     virtual bool KeepAudioOutputEnabled() const { return false; }
     virtual bool IsAudioMaintenanceActive() { return false; }
-    virtual bool FactoryWritePowerReady() const { return false; }
+    virtual FactoryWritePowerStatus GetFactoryWritePowerStatus() const { return {}; }
     virtual bool IsLocalPlaybackPending() { return false; }
     // Optional notification; implementations must not block the protocol callback.
     virtual void OnConversationChannelOpened() {}
@@ -124,6 +137,8 @@ public:
     virtual bool IsNetworkAvailable() const { return true; }
     // Indicates that the selected cloud transport uses a cellular modem.
     virtual bool UsesCellularNetwork() const { return false; }
+    // Cached explanation for the selected, offline cellular connection.
+    virtual const char* GetCellularOfflineHint() const { return nullptr; }
     // Largest single control message the selected transport can carry.
     // Zero means the transport has no board-specific limit.
     virtual size_t GetProtocolPayloadLimit() const { return 0; }

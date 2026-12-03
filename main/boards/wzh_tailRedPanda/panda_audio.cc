@@ -26,21 +26,6 @@ bool PandaAudio::Initialize() {
     return true;
 }
 
-const char* PandaAudio::SoundName(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? file->name : "???";
-}
-
-int PandaAudio::SoundDurationMs(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? static_cast<int>(file->duration_ms) : 0;
-}
-
-const char* PandaAudio::SoundCategory(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? file->category : "???";
-}
-
 int PandaAudio::SelectFile(PandaAction action) const {
     // 在目录快照上做蓄水池采样，保证同步任务改写目录时选择逻辑安全。
     const auto snapshot = store_.Snapshot();

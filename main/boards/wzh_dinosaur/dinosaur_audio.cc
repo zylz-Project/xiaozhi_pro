@@ -27,16 +27,6 @@ bool DinosaurAudio::Initialize() {
     return true;
 }
 
-const char* DinosaurAudio::SoundName(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? file->name : "???";
-}
-
-int DinosaurAudio::SoundDurationMs(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? static_cast<int>(file->duration_ms) : 0;
-}
-
 int DinosaurAudio::SelectFile(DinoAction action) const {
     // 在目录快照上做蓄水池采样，保证同步任务改写目录时选择逻辑安全。
     const auto snapshot = store_.Snapshot();
@@ -119,12 +109,13 @@ int DinosaurAudio::SelectRandomNonAmbient() const {
 }
 
 bool DinosaurAudio::QueueSelection(int index, DinoSoundSelection* selection) {
-    if (index < 0 || !PlayIndex(index)) {
+    wzh::AudioFileInfo file{};
+    if (!GetSoundInfo(index, file) || !QueueFile(index, file)) {
         return false;
     }
     if (selection != nullptr) {
         selection->index = index;
-        selection->duration_ms = static_cast<uint32_t>(std::max(0, SoundDurationMs(index)));
+        selection->duration_ms = file.duration_ms;
     }
     return true;
 }

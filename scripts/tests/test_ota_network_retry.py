@@ -33,6 +33,81 @@ class OtaNetworkRetryTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([str(path / 'test')], check=True, timeout=5)
 
+    def test_saved_voice_settings_and_activation_disconnect(self):
+        method = queue_function((ROOT / 'main/application.cc').read_text(),
+                                'void Application::CheckNewVersion(')
+        self.compile_run(r'''
+#include <algorithm>
+#include <cassert>
+#include <string>
+using esp_err_t=int;
+constexpr int ESP_OK=0,ESP_FAIL=-1,ESP_ERR_TIMEOUT=263,kDeviceStateIdle=0;
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define pdMS_TO_TICKS(x) (x)
+namespace Lang::Strings {constexpr auto SERVER_NOT_FOUND="lookup",ACTIVATION="activate";}
+struct Display {void SetStatus(const char*) {}};
+struct Board {
+    bool connected=true;
+    Display display;
+    static Board& GetInstance(){static Board board;return board;}
+    bool UsesCellularNetwork(){return false;}
+    bool SupportsLocalInteraction(){return true;}
+    bool IsNetworkAvailable(){return connected;}
+    Display* GetDisplay(){return &display;}
+};
+std::string cached_transport;
+struct Settings {
+    std::string transport;
+    Settings(const char* name,bool):transport(name){}
+    std::string GetString(const char*){return transport==cached_transport ? "saved" : "";}
+};
+int waited_ms=0;
+void vTaskDelay(int ms){waited_ms+=ms;Board::GetInstance().connected=false;}
+struct Ota {
+    bool code=false,challenge=false;
+    int version_result=ESP_OK,checks=0,attempts=0;
+    int CheckVersion(){++checks;return version_result;}
+    bool HasActivationCode(){return code;}
+    bool HasActivationChallenge(){return challenge;}
+    std::string GetActivationCode(){return "123";}
+    std::string GetActivationMessage(){return "";}
+    void MarkCurrentVersionValid(){}
+    int Activate(){++attempts;return ESP_ERR_TIMEOUT;}
+};
+struct Application {
+    Ota* ota_;
+    bool IsShuttingDown(){return false;}
+    int GetDeviceState(){return 1;}
+    void ShowActivationCode(std::string,std::string){}
+    void CheckNewVersion();
+};
+''' + method + r'''
+void reset(){waited_ms=0;Board::GetInstance().connected=true;}
+int main(){
+    for (auto transport : {"mqtt","websocket"}) {
+        cached_transport=transport;
+        for (int status : {ESP_FAIL,502,503,504}) {
+            reset(); Ota ota; ota.version_result=status;
+            Application{&ota}.CheckNewVersion();
+            assert(ota.checks==1 && !waited_ms);
+        }
+    }
+    for (int status : {401,503}) {
+        reset(); Ota ota; ota.version_result=status; ota.code=(status==503);
+        Application{&ota}.CheckNewVersion();
+        assert(ota.checks==1 && waited_ms==1000);
+    }
+    reset(); cached_transport.clear(); Ota unconfigured; unconfigured.version_result=503;
+    Application{&unconfigured}.CheckNewVersion();
+    assert(unconfigured.checks==1 && waited_ms==1000);
+    reset(); Ota activating; activating.challenge=true;
+    Application{&activating}.CheckNewVersion();
+    assert(activating.attempts==1 && activating.checks==1 && waited_ms==250);
+}
+''')
+
     def test_cellular_retry_is_bounded_and_checks_complete_json(self):
         source = (ROOT / 'main/ota.cc').read_text()
         method = queue_function(source, 'esp_err_t Ota::FetchVersionResponse(')

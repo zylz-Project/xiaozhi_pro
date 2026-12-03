@@ -22,9 +22,6 @@ public:
     int SoundCountByCategory(const char* category) const {
         return store_.CountInCategory(category);
     }
-    const char* SoundName(int index) const;
-    int SoundDurationMs(int index) const;
-    const char* SoundCategory(int index) const;
 
 private:
     // 按动作从目录快照中挑选条目（蓄水池采样），返回目录下标。

@@ -67,13 +67,17 @@ int main(){
         assert(player.count()==0); // No generic score is built over an exact pair.
         const uint32_t end=player.duration();
         assert(end>=std::max(pair.audio_ms,pair.motion_ms)+650&&end<33000);
+        SoundPose previous=rest;
         for(uint32_t t=0;t<=end;t+=10){
             auto pose=player.Sample(t,powered);
             for(unsigned a=0;a<pair.axes;++a){
                 const float lo=dino?(a==3?55:0):tail?(a==1?6:a==2?0:8):8;
                 const float hi=dino?180:tail?(a==1?174:a==2?180:172):172;
                 assert(std::isfinite(pose[a])&&pose[a]>=lo-.001&&pose[a]<=hi+.001);
+                if(t>=player.body_duration()+10)
+                    assert(std::abs(pose[a]-previous[a])*100<=(dino?65:tail?75:100)+.1f);
             }
+            previous=pose;
             if(t<end)assert(powered);
         }
         assert(player.Sample(end,powered)==rest&&!powered);
@@ -257,6 +261,14 @@ int main(){
         full.playback_pending_=false;
     }
     assert(seen==7);
+    AudioPlayer interactive;
+    unsigned sources=0;
+    for(unsigned i=0;i<100;++i){
+        assert(interactive.PlayInteractionSound(PetInteraction::kTouch1));
+        sources|=queue.back().index>=32 ? 1 : 2;
+        interactive.playback_pending_=false;
+    }
+    assert(sources==3);
 }
 ''')
 

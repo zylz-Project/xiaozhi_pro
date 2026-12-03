@@ -212,10 +212,13 @@ bool WebsocketProtocol::OpenAudioChannel() {
     // Send hello message to describe the client
     if (generation != channel_generation_.load())
         return false;
-    if (!socket->IsConnected() || !socket->Send(GetHelloMessage())) {
-        if (generation == channel_generation_.load())
-            SetError(Lang::Strings::SERVER_NOT_CONNECTED);
-        return false;
+    {
+        const auto hello = GetHelloMessage();
+        if (hello.empty() || !socket->IsConnected() || !socket->Send(hello)) {
+            if (generation == channel_generation_.load())
+                SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+            return false;
+        }
     }
 
     // Wait for server hello
@@ -254,29 +257,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
 }
 
 std::string WebsocketProtocol::GetHelloMessage() {
-    // keys: message type, version, audio_params (format, sample_rate, channels)
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "type", "hello");
-    cJSON_AddNumberToObject(root, "version", version_);
-    cJSON* features = cJSON_CreateObject();
-#if CONFIG_USE_SERVER_AEC
-    cJSON_AddBoolToObject(features, "aec", true);
-#endif
-    cJSON_AddBoolToObject(features, "mcp", true);
-    cJSON_AddItemToObject(root, "features", features);
-    AddTextFontCapabilities(root);
-    cJSON_AddStringToObject(root, "transport", "websocket");
-    cJSON* audio_params = cJSON_CreateObject();
-    cJSON_AddStringToObject(audio_params, "format", "opus");
-    cJSON_AddNumberToObject(audio_params, "sample_rate", 16000);
-    cJSON_AddNumberToObject(audio_params, "channels", 1);
-    cJSON_AddNumberToObject(audio_params, "frame_duration", OPUS_FRAME_DURATION_MS);
-    cJSON_AddItemToObject(root, "audio_params", audio_params);
-    auto json_str = cJSON_PrintUnformatted(root);
-    std::string message(json_str);
-    cJSON_free(json_str);
-    cJSON_Delete(root);
-    return message;
+    return BuildHelloMessage("websocket", version_, OPUS_FRAME_DURATION_MS);
 }
 
 void WebsocketProtocol::HandleBinaryAudio(const char* data, size_t len) {

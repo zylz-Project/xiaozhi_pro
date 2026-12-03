@@ -238,7 +238,7 @@ struct AudioService{
     std::condition_variable audio_queue_cv_;
     std::deque<std::unique_ptr<AudioStreamPacket>>audio_decode_queue_;
     std::atomic<bool>service_stopped_{false};
-    bool playback_drained_notified_=true,shutdown_playback_=false;
+    bool playback_drained_notified_=true,shutdown_playback_=false,playback_input_finished_=false;
     uint32_t playback_generation_=7,decode_queue_full_count_=0;
     size_t max_decode_packets_=MAX_DECODE_PACKETS_IN_QUEUE;
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket>,bool,
@@ -291,7 +291,7 @@ struct AudioPlayer{
     std::atomic<SoundKind>motion_kind_{SoundKind::kCall};
     std::atomic<int64_t>local_pcm_start_us_{0},tts_updated_us_{0};
     MotionData GetMotionData()const;
-    void FeedTtsLevel(float,float);
+    void FeedTtsLevel(float,float,bool=false);
 };
 '''+methods+r'''
 int main(){
@@ -306,6 +306,8 @@ int main(){
     player.local_pcm_start_us_=0;player.local_packet_ms_=20;player.motion_sequence_=2;
     now+=1000000;player.FeedTtsLevel(.1f,.1f);
     assert(player.GetMotionData().elapsed_ms==20&&player.GetMotionData().sequence==2);
+    player.local_pcm_start_us_=0;player.FeedTtsLevel(.1f,.1f,true);
+    assert(player.GetMotionData().elapsed_ms==0); // Dinosaur publishes at the start of the write.
     player.is_playing_=false;player.local_pcm_start_us_=0;player.FeedTtsLevel(.5f,.5f);
     assert(!player.GetMotionData().audible); // Unrelated TTS cannot start a local score.
 }

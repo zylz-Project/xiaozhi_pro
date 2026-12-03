@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <functional>
 
+#include "wzh_interaction.h"
+
 namespace wzh {
 
 // Remind at most once per 10 minutes while low voltage persists. Invalid ADC
@@ -51,6 +53,20 @@ void MarkPowerOnPromptQueued();
 bool StartupOnboardingPending();
 // Release the first setup prompt after the one-shot greeting has finished.
 void MarkStartupGreetingComplete();
+enum class InteractionPrompt : uint8_t { kOfflineHelp, kOfflineChat, kTouchAck, kTouchHead, kTouchBack, kTouchPlay };
+
+constexpr InteractionPrompt TouchPromptFor(PetInteraction interaction, bool tail_panda = false) {
+    if (interaction == PetInteraction::kTouch1)
+        return InteractionPrompt::kTouchHead;
+    const bool back = tail_panda ? interaction == PetInteraction::kTouch2
+                                 : interaction == PetInteraction::kTouch3 ||
+                                       interaction == PetInteraction::kTouch4;
+    return back || interaction == PetInteraction::kHeld ? InteractionPrompt::kTouchBack
+                                                       : InteractionPrompt::kTouchPlay;
+}
+// Keep at most one brief interaction request. Dialogue can cancel its playback.
+void RequestInteractionPrompt(InteractionPrompt prompt, bool discard_when_online = false);
+void CancelInteractionPrompt();
 enum class StartupProtectionNotice : uint8_t { kNone, kLowBattery, kOverheat, kMotionBlocked, kCheckingBattery };
 void ObserveStartupProtection(StartupProtectionNotice notice);
 const char* StartupProtectionMessage();

@@ -349,7 +349,9 @@ struct AudioService{
  std::atomic<bool>voice_detected_{false};
  uint32_t reference_log_frames_=0,reference_active_frames_=0,reference_clipped_frames_=0;
  float reference_peak_rms_=0,microphone_peak_rms_=0;
- std::chrono::steady_clock::time_point last_input_time_;struct{int input_count=0;}debug_statistics_;
+ bool output_in_flight_=false;
+ std::chrono::steady_clock::time_point last_input_time_,last_output_time_;
+ struct{int input_count=0;}debug_statistics_;
  bool ReadAudioData(std::vector<int16_t>&,int,int);
 };
 '''+queue_function(source,'bool AudioService::ReadAudioData(')+r'''
@@ -462,6 +464,8 @@ int main(){
             'bool AudioService::IsVoiceInterruptionPending(',
             'bool AudioService::CommitVoiceInterruption(',
             'void AudioService::ReleaseVoiceInterruptionBuffer(',
+            'size_t AudioService::PopPacketsFromSendQueue(',
+            'void AudioService::DiscardQueuedSendPackets(',
             'void AudioService::QueueVoicePacket(',
             'void AudioService::PushTaskToEncodeQueue('))
         self.run_cpp('#define CONFIG_USE_VOICE_BARGE_IN 1\n' + HEADER + r'''
@@ -470,6 +474,7 @@ int main(){
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include "fixed_queue.h"
 constexpr int MAX_ENCODE_TASKS_IN_QUEUE=2,MAX_TIMESTAMPS_IN_QUEUE=3;
@@ -484,9 +489,10 @@ struct Board{static Board& GetInstance(){static Board board;return board;}
  size_t GetBargeInMinimumSpeechSamples() const{return 0;}};
 struct AudioService{
  Engine engine;Engine*audio_engine_=&engine;
- Codec codec;Codec*codec_=&codec;bool device_aec_enabled_=true,capture_enabled_=true,running=true,retain_interruption_prefix_=false;
+ Codec codec;Codec*codec_=&codec;bool device_aec_enabled_=true,capture_enabled_=true,running=true;
+ std::optional<size_t> interruption_prefix_remaining_;
  bool IsAudioProcessorRunning(){return running;}
- std::mutex audio_queue_mutex_;VoiceBargeIn voice_barge_in_;uint32_t capture_generation_=0;
+ std::mutex audio_queue_mutex_;VoiceBargeIn voice_barge_in_;std::atomic<uint32_t> capture_generation_{0};
  FixedQueue<AudioTask,2>audio_encode_queue_;
  FixedQueue<uint32_t,3>timestamp_queue_;std::condition_variable audio_queue_cv_;
  std::atomic<bool>voice_detected_{true};
@@ -498,6 +504,8 @@ struct AudioService{
  bool BeginVoiceInterruption();bool IsVoiceInterruptionMonitoring();
  bool IsVoiceInterruptionPending(uint32_t);bool CommitVoiceInterruption(uint32_t,bool=false);
  void ReleaseVoiceInterruptionBuffer();
+ size_t PopPacketsFromSendQueue(std::unique_ptr<AudioStreamPacket>*,size_t,uint32_t*);
+ void DiscardQueuedSendPackets();
  void QueueVoicePacket(std::unique_ptr<AudioStreamPacket>,uint32_t);
 };
 ''' + methods + r'''
@@ -509,7 +517,7 @@ int main(){
  service.codec.reference=false;assert(!service.BeginVoiceInterruption());service.codec.reference=true;
  service.running=false;assert(!service.BeginVoiceInterruption());service.running=true;
  service.engine.ready=false;assert(!service.BeginVoiceInterruption());service.engine.ready=true;
- assert(service.BeginVoiceInterruption());auto generation=service.capture_generation_;
+ assert(service.BeginVoiceInterruption());auto generation=service.capture_generation_.load();
  auto token=service.voice_barge_in_.token();assert(service.BeginVoiceInterruption());
  assert(service.capture_generation_==generation&&service.voice_barge_in_.token()==token);
  for(int i=0;i<20;++i){auto packet=std::make_unique<AudioStreamPacket>();packet->number=i;
@@ -538,11 +546,22 @@ int main(){
  for(int i=21;i<60;++i){auto p=std::make_unique<AudioStreamPacket>();p->number=i;
   service.QueueVoicePacket(std::move(p),generation);}
  assert(service.audio_send_queue_.size()==40&&service.audio_send_queue_.front()->number==8);
- service.ReleaseVoiceInterruptionBuffer();
- auto last=std::make_unique<AudioStreamPacket>();last->number=99;
- service.QueueVoicePacket(std::move(last),generation);
- for(int i=9;i<=47;++i){assert(service.audio_send_queue_.front()->number==i);service.audio_send_queue_.pop_front();}
- assert(service.audio_send_queue_.front()->number==99);service.audio_send_queue_.pop_front();
+ // Keep capturing faster than the modem drains. Every frame held at resume survives.
+ auto capture=[&](int number){auto p=std::make_unique<AudioStreamPacket>();p->number=number;
+  service.QueueVoicePacket(std::move(p),generation);};
+ std::unique_ptr<AudioStreamPacket> batch[3];
+ uint32_t snapshot=0;
+ for(int next=8;next<=47;){
+  size_t count=std::min(3,48-next);
+  assert(service.PopPacketsFromSendQueue(batch,count,&snapshot)==count&&snapshot==generation);
+  for(size_t i=0;i<count;++i){assert(batch[i]->number==next);capture(100+next++);}
+  capture(999);
+ }
+ // Freshness takes priority as soon as the original forty frames are handed off.
+ assert(!service.interruption_prefix_remaining_&&service.audio_send_queue_.size()==40);
+ assert(service.audio_send_queue_.front()->number==109);
+ service.DiscardQueuedSendPackets();
+ assert(service.capture_generation_!=snapshot);
  assert(service.audio_send_queue_.empty());
  assert(service.BeginVoiceInterruption());assert(!service.IsVoiceInterruptionPending(token));
  service.QueueVoicePacket(std::make_unique<AudioStreamPacket>(),generation); // Old encoder completion.
@@ -772,9 +791,7 @@ struct Audio{
  void EnableWakeWordDetection(bool value){wake=value;++enables;}
  void EnableVoiceProcessing(bool value){voice=value;monitoring=value;}
  void ResetDecoder(){++resets;}
- std::unique_ptr<int>PopPacketFromSendQueue(){
-  if(send_packets){--send_packets;return std::make_unique<int>(1);}return nullptr;
- }
+ void DiscardQueuedSendPackets(){send_packets=0;}
  void PlaySound(int){}
 };
 struct Board{

@@ -880,13 +880,11 @@ void AudioHub::DoCheck() {
             item.category = rf.category;
             item.remote_size = rf.size;
             item.state = "new";
-            const int local = store_ != nullptr ? store_->FindByName(rf.base_name) : -1;
-            if (local >= 0) {
-                AudioFileInfo info = {};
-                if (store_->GetFile(local, &info)) {
-                    item.local_size = info.size;
-                    item.state = info.size == rf.size ? "same" : "changed";
-                }
+            const auto local = std::find_if(local_files.begin(), local_files.end(),
+                                            [&](const auto& file) { return rf.base_name == file.name; });
+            if (local != local_files.end()) {
+                item.local_size = local->size;
+                item.state = local->size == rf.size ? "same" : "changed";
             }
             items.push_back(std::move(item));
         }

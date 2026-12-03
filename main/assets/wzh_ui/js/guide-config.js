@@ -5,7 +5,8 @@ function pandaPick2g(evt) {
   return !!row && row.getAttribute('data-band') !== '5G';
 }
 function pandaWifiPasswordReady(evt, input) {
-  return document.getElementById('pwLayer').dataset.openNetwork === 'true' ||
+  var network = document.getElementById('pwLayer').dataset;
+  return network.openNetwork === 'true' || (network.savedNetwork === 'true' && !input.value) ||
     input.value.length >= 8;
 }
 
@@ -65,8 +66,8 @@ window.PANDA_GUIDE_CONFIG = {
         },
         gate: {
           selector: '#pwInput', on: 'input', test: pandaWifiPasswordReady,
-          hint: '输入密码后继续，开放网络可留空',
-          doneHint: '密码填好了，点下一步'
+          hint: '开放网络和已保存的网络可留空',
+          doneHint: '可以点下一步了'
         }
       },
       {
@@ -111,8 +112,8 @@ window.PANDA_GUIDE_CONFIG = {
         },
         gate: {
           selector: '#pwInput', on: 'input', test: pandaWifiPasswordReady,
-          hint: '输入密码后继续，开放网络可留空',
-          doneHint: '密码填好了，点下一步'
+          hint: '开放网络和已保存的网络可留空',
+          doneHint: '可以点下一步了'
         }
       },
       {
@@ -157,8 +158,8 @@ window.PANDA_GUIDE_CONFIG = {
         },
         gate: {
           selector: '#pwInput', on: 'input', test: pandaWifiPasswordReady,
-          hint: '输入密码后继续，开放网络可留空',
-          doneHint: '密码填好了，点下一步'
+          hint: '开放网络和已保存的网络可留空',
+          doneHint: '可以点下一步了'
         }
       },
       {

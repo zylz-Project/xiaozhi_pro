@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Sample all embedded user timelines through the production C++ player."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -7,9 +8,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARDS = ['wzh_crawlPanda', 'wzh_tailRedPanda', 'wzh_dinosaur']
+DEFAULT_OUTPUT = ROOT / 'docs/wzh/archive/2026-10/wzh_user_pair_motion_audit_2026-10-20.json'
 
 
-def audit():
+def audit(target=DEFAULT_OUTPUT):
     rows = []
     for board in BOARDS:
         source = '#include "' + str(ROOT/'main/boards'/board/'wzh_user_pairs_catalog.inc') + '"\n' + r'''
@@ -72,7 +74,10 @@ int main(){
             binary = Path(folder)/'audit'
             cpp.write_text(source)
             subprocess.run(['g++', '-std=c++17', '-O2', '-I', str(ROOT/'main/boards/common/wzh'), str(cpp), '-o', str(binary)], check=True)
-            output = subprocess.run([str(binary)], capture_output=True, text=True, check=True).stdout
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(f'{board} trajectory replay failed: {result.stderr.strip()}')
+            output = result.stdout
         for line in output.splitlines():
             row = json.loads(line)
             row['board'] = board
@@ -85,7 +90,6 @@ int main(){
         row['validation_scope'] = 'source-only base paired trajectory; reference combinations covered by test_wzh_reference_expression.py'
         row['authored_time_scale'] = round(row['body_ms']/row['authored_motion_ms'], 4)
         row['return_ms'] = row['motion_with_return_ms']-row['body_ms']
-    target = ROOT/'docs/wzh/archive/2026-10/wzh_user_pair_motion_audit_2026-10-20.json'
     target.write_text(json.dumps(rows, ensure_ascii=False, indent=2)+'\n')
     print(f'{len(rows)} user-pair timelines passed bounds, finite output and neutral-return checks')
     for board in BOARDS:
@@ -95,4 +99,6 @@ int main(){
 
 
 if __name__ == '__main__':
-    audit()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=DEFAULT_OUTPUT)
+    audit(parser.parse_args().output)

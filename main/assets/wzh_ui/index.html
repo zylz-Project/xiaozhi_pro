@@ -111,23 +111,23 @@
         <div class="sheet">
           <button class="handle" type="button" aria-label="展开更多设置" aria-expanded="false"><span></span></button>
           <div class="sheet-main">
-            <div class="sheet-head"><h2>设备状态</h2><span class="sheet-state">待机</span></div>
+            <div class="sheet-head"><h2>设备状态</h2><span class="sheet-state">读取中</span></div>
             <p id="startupNotice" role="status" hidden style="margin:8px 0;color:#9a5412;font-size:13px;line-height:1.5"></p>
             <div class="metrics" role="group" aria-label="设备指标">
               <div class="metric">
                 <small><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-battery"></use></svg>电量</small>
-                <b>86<span>%</span></b>
-                <em class="is-charging"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-bolt"></use></svg>充电中</em>
+                <b>--</b>
+                <em>电池</em>
               </div>
               <div class="metric">
                 <small><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-temp"></use></svg>温度</small>
-                <b>41<span>°C</span></b>
-                <em>正常</em>
+                <b>--</b>
+                <em>芯片温度</em>
               </div>
               <div class="metric metric-net">
                 <small><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-wifi"></use></svg>网络</small>
-                <b class="ssid" data-metric-net>Home</b>
-                <em data-metric-sub><span data-metric-band>2.4G</span><span class="signal-bars" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span><span data-metric-signal>强</span></em>
+                <b class="ssid" data-metric-net>--</b>
+                <em data-metric-sub><span data-metric-band></span><span class="signal-bars" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></span><span data-metric-signal>读取中</span></em>
               </div>
             </div>
             <div class="volume-row">
@@ -144,15 +144,15 @@
               <button class="voice-try" type="button" aria-label="试听当前音色"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-play"></use></svg>试听</button>
               <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"></use></svg>
             </div>
-            <button class="primary" type="button"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><use href="#i-mic"></use></svg><span class="cta-label">开始对话</span></button>
-            <p id="chatNotice" class="portal-hint" role="status" hidden></p>
+            <button class="primary" type="button" disabled><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><use href="#i-mic"></use></svg><span class="cta-label">开始对话</span></button>
+            <p id="chatNotice" class="portal-hint" role="status" hidden><span></span> <a href="/setup" hidden>连接 Wi-Fi</a></p>
           </div>
           <div class="sheet-more console" data-layout="c" data-console>
             <div class="con-head">
               <div>
                 <div class="con-eyebrow"><span data-p-code>PANDA</span> / CONSOLE</div>
                 <div class="con-title-row"><span class="con-toy" aria-hidden="true"><img data-p-img="head" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt=""></span><div class="con-title">控制台</div></div>
-                <div class="con-sub"><span class="net-val">Home · 2.4G</span> · <span data-p-version>v1.0.8</span></div>
+                <div class="con-sub"><span class="net-val">--</span> · <span data-p-version>--</span></div>
               </div>
               <div class="con-actions">
                 <button class="con-guide" type="button" data-guide-open aria-label="查看使用引导"><span class="con-guide-q" aria-hidden="true">?</span></button>
@@ -166,25 +166,25 @@
             <div class="console-scroll">
             <div class="console-panels">
               <section class="panel panel-device">
-                <div class="panel-head"><h3>设备与网络</h3><span class="panel-meta">实时</span></div>
+                <div class="panel-head"><h3>设备与网络</h3><span class="panel-meta">读取中</span></div>
                 <div class="device-deck">
                   <div class="battery-block">
-                    <div class="battery-dial" aria-label="电量 86%，充电中">
+                    <div class="battery-dial" role="img" aria-label="电量暂不可用">
                       <svg class="battery-ring" viewBox="0 0 58 58" aria-hidden="true"><circle class="track" cx="29" cy="29" r="24.5" pathLength="100"></circle><circle class="fill" cx="29" cy="29" r="24.5" pathLength="100"></circle></svg>
-                      <span class="battery-core"><b>86</b><i>%</i></span>
-                      <span class="battery-bolt"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-bolt"></use></svg></span>
+                      <span class="battery-core"><b>--</b><i>%</i></span>
+                      <span class="battery-bolt" hidden><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-bolt"></use></svg></span>
                     </div>
-                    <span class="battery-caption">电量 · 充电中</span>
+                    <span class="battery-caption">电量</span>
                   </div>
                   <div class="readout-stack">
                     <div class="readout">
                       <span class="readout-ico"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-temp"></use></svg></span>
-                      <span class="readout-copy"><small>温度</small><b>41<i>°C</i></b></span>
-                      <em>正常</em>
+                      <span class="readout-copy"><small>温度</small><b>--</b></span>
+                      <em>芯片温度</em>
                     </div>
                     <div class="readout">
                       <span class="readout-ico"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-clock"></use></svg></span>
-                      <span class="readout-copy"><small>运行</small><b>2h18</b></span>
+                      <span class="readout-copy"><small>运行</small><b>--</b></span>
                       <em>开机时长</em>
                     </div>
                   </div>
@@ -194,8 +194,7 @@
                     <span class="net-sweep"></span>
                     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.3a11.5 11.5 0 0 1 15 0"/><path d="M7.4 12.4a7.5 7.5 0 0 1 9.2 0"/><path d="M10.2 15.5a3.8 3.8 0 0 1 3.6 0"/><circle cx="12" cy="18.3" r=".9" fill="currentColor" stroke="none"/></svg>
                   </span>
-                  <div class="net-copy"><b class="net-name">Home</b><span class="net-sub">2.4G · 信号强</span></div>
-                  <span class="net-chip" aria-label="网络延迟">18ms</span>
+                  <div class="net-copy"><b class="net-name">--</b><span class="net-sub">读取中</span></div>
                   <button class="net-change" type="button" aria-label="更改网络">
                     <span class="net-change-txt">更改</span>
                     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"></use></svg>

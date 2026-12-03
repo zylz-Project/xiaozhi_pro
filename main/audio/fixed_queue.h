@@ -3,7 +3,6 @@
 
 #include <array>
 #include <cstddef>
-#include <optional>
 #include <utility>
 
 #include <esp_system.h>
@@ -26,35 +25,35 @@ public:
         if (empty()) {
             esp_system_abort("FixedQueue::front() called on an empty queue");
         }
-        return *storage_[head_];
+        return storage_[head_];
     }
 
     const T& front() const {
         if (empty()) {
             esp_system_abort("FixedQueue::front() called on an empty queue");
         }
-        return *storage_[head_];
+        return storage_[head_];
     }
 
     T& operator[](size_t index) {
         if (index >= size_) {
             esp_system_abort("FixedQueue index out of bounds");
         }
-        return *storage_[(head_ + index) % Capacity];
+        return storage_[(head_ + index) % Capacity];
     }
 
     const T& operator[](size_t index) const {
         if (index >= size_) {
             esp_system_abort("FixedQueue index out of bounds");
         }
-        return *storage_[(head_ + index) % Capacity];
+        return storage_[(head_ + index) % Capacity];
     }
 
     bool push_back(T value) {
         if (full()) {
             return false;
         }
-        storage_[(head_ + size_) % Capacity].emplace(std::move(value));
+        storage_[(head_ + size_) % Capacity] = std::move(value);
         ++size_;
         return true;
     }
@@ -63,7 +62,7 @@ public:
         if (empty()) {
             esp_system_abort("FixedQueue::pop_front() called on an empty queue");
         }
-        storage_[head_].reset();
+        storage_[head_] = T{};
         head_ = (head_ + 1) % Capacity;
         --size_;
     }
@@ -82,7 +81,8 @@ public:
     }
 
 private:
-    std::array<std::optional<T>, Capacity> storage_;
+    // head_ and size_ already track occupancy. Empty slots hold a default value.
+    std::array<T, Capacity> storage_{};
     size_t head_ = 0;
     size_t size_ = 0;
 };

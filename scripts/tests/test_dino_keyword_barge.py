@@ -88,6 +88,36 @@ int main(){
 }
 ''')
 
+    def test_waiting_for_pcm_can_confirm_speech_but_missing_reference_in_playback_cannot(self):
+        self.run_cpp('#define CONFIG_WZH_DINO_KEYWORD_BARGE_IN 1\n' + barge.HEADER + r'''
+#include <cassert>
+int main() {
+    VoiceBargeIn detector;
+    auto token = detector.Begin();
+    auto speech = BargeWave(1500);
+    int64_t now = 0;
+    const auto frame = [&](float reference, bool quiet, bool clipped = false) {
+        now += 60000;
+        detector.UpdateReference(reference, clipped, now, false, quiet);
+        return detector.Observe(speech.data(), speech.size(), true, now);
+    };
+    for (int i = 0; i < 10; ++i)
+        assert(!frame(0, false));  // PCM is active, so a missing reference fails closed.
+    for (int i = 0; i < 5; ++i)
+        assert(!frame(0, true));   // The speaker has drained, with an electrically quiet reference.
+    assert(frame(0, true));
+    assert(detector.pending(token, now));
+    assert(!frame(0, true, true));
+    assert(!detector.pending(token, now));
+    for (int i = 0; i < 4; ++i)
+        assert(!frame(0, true));
+    assert(frame(0, true));
+    token = detector.token();
+    now += 120001;
+    assert(!detector.pending(token, now));  // Capture itself must remain fresh.
+}
+''')
+
     def test_only_keyword_with_recent_candidate_cancels(self):
         source = (ROOT / 'main/application.cc').read_text()
         wake = function(source, 'void Application::HandleWakeWordDetectedEvent()')
@@ -164,7 +194,7 @@ int main(){Application a;a.Install();a.callbacks.on_voice_interruption(42);
             self.assertEqual(words['ting'], 'local:stop')
             self.assertEqual(
                 [command for command, action in words.items() if action == 'local:chat_wake'],
-                [phrase],
+                [phrase, f'{phrase} {phrase}'],
             )
 
     def test_all_products_offer_natural_offline_interaction(self):
@@ -176,6 +206,7 @@ int main(){Application a;a.Install();a.callbacks.on_voice_interruption(42);
             self.assertEqual(words['chi fan la'], 'local:eat')
             self.assertEqual(words['kan kan wo'], 'local:head_center')
             self.assertEqual(words['kai xin'], 'local:happy')
+            self.assertEqual(words['zen me wan'], 'local:offline_help')
             self.assertNotIn('sa jiao', words)
 
     def test_interruption_vocabulary_uses_tone_free_pinyin(self):

@@ -43,6 +43,7 @@ public:
 
     // 播放指定条目。AudioService 未空闲或正在写入 Flash 时拒绝。
     bool PlayIndex(int index);
+    bool GetSoundInfo(int index, AudioFileInfo& file) const;
     int FindSoundIndex(const char* name) const;
     std::vector<AudioFileInfo> PairedFiles() const;
     // 从外部 Flash 的现有动物声音中按互动选声，有其他条目时避免连续重复。
@@ -61,7 +62,7 @@ public:
     MotionData GetMotionData() const;
 
     // 由 XiaoZhi AudioService 的输出包络回调驱动（TTS/在线回复的真实响度）。
-    void FeedTtsLevel(float level, float attack);
+    void FeedTtsLevel(float level, float attack, bool at_write_start = false);
     // 在线 TTS 播放期间的响度数据（playing 仅在确有输出时置真）。
     MotionData GetTtsMotionData() const;
     float tts_level() const { return GetTtsMotionData().level; }

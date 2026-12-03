@@ -104,20 +104,22 @@ std::string AudioPlayer::CurrentName() const {
     return current_name_.data();
 }
 
-bool AudioPlayer::PlayIndex(int index) {
+bool AudioPlayer::GetSoundInfo(int index, AudioFileInfo& file) const {
     if (const auto* pair = UserPairAtIndex(index)) {
-        AudioFileInfo file{};
+        file = {};
         std::snprintf(file.name, sizeof(file.name), "%s", pair->name);
         std::snprintf(file.category, sizeof(file.category), "animal");
         file.size = pair->audio_size;
         file.duration_ms = pair->audio_ms;
         file.sample_rate = 48000;
-        return QueueFile(index, file);
+        return true;
     }
+    return store_ && store_->GetFile(index, &file);
+}
+
+bool AudioPlayer::PlayIndex(int index) {
     AudioFileInfo file{};
-    if (store_ == nullptr || !store_->GetFile(index, &file))
-        return false;
-    return QueueFile(index, file);
+    return GetSoundInfo(index, file) && QueueFile(index, file);
 }
 
 int AudioPlayer::FindSoundIndex(const char* name) const {
@@ -169,30 +171,31 @@ bool AudioPlayer::QueueFile(int index, const AudioFileInfo& file) {
 }
 
 bool AudioPlayer::PlayInteractionSound(PetInteraction interaction) {
-    if (store_ == nullptr || interaction == PetInteraction::kNone || store_->IsWriting()) {
+    if (Playing() || store_ == nullptr || interaction == PetInteraction::kNone || store_->IsWriting()) {
         return false;
     }
     std::lock_guard<std::mutex> lock(reaction_mutex_);
-    const bool paired = user_pair_count > 0;
-    const auto files = paired ? PairedFiles() : store_->Snapshot();
-    const int index = interaction_sounds_.Select(files, interaction, esp_random());
-    if (index < 0) {
-        ESP_LOGD(TAG, "Interaction=%s: no external animal sound available",
-                 InteractionName(interaction));
-        return false;
+    const bool try_pairs_first = user_pair_count && esp_random() % 3 != 2;
+    for (bool paired : {try_pairs_first, !try_pairs_first}) {
+        if (paired && !user_pair_count)
+            continue;
+        const auto files = paired ? PairedFiles() : store_->Snapshot();
+        const int index = interaction_sounds_.Select(files, interaction, esp_random());
+        if (index < 0)
+            continue;
+        if (!QueueFile(paired ? kUserPairIndexBase + index : index, files[index]))
+            return false;
+        interaction_sounds_.Remember(files[index].name);
+        ESP_LOGI(TAG, "Interaction=%s sound=%s source=%s", InteractionName(interaction),
+                 files[index].name, paired ? "paired" : "external_flash");
+        return true;
     }
-    if (!QueueFile(paired ? kUserPairIndexBase + index : index, files[index])) {
-        return false;
-    }
-    interaction_sounds_.Remember(files[index].name);
-    ESP_LOGI(TAG, "Interaction=%s sound=%s source=%s", InteractionName(interaction),
-             files[index].name, paired ? "paired" : "external_flash");
-    return true;
+    return false;
 }
 
 bool AudioPlayer::PlayAutonomousSound(bool include_ambient, uint32_t ambient_percent,
                                       bool respect_idle_silence, bool full_pool) {
-    if (IsOnboardingActive())
+    if (Playing() || IsOnboardingActive())
         return false;
     // Yield the audio lane while the idle reminder or shutdown is pending.
     if (respect_idle_silence && IdleSoundSuppressed())
@@ -327,12 +330,12 @@ bool AudioPlayer::LocalCommandEchoRisk() {
            !Application::GetInstance().GetAudioService().IsPlaybackIdle();
 }
 
-void AudioPlayer::FeedTtsLevel(float level, float attack) {
+void AudioPlayer::FeedTtsLevel(float level, float attack, bool at_write_start) {
     if (is_playing_.load()) {
         int64_t expected = 0;
+        const int64_t elapsed_us = at_write_start ? 0 : local_packet_ms_.load() * 1000LL;
         local_pcm_start_us_.compare_exchange_strong(
-            expected,
-            std::max<int64_t>(1, esp_timer_get_time() - local_packet_ms_.load() * 1000LL));
+            expected, std::max<int64_t>(1, esp_timer_get_time() - elapsed_us));
     }
     tts_level_.store(level);
     tts_attack_.store(attack);

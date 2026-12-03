@@ -1094,6 +1094,12 @@ constexpr ClipSet kSoundActionClips[] = {
     {kSoundSleepyClips, std::size(kSoundSleepyClips)},
 };
 static_assert(std::size(kSoundActionClips) == std::size(kActionClips));
+static_assert([] {
+    for (const auto& set : kSoundActionClips)
+        if (!set.count || set.count > 6)
+            return false;
+    return true;
+}());
 
 // ============================================================================
 // 身体部位级动作剪辑：从当前姿态起手，结束时回到默认姿态。方向性动作
@@ -1368,7 +1374,15 @@ constexpr std::array<Keyframe, 3> InteractionFrames(int tilt, int lean, int head
              {tilt, lean, head, tail_ud, tail_lr, 420, MotionEase::kLinear},
              {70, 90, 90, 90, 90, 1000, MotionEase::kSmooth}}};
 }
-constexpr auto kAckTouch1Frames = InteractionFrames(40, 90, 155, 110, 90);
+// Look toward the hand first. Hold the gaze while the neck lifts and the
+// trailing tail sweeps back, all on the same five-axis segment clock.
+constexpr std::array<Keyframe, 5> kAckTouch1Frames{{
+    {65, 103, 132, 96, 90, 440, MotionEase::kSmooth},
+    {36, 125, 148, 116, 64, 640, MotionEase::kSmooth},
+    {14, 125, 148, 161, 146, 900, MotionEase::kSmooth},
+    {42, 104, 114, 132, 132, 640, MotionEase::kSmooth},
+    {70, 90, 90, 90, 90, 1000, MotionEase::kSmooth},
+}};
 constexpr auto kAckTouch2Frames = InteractionFrames(60, 125, 145, 110, 125);
 constexpr auto kAckTouch3Frames = InteractionFrames(60, 55, 35, 110, 55);
 constexpr auto kAckTouch4Frames = InteractionFrames(30, 90, 115, 155, 150);
@@ -1636,8 +1650,9 @@ bool DinosaurController::Initialize(DinosaurAudio* audio) {
     InitializeServos();
     // 只保留一个待执行意图；表演期间的新请求替换旧请求，避免积压后连轴转。
     action_queue_ = xQueueCreate(1, sizeof(ActionRequest));
+    // Keep the 20 ms servo tick below Opus (5) and speaker output (6).
     if (action_queue_ == nullptr ||
-        xTaskCreate(TaskEntry, "dino_motion", 5120, this, 2, nullptr) != pdPASS) {
+        xTaskCreate(TaskEntry, "dino_motion", 5120, this, 4, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start dinosaur motion task");
         servo_output_.Release();
         return false;
@@ -1685,7 +1700,7 @@ void DinosaurController::InitializeServos() {
 #endif
     SetPose(current_pose_);
     ESP_LOGI(TAG,
-             "Motion revision: stories-v4 / low and lateral roars; tilt=IO17 lean=IO16 head=IO15 "
+             "Motion revision: stories-v4 / speech-poses-v3 / low and lateral roars; tilt=IO17 lean=IO16 head=IO15 "
              "tailUD=IO8 tailLR=IO18");
 }
 
@@ -1892,14 +1907,14 @@ DinosaurController::Pose DinosaurController::ResolveKeyframe(const wzh_dino::Key
                 authored_dynamics
                     ? wzh::StoryAngle(value, center, minimum, 180, 1 + (amplitude - 1) * 1.3f)
                     : wzh::ActionAngle(value, center, minimum, 180, amplitude * 1.45f);
-            int resolved =
-                value == 0 || value == 180 ? value : static_cast<int>(std::lround(angle));
+            // Give intermediate poses more travel while preserving authored endpoints.
+            float resolved = wzh::StoryAngle(angle, center, minimum, 180, 1.20f);
             if (mirror && lateral_axis) {
                 resolved = 180 - resolved;
             }
             // 先限制实际目标再插值，避免随机放大后轨迹跑到机械范围之外，
             // 舵机已被输出限幅截住却还在空等；尾上下也使用其专属下限。
-            dst = std::clamp(resolved, minimum, 180);
+            dst = std::clamp(resolved, static_cast<float>(minimum), 180.f);
         }
     };
     apply(pose.neck_tilt, key.neck_tilt, false, 0, SERVO_NECK_TILT_DEFAULT);
@@ -1920,11 +1935,7 @@ const wzh_dino::MotionClip* DinosaurController::PickClip(DinoAction action) {
 const wzh_dino::MotionClip* DinosaurController::PickSoundClip(DinoAction action) {
     const uint8_t action_index = static_cast<uint8_t>(action);
     const ClipSet& set = kSoundActionClips[action_index];
-    int index = irnd(set.count);
-    if (set.count > 1 && index == last_sound_clip_indices_[action_index]) {
-        index = (index + 1 + irnd(set.count - 1)) % set.count;
-    }
-    last_sound_clip_indices_[action_index] = index;
+    const int index = sound_clip_bags_[action_index].Draw(set.count, esp_random());
     return &set.clips[index];
 }
 
@@ -2235,9 +2246,11 @@ DinoAction DinosaurController::ClassifyLocalSound(int sound_index) const {
     if (audio_ == nullptr || sound_index < 0) {
         return DinoAction::kDiscover;
     }
-    const char* name = audio_->SoundName(sound_index);
-    const uint32_t duration_ms =
-        static_cast<uint32_t>(std::max(0, audio_->SoundDurationMs(sound_index)));
+    wzh::AudioFileInfo file{};
+    if (!audio_->GetSoundInfo(sound_index, file))
+        return DinoAction::kDiscover;
+    const char* name = file.name;
+    const auto duration_ms = file.duration_ms;
 
     if (ContainsText(name, "吃") || ContainsText(name, "咀嚼") || ContainsText(name, "eat") ||
         ContainsText(name, "chew")) {
@@ -2290,7 +2303,10 @@ bool DinosaurController::IsSkyRoarSound(int sound_index) const {
     if (audio_ == nullptr || sound_index < 0) {
         return false;
     }
-    const char* name = audio_->SoundName(sound_index);
+    wzh::AudioFileInfo file{};
+    if (!audio_->GetSoundInfo(sound_index, file))
+        return false;
+    const char* name = file.name;
     // 实机 Flash 中“叫声音效合集 (N)”的所有条目都是怒吼，无论 N 和
     // 时长是多少都走按时长匹配的吼叫编舞。
     return ContainsText(name, "叫声音效合集") || ContainsText(name, "怒吼") ||
@@ -2302,7 +2318,7 @@ void DinosaurController::RunSoundAction(DinoAction action, const DinoSoundSelect
     WaitForLocalSoundStart(sound.index);
     const bool sky_roar = IsSkyRoarSound(sound.index);
     const MotionClip* roar_clip = sky_roar ? PickSkyRoarClip(sound.duration_ms) : nullptr;
-    ESP_LOGI(TAG, "Flash sound: %s (%" PRIu32 " ms) -> %s%s%s", audio_->SoundName(sound.index),
+    ESP_LOGI(TAG, "Flash sound: %s (%" PRIu32 " ms) -> %s%s%s", audio_->CurrentName().c_str(),
              sound.duration_ms, ActionName(action), sky_roar ? " / " : "",
              roar_clip != nullptr ? roar_clip->name : "");
     flash_performance_active_.store(true);
@@ -2554,6 +2570,16 @@ bool DinosaurController::UpdateSoundMotion(uint32_t now, bool& wrote_pose) {
     sky_roar_active_.store(false);
     if (powered) {
         quiet_center_.Reset();
+        // Widen the generated score after its handoff from the current pose.
+        // Paired sounds already have their own recorded five-axis trajectory.
+        if (!wzh::UserPairAtIndex(sound.sound_index)) {
+            const float blend = sound.playing ? std::min(1.f, sound.elapsed_ms / 250.f) : 1.f;
+            for (size_t axis = 0; axis < out.size(); ++axis) {
+                const float center = axis == 0 ? SERVO_NECK_TILT_DEFAULT : 90.f;
+                const float low = axis == 3 ? SERVO_TAIL_UD_MIN : 0.f;
+                out[axis] = wzh::StoryAngle(out[axis], center, low, 180.f, 1.f + .20f * blend);
+            }
+        }
         wrote_pose = SetPose({out[0], out[1], out[2], out[3], out[4]});
     } else {
         servo_output_.Release();
@@ -2570,11 +2596,15 @@ bool DinosaurController::UpdateConversationMotion() {
     }
     const bool speaking = speaking_.load();
     const bool follow_pcm = speaking || speech_tail_.load();
-    if (!follow_pcm && !speech_motion_.active())
+    const bool listening = !follow_pcm && app.GetDeviceState() == kDeviceStateListening &&
+                           app.GetAudioService().IsAudioProcessorRunning() &&
+                           app.GetAudioService().IsVoiceDetected() &&
+                           app.GetAudioService().IsPlaybackIdle();
+    if (!follow_pcm && !listening && !speech_motion_.active())
         return false;
 
     constexpr int64_t kHoldUs = 65000;
-    constexpr int64_t kFadeEndUs = 190000;
+    constexpr int64_t kFadeEndUs = 150000;
     const int64_t now_us = esp_timer_get_time();
     const int64_t updated_us = output_audio_updated_us_.load();
     const int64_t started_us = speech_started_us_.load();
@@ -2590,8 +2620,10 @@ bool DinosaurController::UpdateConversationMotion() {
     // A stop can arrive before a short buffered reply reaches the speaker.
     if (!speaking && follow_pcm && pcm_gain == 0.0f && app.GetAudioService().IsPlaybackIdle())
         speech_tail_.store(false);
-    const float level = pcm_gain > 0.0f ? output_audio_level_.load() * pcm_gain : 0.0f;
-    const auto gesture = speech_motion_.Update(now_us / 1000, level, attack, GetSpeechIntent());
+    const float level = listening ? .12f : output_audio_level_.load() * pcm_gain;
+    if (follow_pcm && level > .012f && started_us != speech_motion_.reply_id())
+        speech_motion_.BeginReply(started_us, esp_random());
+    const auto gesture = speech_motion_.Update(now_us / 1000, level, attack, GetSpeechIntent(), listening);
     if (!speech_motion_.active())
         return false;
 
@@ -2714,9 +2746,12 @@ void DinosaurController::Task() {
             // Flash call. Explicit stop and conversation still cancel it.
             if (request.interaction != wzh::PetInteraction::kNone && !conversation_active_.load() &&
                 audio_ != nullptr && pet_.CanPlayInteractionSound(now_ms)) {
-                if (audio_->PlayInteractionSound(request.interaction)) {
+                const bool touch = !request.tutorial_step && wzh::IsTouchInteraction(request.interaction);
+                if ((!touch || esp_random() % 3 == 0) && audio_->PlayInteractionSound(request.interaction)) {
                     pet_.InteractionSoundStarted(now_ms);
                     sound_started = true;
+                } else if (touch) {
+                    wzh::RequestInteractionPrompt(wzh::TouchPromptFor(request.interaction));
                 }
             }
             tutorial_audio_active_ = sound_started && request.tutorial_step;
@@ -3154,14 +3189,13 @@ void DinosaurController::SetConversationActive(bool active) {
         speaking_.store(false);
         speech_tail_.store(false);
         ClearSpeechHints();
-        // Closing a conversation consumes its pending/current expressions.
-        // A reconnect or an idle transition must not resume stale choreography.
-        intent_generation_.fetch_add(1);
     }
+    // Interrupt the previous mode’s queued and running clips on the next motion tick.
+    intent_generation_.fetch_add(1);
     if (active && audio_ != nullptr) {
         audio_->StopPlayback();
     }
-    // Connecting/listening stay centered; only actual speech starts voice motion.
+    // The motion task follows detected user speech or fresh speaker PCM.
 }
 
 void DinosaurController::SetSpeaking(bool speaking) {
@@ -3586,7 +3620,12 @@ void DinosaurController::PollInteraction(uint32_t now) {
         } else if (touch.response == wzh::TouchResponse::kStrokeForward) {
             pet_.Gentle(now, 1800);
         }
-        if (QueueInteraction(touch.interaction()))
+        if (QueueInteraction(touch.interaction())) {
             autoplay_.Engage(now, esp_random(), true);
+        } else if (!conversation_active_.load() &&
+                   wzh::BatteryOnlyMotionBlock(servo_output_.faults()) &&
+                   pet_.CanPlayInteractionSound(now)) {
+            wzh::RequestInteractionPrompt(wzh::TouchPromptFor(touch.interaction()));
+        }
     }
 }

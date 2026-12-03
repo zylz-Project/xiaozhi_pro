@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "language": "zh-CN",
+  "source": {
+    "provider": "volcengine-tts-v3",
+    "resource_id": "seed-tts-2.0"
+  },
+  "profiles": {
+    "dinosaur": {
+      "requested_voice": "阳光青年 2.0",
+      "volcengine_voice_id": "zh_male_yangguangqingnian_uranus_bigtts",
+      "edge_preview_voice": "zh-CN-YunxiNeural",
+      "tempo": 0.92
+    },
+    "panda": {
+      "requested_voice": "樱桃丸子 2.0",
+      "volcengine_voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+      "edge_preview_voice": "zh-CN-XiaoxiaoNeural",
+      "tempo": 1.0
+    }
+  },
+  "prompts": {
+    "offline_chat": "我还没有连接网络。帮我连上网，就能聊天啦。",
+    "service_connecting": "我在准备聊天，稍等一下哦。",
+    "offline_help": "试着对我说“摇摇头”，看我怎么动！",
+    "touch_ack": "嘿嘿，有点痒！",
+    "overheat": "我有点热，让我凉一会儿吧。",
+    "motion_blocked": "把我放稳，让我歇一会儿吧。",
+    "boot_hello": "我醒啦！",
+    "boot_play": "今天玩点什么呀？",
+    "touch_nuzzle": "再摸摸我的头嘛。",
+    "touch_close": "嘿，跟你贴贴！",
+    "touch_back": "嗯，好舒服呀。",
+    "touch_more": "再顺一下背嘛。",
+    "touch_tickle": "哎呀，我怕痒！"
+  },
+  "max_duration_seconds": {
+    "offline_chat": 6,
+    "service_connecting": 7,
+    "offline_help": 7,
+    "touch_ack": 2.5,
+    "default": 5
+  }
+}

@@ -195,8 +195,11 @@ int main(){
 #include <cstring>
 #include "wzh_sound_choreography.h"
 int irnd(int){return 0;}
-struct Audio {const char* name="";int duration=20000;
-    const char* SoundName(int)const{return name;}int SoundDurationMs(int)const{return duration;}};
+namespace wzh {struct AudioFileInfo{char name[64];unsigned duration_ms;};}
+struct Audio {const char* name="";unsigned duration=20000;
+    bool GetSoundInfo(int,wzh::AudioFileInfo& f)const{
+        std::strcpy(f.name,name);f.duration_ms=duration;return true;
+    }};
 '''+types+r'''
 using namespace wzh_panda;
 struct PandaController {Audio* audio_;Behaviour ClassifySound(int)const;};

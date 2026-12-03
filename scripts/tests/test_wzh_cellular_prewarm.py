@@ -39,7 +39,7 @@ int main(){Application a;Board b;
  a.Opened(b,1);assert(a.audio_service_.target==360&&a.audio_service_.wait==480&&
                       a.audio_service_.recovery==480&&b.opened==0);
  a.cellular_prewarming_=false;b.cellular=false;a.Opened(b,1);
- assert(a.audio_service_.target==120&&a.audio_service_.wait==80&&
+ assert(a.audio_service_.target==60&&a.audio_service_.wait==80&&
         a.audio_service_.recovery==120&&b.opened==1);
 }
 ''')

@@ -1,51 +1,5 @@
 (function () {
-  var states = {
-    idle: { status: '在线', sheet: '待机', cta: '开始对话', disabled: false, more: 'Home · 2.4G', net: 'Home · 2.4G', netName: 'Home', netSub: '2.4G · 满格', latency: '18ms' },
-    listening: { status: '正在听', sheet: '聆听中', cta: '结束对话', disabled: false, more: 'Home · 2.4G', net: 'Home · 2.4G', netName: 'Home', netSub: '2.4G · 满格', latency: '18ms' },
-    speaking: { status: '正在说', sheet: '说话中', cta: '结束对话', disabled: false, more: 'Home · 2.4G', net: 'Home · 2.4G', netName: 'Home', netSub: '2.4G · 满格', latency: '18ms' },
-    connecting: { status: '连接中', sheet: '连接中', cta: '连接中…', disabled: true, more: '正在连接 · 2.4G', net: 'Home · 2.4G', netName: 'Home', netSub: '2.4G · 连接中', latency: '…' },
-    offline: { status: '离线', sheet: '离线', cta: '设备离线', disabled: true, more: '离线 · 上次 Home', net: '上次 Home · 2.4G', netName: '上次 Home', netSub: '上次 2.4G · 离线', latency: '—' }
-  };
   var phones = Array.prototype.slice.call(document.querySelectorAll('.phone'));
-  var buttons = Array.prototype.slice.call(document.querySelectorAll('.statebar button'));
-
-  function setState(state) {
-    var cfg = states[state] || states.idle;
-    phones.forEach(function (phone) {
-      phone.setAttribute('data-state', state);
-      phone.querySelectorAll('.status-text').forEach(function (el) { el.textContent = cfg.status; });
-      phone.querySelectorAll('.sheet-state').forEach(function (el) { el.textContent = cfg.sheet; });
-      phone.querySelectorAll('.more-state').forEach(function (el) { el.textContent = cfg.more; });
-      phone.querySelectorAll('.net-val').forEach(function (el) { el.textContent = cfg.net; });
-      phone.querySelectorAll('.net-name').forEach(function (el) { el.textContent = cfg.netName; });
-      phone.querySelectorAll('.net-sub').forEach(function (el) { el.textContent = cfg.netSub; });
-      phone.querySelectorAll('.net-chip').forEach(function (el) { el.textContent = cfg.latency; });
-      var metricNet = phone.querySelector('.metric-net');
-      if (metricNet) {
-        metricNet.classList.toggle('is-offline', state === 'offline');
-        metricNet.classList.toggle('is-connecting', state === 'connecting');
-      }
-      phone.querySelectorAll('[data-metric-net]').forEach(function (el) {
-        el.textContent = state === 'offline' ? '上次 Home' : 'Home';
-      });
-      phone.querySelectorAll('[data-metric-signal]').forEach(function (el) {
-        el.textContent = state === 'offline' ? '离线' : state === 'connecting' ? '连接中' : '强';
-      });
-      var cta = phone.querySelector('.primary');
-      var label = phone.querySelector('.cta-label');
-      label.textContent = cfg.cta;
-      cta.disabled = cfg.disabled;
-      cta.setAttribute('aria-disabled', cfg.disabled ? 'true' : 'false');
-    });
-    buttons.forEach(function (btn) {
-      btn.classList.toggle('on', btn.getAttribute('data-state') === state);
-    });
-  }
-
-  buttons.forEach(function (btn) {
-    btn.addEventListener('click', function () { setState(btn.getAttribute('data-state')); });
-  });
-
   phones.forEach(function (phone) {
     var handle = phone.querySelector('.handle');
     var scrim = phone.querySelector('.scrim');
@@ -54,7 +8,6 @@
     var manualSheet = phone.querySelector('.manual-sheet');
     var manualFrame = phone.querySelector('.manual-frame');
     var manualClose = phone.querySelector('.manual-close');
-    var talkBtn = phone.querySelector('.talk-cta');
     var closeBtn = phone.querySelector('.con-close');
 
     function setManual(next) {
@@ -95,12 +48,6 @@
     phone.__setExpanded = setExpanded;
     phone.__setManual = setManual;
 
-    function toggleConversation() {
-      var state = phone.getAttribute('data-state');
-      if (state === 'idle') setState('speaking');
-      else if (state === 'speaking' || state === 'listening') setState('idle');
-    }
-
     handle.addEventListener('click', function () {
       setExpanded(!phone.classList.contains('expanded'));
     });
@@ -109,7 +56,6 @@
       else setExpanded(false);
     });
 
-    primary.addEventListener('click', toggleConversation);
 
     var voiceOpen = phone.querySelector('.voice-row .voice-open');
     var voiceTry = phone.querySelector('.voice-row .voice-try');
@@ -154,12 +100,6 @@
       voiceTry._playing = setTimeout(function () { voiceTry.classList.remove('is-playing'); }, 1600);
     });
 
-    if (talkBtn) talkBtn.addEventListener('click', function () {
-      var state = phone.getAttribute('data-state');
-      if (state === 'offline') { toast('设备离线 · 连接后可对话'); return; }
-      if (state === 'connecting') { toast('正在连接 · 请稍候'); return; }
-      toggleConversation();
-    });
     if (closeBtn) closeBtn.addEventListener('click', function () { setExpanded(false); });
     if (manualBtn) manualBtn.addEventListener('click', function () { setExpanded(true); setManual(true); });
     if (manualClose) manualClose.addEventListener('click', function () { setManual(false); });
@@ -448,6 +388,7 @@
         if (event.button !== undefined && event.button !== 0) return;
         var phoneRect = phone.getBoundingClientRect();
         var btnRect = btn.getBoundingClientRect();
+        suppressClick = false;
         drag.active = true;
         drag.moved = false;
         drag.startX = event.clientX;
@@ -501,11 +442,12 @@
         }, { passive: true });
       }
       btn.addEventListener('click', function (event) {
-        if (suppressClick) { suppressClick = false; event.preventDefault(); return; }
-        var state = phone.getAttribute('data-state');
-        if (state === 'offline') { toast('设备离线 · 连接后可对话'); return; }
-        if (state === 'connecting') { toast('正在连接 · 请稍候'); return; }
-        toggleConversation();
+        if (suppressClick && event.detail !== 0) {
+          suppressClick = false;
+          event.preventDefault();
+          return;
+        }
+        primary.click();
       });
     }
 
@@ -536,7 +478,6 @@
     paint();
   });
 
-  setState('idle');
 })();
 
   (function () {

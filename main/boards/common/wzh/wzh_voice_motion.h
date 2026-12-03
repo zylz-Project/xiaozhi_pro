@@ -49,8 +49,13 @@ public:
         // the same gesture. In longer pauses the envelope settles to rest.
         const float input = std::max(0.f, level - .018f);
         if (input > 0) {
-            if (!phrase_started_ || now - last_voiced_ms_ >= 420 || now - phrase_ms_ >= period_)
+            const bool fresh = !phrase_started_ || now - last_voiced_ms_ >= 420;
+            if (fresh || now - phrase_ms_ >= period_) {
+                // A connected sentence picks up the actual mirrored pose. A new
+                // utterance after a pause gets its own entrance from rest.
+                phrase_origin_ = fresh ? Pose{} : reference_;
                 NextPhrase(now, intent);
+            }
             last_voiced_ms_ = now;
         }
         if (!phrase_started_)
@@ -74,10 +79,11 @@ public:
         const auto& poses = dinosaur                             ? kDinosaur[family]
                             : mechanism == VoiceMechanism::kTail ? kTail[family]
                                                                  : kCrawl[family];
-        Pose from = poses[beat ? beat - 1 : 3];
+        Pose from = beat ? poses[beat - 1] : phrase_origin_;
         Pose to = poses[beat];
         if (style_ >= kPatternsPerSide) {
-            Mirror(mechanism, from);
+            if (beat)
+                Mirror(mechanism, from);
             Mirror(mechanism, to);
         }
         const float head_blend = SettlingProgress((t - beat) / .62f);
@@ -101,7 +107,8 @@ public:
             const bool head_axis = dinosaur ? i == 2 : i == 0;
             const float blend = head_axis || dinosaur ? head_blend : body_blend;
             const float gain = head_axis ? gaze_energy_ : energy * (1 + accent_ * .13f);
-            float target = (from[i] + (to[i] - from[i]) * blend) * gain * expression;
+            reference_[i] = from[i] + (to[i] - from[i]) * blend;
+            float target = reference_[i] * gain * expression;
             target = (head_axis || mechanism == VoiceMechanism::kTail)
                          ? SoftLimit(target, low[i], high[i])
                          : std::clamp(target, low[i], high[i]);
@@ -123,8 +130,8 @@ private:
     static constexpr unsigned kPatternsPerSide = kPhraseCount / 2;
 
     // Offsets from each product's neutral pose: orient, respond, then ease off.
-    // The fourth beat returns to neutral. All left/right partners mirror the
-    // same path, leaving pitch and tail height alone.
+    // The final beat leaves a relaxed pickup for the next phrase. Silence
+    // independently releases all joints through the audio envelope.
     inline static constexpr Pose kDinosaur[kPatternsPerSide][4] = {
         // Neck pitch, neck lean, head yaw, tail height and tail yaw.
         // Set the direction on the first beat so one-word replies also move.
@@ -139,25 +146,25 @@ private:
     };
     inline static constexpr Pose kTail[kPatternsPerSide][4] = {
         // Head yaw, tail yaw and tail pitch. Negative pitch lifts the tail.
-        {{45, -20, -26}, {47, -48, -101}, {-20, 22, -45}, {}},
-        {{37, 18, 12}, {39, 38, -25}, {16, -20, 13}, {}},
-        {{74, 26, -56}, {72, -29, -90}, {-73, -56, -42}, {}},
-        {{25, 7, 11}, {24, -28, 16}, {8, 13, 5}, {}},
-        {{38, -29, -87}, {58, 21, -133}, {25, 57, -63}, {}},
-        {{48, 0, 0}, {49, 39, -71}, {-21, -42, -53}, {}},
-        {{57, 34, -9}, {56, 55, -44}, {20, -48, -25}, {}},
-        {{30, 0, 0}, {31, -26, -15}, {9, -8, 10}, {}},
+        {{45, -20, -26}, {47, -66, -108}, {-20, 32, -48}, {-12, 20, -27}},
+        {{37, 18, 12}, {39, 44, -32}, {16, -24, 13}, {12, -10, 5}},
+        {{74, 26, -56}, {72, -34, -103}, {-73, -68, -46}, {-22, -28, -32}},
+        {{25, 7, 11}, {24, -28, 16}, {8, 13, 5}, {8, 8, 3}},
+        {{38, -29, -87}, {58, 24, -133}, {25, 72, -69}, {14, 32, -40}},
+        {{48, 0, 0}, {49, 48, -83}, {-21, -53, -57}, {-14, -20, -28}},
+        {{57, 34, -9}, {56, 66, -52}, {20, -61, -30}, {9, -23, -18}},
+        {{30, 0, 0}, {31, -26, -15}, {9, -8, 10}, {6, -6, 6}},
     };
     inline static constexpr Pose kCrawl[kPatternsPerSide][4] = {
         // Head yaw, left paw, right paw. The two lift directions are opposite.
-        {{44, -24, 0}, {46, -82, 0}, {46, -48, 0}, {}},
-        {{38, 0, 0}, {40, 0, 52}, {15, 0, 22}, {}},
-        {{74, -36, 0}, {71, 0, 72}, {-72, -64, 0}, {}},
-        {{24, 18, 0}, {25, -27, 0}, {8, 0, 0}, {}},
-        {{40, -27, 26}, {62, -82, 82}, {20, -30, 0}, {}},
-        {{49, 0, 0}, {50, -68, 0}, {-21, 0, 57}, {}},
-        {{53, -40, 0}, {53, -69, 0}, {19, 16, 0}, {}},
-        {{26, 0, 0}, {28, -36, 0}, {6, 0, 0}, {}},
+        {{44, -24, 0}, {46, -82, 0}, {46, -48, 0}, {17, -22, 0}},
+        {{38, 0, 0}, {40, 0, 65}, {15, 0, 32}, {12, 0, 16}},
+        {{74, -36, 0}, {71, 0, 80}, {-72, -74, 0}, {-20, -26, 0}},
+        {{24, 18, 0}, {25, -27, 0}, {8, 0, 0}, {8, -6, 0}},
+        {{40, -27, 26}, {62, -82, 82}, {20, -38, 12}, {12, -20, 8}},
+        {{49, 0, 0}, {50, -76, 0}, {-21, 0, 70}, {-14, 0, 23}},
+        {{53, -40, 0}, {53, -78, 0}, {19, 16, 0}, {11, 7, 0}},
+        {{26, 0, 0}, {28, -36, 0}, {6, 0, 0}, {6, -5, 0}},
     };
 
     static void Mirror(VoiceMechanism mechanism, Pose& pose) {
@@ -230,6 +237,7 @@ private:
     SpeechIntent intent_ = SpeechIntent::kNeutral;
     std::array<MotionShuffleBag<kPhraseCount>, 7> styles_;
     std::array<Joint, 5> joints_{};
+    Pose phrase_origin_{}, reference_{};
     bool active_ = false;
     bool phrase_started_ = false;
     uint32_t last_ms_ = 0, last_voiced_ms_ = 0, phrase_ms_ = 0, period_ = 2600;

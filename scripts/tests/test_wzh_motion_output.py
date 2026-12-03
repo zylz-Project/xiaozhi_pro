@@ -88,10 +88,10 @@ struct PandaController {
     std::atomic<wzh::SpeechIntent> speech_intent_{wzh::SpeechIntent::kNeutral};
     std::atomic<bool> speech_tail_{false};
     Pose pose_{CENTER},from_{CENTER},last_output_pose_{CENTER},clip_origin_{CENTER};
-    float clip_gain_=1;
     const Clip* clip_=nullptr;
     uint8_t frame_=0;
     uint32_t frame_started_ms_=0,frame_duration_ms_=1,last_output_ms_=0,last_pose_log_ms_=0;
+    wzh::MotionSegment<Pose> segment_;
     uint32_t motion_seed_=0;
     float tempo_=1;int crawl_mode_=0;bool mirror_=false,clip_active_=false,running_speech_bound_=false;
     int mirror_balance_=2;
@@ -106,8 +106,8 @@ struct PandaController {
 };
 '''.replace('CENTER',center)
         if style.exists():
-            program = program.replace('float clip_gain_=1;',
-                                      'float clip_gain_=1;wzh_crawl::VoiceGesture voice_gesture_;')
+            program = program.replace('wzh::QuietCenter<3> quiet_center_;',
+                                      'wzh::QuietCenter<3> quiet_center_;wzh_crawl::VoiceGesture voice_gesture_;')
         for marker in ['uint32_t PandaController::FrameDuration(', 'void PandaController::StartClip(',
                        'void PandaController::UpdatePlayer(', 'void PandaController::OutputPose(',
                        'wzh_panda::Pose PandaController::ApplyAudioMotion(', 'void PandaController::SettleToCenter(']:
@@ -213,6 +213,18 @@ int main(){
     assert(std::abs(previous_center[2]-LAST_CENTER)<.01f&&settle.servo_output_.releases>0);
     auto count=settle.servo_output_.samples.size();
     settle.SettleToCenter(clock_ms+5000);assert(settle.servo_output_.samples.size()==count);
+    // A quiet interruption inherits the exact physical pose. Scaling that
+    // origin twice used to take a full-speed step back toward neutral.
+    PandaController handoff;clock_ms=200000;
+    handoff.pet_.Gentle(clock_ms,120000);
+    handoff.last_output_pose_={135,34,142};
+    const auto at_touch=Values(handoff.last_output_pose_);
+    handoff.StartClip(C_COUNT+BODY_COUNT,clock_ms);
+    handoff.UpdatePlayer(clock_ms);handoff.OutputPose(handoff.pose_);
+    assert(Values(handoff.last_output_pose_)==at_touch);
+    clock_ms+=20;handoff.UpdatePlayer(clock_ms);handoff.OutputPose(handoff.pose_);
+    for(unsigned axis=0;axis<3;++axis)
+        assert(std::abs(Values(handoff.last_output_pose_)[axis]-at_touch[axis])<1);
     PandaController audio;
     clock_ms=10000;
     for(int i=0;i<750;++i,clock_ms+=20){
@@ -283,6 +295,34 @@ int main(){
 
     def test_tail_all_clips_reach_visible_output_with_default_tail_150(self):
         self.run_cpp(self.panda_program('wzh_tailRedPanda'))
+
+    def test_touch_turns_to_the_hand_before_the_paw_offer_or_plume_sweep(self):
+        for board in ('wzh_crawlPanda', 'wzh_tailRedPanda'):
+            with self.subTest(board=board):
+                program = self.panda_program(board).split('int main(){')[0]
+                self.run_cpp(program + r'''
+int main(){
+    PandaController pet;
+    pet.StartClip(C_COUNT+BODY_COUNT,clock_ms);
+    std::vector<std::array<float,3>> poses;
+    while(pet.clip_active_){
+        const auto frame=pet.frame_;
+        pet.UpdatePlayer(clock_ms);pet.OutputPose(pet.pose_);
+        if(frame!=pet.frame_)poses.push_back(Values(pet.last_output_pose_));
+        clock_ms+=20;
+        assert(clock_ms<20000);
+    }
+    assert(poses.size()==5&&poses[0][0]>130);
+    assert(std::abs(poses[0][1]-90)<10);
+    CHECK_BODY
+}
+'''.replace('CHECK_BODY', r'''
+    assert(poses[0][2]==90&&poses[1][1]<16&&std::abs(poses[1][2]-90)<2);
+    assert(poses[2][1]<20&&poses[2][2]>158);
+''' if board=='wzh_crawlPanda' else r'''
+    assert(poses[0][2]>140&&poses[1][2]<20&&poses[2][2]<12);
+    assert(poses[2][1]-poses[1][1]>140&&std::abs(poses[2][0]-poses[1][0])<6);
+'''))
 
     def test_final_crawl_output_matches_reference_period_and_waveform_even_with_voice(self):
         program = self.panda_program('wzh_crawlPanda')
@@ -402,10 +442,13 @@ int irnd(int count){static uint32_t rng=98765;rng^=rng<<13;rng^=rng>>17;rng^=rng
 struct DinoMotionData{bool playing=false;float level=0,attack=0;};
 struct Audio{bool Playing(){return false;}DinoMotionData GetMotionData(){return {};}
     DinoMotionData GetTtsMotionData(){return {true,.4f,.3f};}};
-struct AudioService{bool idle=true;bool IsPlaybackIdle(){return idle;}};
+constexpr int kDeviceStateListening=1;
+struct AudioService{bool idle=true,vad=false;bool IsVoiceDetected(){return vad;}
+    bool IsAudioProcessorRunning(){return true;}bool IsPlaybackIdle(){return idle;}};
 struct Application{
     static Application& GetInstance(){static Application app;return app;}
     bool IsVoiceEnrollmentActive()const{return false;}
+    int GetDeviceState()const{return kDeviceStateListening;}
     bool IsExternalVoicePreviewActive()const{return preview;}
     AudioService& GetAudioService(){return audio;}
     bool preview=false;
@@ -457,7 +500,7 @@ struct DinosaurController{
     void ApplyLiving(Pose&,float,float){}
     void RunInteraction(wzh::PetInteraction);
     wzh::MotionShuffleBag<16> action_clip_bags_[8];
-    int8_t last_sound_clip_indices_[8]={-1,-1,-1,-1,-1,-1,-1,-1};
+    wzh::MotionShuffleBag<6> sound_clip_bags_[8];
     const wzh_dino::MotionClip* PickClip(DinoAction);
     const wzh_dino::MotionClip* PickSoundClip(DinoAction);
     bool SetPose(const Pose&,const std::array<float,5>* = nullptr);
@@ -499,9 +542,11 @@ struct DinosaurController{
                 auto selected=short_sound?chooser.PickSoundClip(static_cast<DinoAction>(action))
                                           :chooser.PickClip(static_cast<DinoAction>(action));
                 assert(selected>=set.clips&&selected<set.clips+set.count&&selected!=last);
+                if(draw%set.count==0)std::fill(seen.begin(),seen.end(),false);
+                assert(!seen[selected-set.clips]);
                 seen[selected-set.clips]=true;last=selected;
+                if((draw+1)%set.count==0)for(bool picked:seen)assert(picked);
             }
-            for(bool selected:seen)assert(selected);
         }
     }
     for(unsigned event=0;event<wzh::InteractionMotionSelector::kEventCount;++event){
@@ -622,6 +667,13 @@ struct DinosaurController{
     // Reproduce 60 ms speaker packets with a 300 ms gap mid-turn. Motion
     // starts on this reply's PCM and returns from the last actual command.
     DinosaurController talking;Audio audio;talking.audio_=&audio;
+    DinosaurController listener;listener.audio_=&audio;listener.conversation_active_=true;
+    Application::GetInstance().audio.vad=true;
+    for(unsigned t=0;t<=300;t+=20){clock_ms=19000+t;assert(listener.UpdateConversationMotion());}
+    assert(listener.last_output_pose_.neck_tilt<66 && listener.last_output_pose_.neck_lean>94);
+    Application::GetInstance().audio.vad=false;
+    for(unsigned t=0;t<800;t+=20){clock_ms+=20;listener.UpdateConversationMotion();}
+    assert(!listener.speech_motion_.active());
     talking.conversation_active_=talking.speaking_=talking.speech_tail_=true;
     talking.speech_intent_=wzh::SpeechIntent::kJoy;
     clock_ms=20000;
@@ -638,7 +690,7 @@ struct DinosaurController{
     std::array<float,5> movement{};
     for(unsigned t=0;t<1300;t+=20){
         clock_ms=20020+t;
-        if(t%60==0&&(t<=480||t>=780))
+        if(t%60==0&&(t<=480||t>=880))
             talking.output_audio_updated_us_=int64_t(clock_ms)*1000;
         assert(talking.UpdateConversationMotion());
         const auto actual=Values(talking.last_output_pose_);
@@ -647,10 +699,14 @@ struct DinosaurController{
             assert(std::abs(actual[axis]-previous[axis])<=2.61f);
         }
         assert(Values(talking.current_pose_)==neutral);
-        if(t==760)assert(std::abs(actual[0]-neutral[0])<2.f);
+        if(t==860)assert(std::abs(actual[0]-neutral[0])+10.f<movement[0]);
         previous=actual;
     }
-    for(float range:movement)assert(range>3.f&&range<15.f);
+    // A spoken reply must reach the neck and both tail axes at the servo output.
+    const std::array<float,5> minimum{49, 11, 7, 49, 34};
+    const std::array<float,5> maximum{69, 43, 60, 83, 70};
+    for(unsigned axis=0;axis<5;++axis)
+        assert(movement[axis]>minimum[axis]&&movement[axis]<=maximum[axis]);
     assert(talking.speech_motion_.active()&&std::abs(previous[0]-neutral[0])>5.f);
     talking.conversation_active_=false;
     talking.flash_performance_active_=true; // Suppressed during output-space recentering.

@@ -19,7 +19,8 @@ public:
         recovery_target_ms_ = recovery_target_ms ? recovery_target_ms : target_ms_;
     }
     template <typename BufferedPrefix>
-    uint32_t WaitMs(uint32_t generation, int64_t now, BufferedPrefix&& buffered_prefix) {
+    uint32_t WaitMs(uint32_t generation, int64_t now, BufferedPrefix&& buffered_prefix,
+                    bool end_buffered = false) {
         if (generation != generation_) {
             generation_ = generation;
             primed_ = waiting_ = false;
@@ -28,6 +29,11 @@ public:
         if (!enabled_ || (!waiting_ && primed_ && now <= horizon_ms_ + 20))
             return 0;
 
+        if (end_buffered) {
+            waiting_ = false;
+            primed_ = true;
+            return 0;
+        }
         const auto target_ms = primed_ ? recovery_target_ms_ : target_ms_;
         const auto buffered_ms = buffered_prefix(target_ms);
         if (!buffered_ms)

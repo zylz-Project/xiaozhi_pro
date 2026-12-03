@@ -7,7 +7,7 @@ import test_wzh_system_prompts as prompt_tests
 
 ROOT = Path(__file__).resolve().parents[2]
 STUBS = {name: '' for name in ['application.h', 'board.h', 'assets/lang_config.h',
-                              'esp_log.h', 'freertos/FreeRTOS.h', 'freertos/task.h']}
+                              'esp_random.h', 'esp_log.h', 'freertos/FreeRTOS.h', 'freertos/task.h']}
 HARNESS = r'''
 #include <atomic>
 #include <cassert>
@@ -25,7 +25,7 @@ HARNESS = r'''
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)
 #define pdMS_TO_TICKS(ms) (ms)
-constexpr int pdPASS=1,kDeviceStateIdle=0,kDeviceStateActivating=1;
+constexpr int pdPASS=1,kDeviceStateIdle=0,kDeviceStateActivating=1,kDeviceStateWifiConfiguring=2;
 enum class PowerSaveLevel { LOW_POWER };
 struct Ota {
  bool HasServerTime(){return true;}
@@ -86,6 +86,9 @@ struct Application {
  bool has_server_time_=false;
  static Application& GetInstance(){static Application app;return app;}
  Audio& GetAudioService(){return audio;}int GetDeviceState(){return state;}
+ bool HasConversationServiceConfiguration() const{return bool(protocol_);}
+ bool IsVoiceEnrollmentActive() const{return false;}
+ bool IsExternalVoicePreviewActive() const{return false;}
  void SetDeviceState(int value){state=value;}
  void Schedule(std::function<void()> f){pending.push_back(std::move(f));}
  bool IsShuttingDown() const;
@@ -103,9 +106,14 @@ struct Board {
  bool IsNetworkAvailable(){return network_available;}
  bool IsLocalPlaybackPending(){return false;}
 };
+inline unsigned esp_random(){return 1;}
 namespace Lang {
 namespace Strings{constexpr auto VERSION="Version ",SERVER_NOT_CONNECTED="Server unavailable";}
-namespace Sounds{constexpr std::string_view OGG_POWER_ON="on",OGG_POWER_OFF="off",OGG_LOW_BATTERY="low",OGG_WIFICONFIG="wifi",OGG_EXCLAMATION="warning",OGG_SUCCESS="ready";}
+namespace Sounds{constexpr std::string_view OGG_BOOT_HELLO="on",OGG_BOOT_PLAY="on",OGG_WELCOME="on",OGG_POWER_ON="on",OGG_POWER_OFF="off",OGG_LOW_BATTERY="low",OGG_WIFICONFIG="wifi",OGG_EXCLAMATION="warning",OGG_SUCCESS="ready";}
+namespace Sounds{constexpr std::string_view OGG_OVERHEAT="heat",OGG_MOTION_BLOCKED="motion",
+ OGG_OFFLINE_HELP="help",OGG_OFFLINE_CHAT="offline",OGG_SERVICE_CONNECTING="connecting",
+ OGG_TOUCH_NUZZLE="nuzzle",OGG_TOUCH_CLOSE="close",OGG_TOUCH_BACK="back",
+ OGG_TOUCH_MORE="more",OGG_TOUCH_TICKLE="tickle",OGG_TOUCH_ACK="touch";}
 }
 #include "wzh_onboarding_store.h"
 namespace wzh {bool PeekOnboardingProgress(OnboardingProgress&){return true;} bool IsOnboardingActive(){return false;}bool OnboardingBlocksConversation(){return false;}void StartOnboarding(){}void StopOnboarding(){}
@@ -235,10 +243,18 @@ int main(){
 
  app.activation_protocol_ready_=true;board.network_available=false;
  finish_activation();assert(audio.ready==0);
+ assert(board.GetDisplay()->notification.find("没有连接网络")!=std::string::npos);
 
  app.activation_protocol_ready_=true;board.network_available=true;
  finish_activation();assert(audio.ready==1);
  assert(board.GetDisplay()->notification=="Version 1.0");
+
+ // An already queued announcement yields to the user and to audio already playing.
+ app.ota_=std::make_unique<Ota>();app.HandleActivationDoneEvent();
+ app.state=3;run_application();assert(audio.ready==1);app.state=kDeviceStateIdle;
+ audio.until=clock_ms+1000;finish_activation();assert(audio.ready==1);audio.until=0;
+ app.ota_=std::make_unique<Ota>();app.HandleActivationDoneEvent();
+ audio.ResetDecoder();run_application();assert(audio.ready==1);
 
  // The link can drop after successful activation but before the prompt callback.
  app.activation_protocol_ready_=true;

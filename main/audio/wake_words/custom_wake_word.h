@@ -49,8 +49,8 @@ private:
         bool wake;
     };
 
-    struct ShutdownAliasTail {
-        bool active = false;
+    struct ShortCommandTail {
+        const char* token = nullptr;
         bool cancelled = false;
         size_t elapsed_samples = 0;
         size_t quiet_samples = 0;
@@ -75,7 +75,7 @@ private:
     bool local_commands_only_ = false;
     std::vector<int16_t> input_buffer_;
     std::mutex input_buffer_mutex_;
-    ShutdownAliasTail shutdown_alias_;
+    ShortCommandTail short_command_;
 
     TaskHandle_t wake_word_encode_task_ = nullptr;
     StaticTask_t* wake_word_encode_task_buffer_ = nullptr;

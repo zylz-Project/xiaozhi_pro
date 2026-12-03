@@ -7,7 +7,7 @@
       "command": "bash",
       "args": [
         "-c",
-        "source \"$1/export.sh\" && python \"$2\" \"$3\" --port \"$4\" --auto-factory",
+        "source \"$1/export.sh\" && python \"$2\" \"$3\" --port \"$4\"",
         "wzh-flash",
         "${config:idf.currentSetup}",
         "${workspaceFolder}/scripts/flash_prebuilt.py",

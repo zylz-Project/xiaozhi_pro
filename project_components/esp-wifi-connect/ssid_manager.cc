@@ -22,10 +22,13 @@ struct PortalBackup {
 };
 }  // namespace
 
+std::atomic<SsidManager*> SsidManager::initialized_{nullptr};
+
 SsidManager::SsidManager() {
     LoadFromNvs();
     if (!RecoverPortalBackup())
         ESP_LOGE(TAG, "Wi-Fi credential recovery could not be persisted");
+    initialized_.store(this);
 }
 
 SsidManager::~SsidManager() {}
@@ -215,6 +218,23 @@ bool SsidManager::SavePortalTransaction(const std::vector<SsidItem>& fallback) {
         ESP_LOGE(TAG, "Unable to restore Wi-Fi credential snapshot; recovery marker retained");
     }
     return false;
+}
+
+bool SsidManager::HasCredentials(std::string_view ssid, std::string_view password) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(ssid_list_.begin(), ssid_list_.end(), [&](const SsidItem& item) {
+        return item.ssid == ssid && item.password == password;
+    });
+}
+
+bool SsidManager::GetSavedPassword(std::string_view ssid, std::string& password) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto match = std::find_if(ssid_list_.begin(), ssid_list_.end(),
+                                    [&](const SsidItem& item) { return item.ssid == ssid; });
+    if (match == ssid_list_.end())
+        return false;
+    password = match->password;
+    return true;
 }
 
 bool SsidManager::AddSsidChecked(const std::string& ssid, const std::string& password) {

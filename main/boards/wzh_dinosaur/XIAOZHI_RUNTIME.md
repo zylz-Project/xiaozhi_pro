@@ -20,11 +20,13 @@
 
 模组网络就绪允许激活和建立协议连接。语音服务状态在音频通道由服务端确认后置为就绪。对话在连接、聆听和回复状态间切换。普通断网恢复窗口为 20 秒，主动切网为 45 秒。恢复后重新聆听，等待时可双击取消。4G 路径由 `dinosaur_ml307_*` 提供 HTTP 与会话网络适配，Application 与两种网络共用协议语义。[WebSocket](../../../docs/websocket.md) · [MQTT/UDP](../../../docs/mqtt-udp.md)
 
+Wi-Fi 的 ESP-MQTT 任务栈及收发缓冲区使用 PSRAM，减少对连续内部 SRAM 的需求。激活任务保留内部栈，MQTT 回调收到音色相关消息后，由应用任务读取 NVS。串口如先出现 `Error create mqtt task`，随后才报连接超时，应先检查任务内存和构建配置。
+
 电源键和 BOOT 键双击统一走 `Application::ToggleConversation()`，长按电源键关机。BOOT 单击只在启动或配网状态进入配网。待机唤醒、回复中的关键词打断与离线动作命令由各自音频入口处理。[语音与触摸控制](../../../docs/wzh/audio/voice_commands.md)
 
 ## 互动、声音与运动
 
-- 在线回复的 `llm.emotion`、MCP 请求或本机互动各自转成动作或表达请求。身体命令只驱动指定关节。实际扬声器 PCM 为随动提供能量和停顿，基础姿态单独保存。 [动作控制器](dinosaur_controller.cc) · [MCP 协议](../../../docs/mcp-protocol.md)
+- 在线回复的 `llm.emotion`、MCP 请求或本机互动各自转成动作或表达请求。身体命令只驱动指定关节。聆听时检测到用户说话会轻抬头、侧颈，停声后回中。回复时随实际扬声器 PCM 抬颈和摆尾，相邻重音的横向动作交替，安抚和休息语气较轻。基础姿态单独保存。 [动作控制器](dinosaur_controller.cc) · [MCP 协议](../../../docs/mcp-protocol.md)
 - 自主表演先选到实际录音，再按该录音的类别、时长和配套轨迹编舞。短声的紧凑编舞、吼叫时长匹配和成对录音轨迹由动作控制器处理。外置 SPI Flash 启动时探测 NOR/NAND，音频目录兼容 PNDA。 [共享动作库](../../../docs/wzh/motion/motion_libraries.md) · [Flash 驱动](../common/wzh/wzh_flash.c)
 - 触摸、姿态、语音和保护会影响动作请求。对话触摸在本轮语音空档发送部位，背部顺摸和逆摸携带方向。普通动作结束后从最后输出姿态回中并释放。保护触发时直接释放。 [硬件、触摸和角度](README.md) · [感应与保护](../../../docs/wzh/hardware/sensing_and_protection.md)
 

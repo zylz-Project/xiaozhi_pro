@@ -35,6 +35,7 @@
 #include "wzh_factory_reset_policy.h"
 #include "wzh_onboarding.h"
 #include "wzh_onboarding_store.h"
+#include "wzh_pet_feedback.h"
 #include "wzh_web_peer.h"
 
 namespace wzh {
@@ -726,6 +727,12 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
                                   Application::GetInstance().HasConversationServiceConfiguration());
             cJSON_AddBoolToObject(out.get(), "setup_guide_done", SetupGuideDone());
             cJSON_AddStringToObject(out.get(), "startup_notice", StartupProtectionMessage());
+            if (session && options_.motion_faults) {
+                const auto faults = options_.motion_faults();
+                if (faults)
+                    cJSON_AddStringToObject(out.get(), "motion_pause_reason",
+                                            MotionUnavailableReason(faults));
+            }
             if (cellular) {
                 auto* cell = cJSON_AddObjectToObject(out.get(), "cellular");
                 if (cell) {
@@ -972,6 +979,7 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
                 return httpd_resp_send_500(req);
             cJSON_AddBoolToObject(out.get(), "ok", true);
             auto* array = cJSON_AddArrayToObject(out.get(), "aps");
+            bool scan_fresh = false;
             if (array && portal_
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
                 && wifi_setup_available
@@ -979,22 +987,24 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
             ) {
                 const auto saved = SsidManager::GetInstance().GetSsidList();
                 const auto current = connected ? wifi.GetSsid() : "";
-                portal_->VisitAccessPoints([&](const WifiConfigurationAp::PortalAccessPoint& point) {
-                    auto* item = cJSON_CreateObject();
-                    if (!item)
-                        return false;
-                    const std::string_view name(point.ssid);
-                    cJSON_AddStringToObject(item, "ssid", point.ssid);
-                    cJSON_AddNumberToObject(item, "rssi", point.rssi);
-                    cJSON_AddNumberToObject(item, "auth", point.authmode);
-                    cJSON_AddBoolToObject(
-                        item, "saved",
-                        std::any_of(saved.begin(), saved.end(),
-                                    [&](const SsidItem& entry) { return entry.ssid == name; }));
-                    cJSON_AddBoolToObject(item, "current", !current.empty() && current == name);
-                    cJSON_AddItemToArray(array, item);
-                    return true;
-                });
+                const auto completed = portal_->VisitAccessPoints(
+                    [&](const WifiConfigurationAp::PortalAccessPoint& point) {
+                        auto* item = cJSON_CreateObject();
+                        if (!item)
+                            return false;
+                        const std::string_view name(point.ssid);
+                        cJSON_AddStringToObject(item, "ssid", point.ssid);
+                        cJSON_AddNumberToObject(item, "rssi", point.rssi);
+                        cJSON_AddNumberToObject(item, "auth", point.authmode);
+                        cJSON_AddBoolToObject(
+                            item, "saved",
+                            std::any_of(saved.begin(), saved.end(),
+                                        [&](const SsidItem& entry) { return entry.ssid == name; }));
+                        cJSON_AddBoolToObject(item, "current", !current.empty() && current == name);
+                        cJSON_AddItemToArray(array, item);
+                        return true;
+                    });
+                scan_fresh = completed && now < completed + 5000;
                 for (const auto& entry : saved) {
                     const cJSON* listed = nullptr;
                     cJSON_ArrayForEach(listed, array) {
@@ -1017,7 +1027,8 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
                 }
             }
             const auto last_scan = last_scan_ms_.load();
-            if (!setup_running_.load() && !reset_running_.load() &&
+            cJSON_AddBoolToObject(out.get(), "fresh", scan_fresh);
+            if (!scan_fresh && !setup_running_.load() && !reset_running_.load() &&
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
                 wifi_setup_available &&
 #endif
@@ -1063,8 +1074,19 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
                 case Route::kLogin:
                     if (path == "/login")
                         return Html(req);
-                    if (path == "/setup")
+                    if (path == "/setup") {
+                        // A first-time trial can acquire an IP before the phone reloads.
+                        // Its job cookie opens this page to resume the authenticated status query.
+                        const auto job = Cookie(req, "wzh_setup_job");
+                        bool resume = false;
+                        if (!job.empty()) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            resume = setup_.id == job && UserWebPolicy::SameApClient(setup_.ip, ip);
+                        }
+                        if (resume)
+                            return Html(req);
                         return Redirect(req, "/login?next=/setup");
+                    }
                     return Redirect(req, "/login?next=/");
                 case Route::kManual:
                     return Html(req);
@@ -1214,8 +1236,21 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
         auto body = ReadBody(req);
         const char* ssid = body ? String(body.get(), "ssid") : nullptr;
         const char* password = body ? String(body.get(), "password") : nullptr;
-        if (!ssid || !*ssid || std::strlen(ssid) > 32 || !password || std::strlen(password) > 64)
+        const auto* saved = cJSON_GetObjectItemCaseSensitive(body.get(), "use_saved");
+        const bool use_saved = cJSON_IsTrue(saved);
+        if (use_saved && !session)
+            return Error(req, "401 Unauthorized", "AUTH_REQUIRED", "请先登录");
+        if (!ssid || !*ssid || std::strlen(ssid) > 32 || (saved && !cJSON_IsBool(saved)) ||
+            (use_saved ? cJSON_HasObjectItem(body.get(), "password")
+                       : (!password || std::strlen(password) > 64)))
             return Error(req, "400 Bad Request", "INVALID_INPUT", "请检查网络名称和密码");
+        std::string credential;
+        if (use_saved) {
+            if (!SsidManager::GetInstance().GetSavedPassword(ssid, credential))
+                return Error(req, "409 Conflict", "WIFI_NOT_SAVED", "这组 Wi-Fi 已移除，请重新输入密码");
+        } else {
+            credential = password;
+        }
         // Accept a browser-generated token so a channel change that drops the
         // submit response does not prevent that browser from finding its job.
         const auto* job_id = cJSON_GetObjectItemCaseSensitive(body.get(), "job");
@@ -1243,7 +1278,7 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
             setup_.ip = ip;
             setup_.id = job;
             setup_.ssid = ssid;
-            setup_.password = password;
+            setup_.password = std::move(credential);
         }
         if (xTaskCreate(SetupTask, "wzh_setup", 8192, this, 3, nullptr) != pdPASS) {
             {
@@ -1432,23 +1467,36 @@ esp_err_t UserWebPortal::Handle(httpd_req_t* req) {
         });
         return Ok(req);
     }
-    if (path == "/api/user/chat/start" || path == "/api/user/chat/toggle") {
+    if (path == "/api/user/chat/start" || path == "/api/user/chat/toggle" ||
+        path == "/api/user/chat/retry") {
         const bool start_only = path == "/api/user/chat/start";
+        const bool retry = path == "/api/user/chat/retry";
         auto& app = Application::GetInstance();
         const auto state = app.GetDeviceState();
         if (start_only && (state == kDeviceStateConnecting || state == kDeviceStateListening ||
                            state == kDeviceStateSpeaking || app.IsConversationRecovering()))
             return Ok(req);
         if (!selected_connected)
-            return Error(req, "409 Conflict", "NET_OFFLINE", "设备正在等待联网，可以先离线玩耍");
+            return Error(req, "409 Conflict", "NET_OFFLINE",
+                         "我还没有连接网络。帮我连上网，就能聊天啦。");
+        if (retry && (app.HasConversationServiceConfiguration() || state == kDeviceStateActivating))
+            return Ok(req);
         // The offline tutorial chapter has no saved network, so opening a channel
         // from the portal would fail silently; the keyboard paths do the same.
         if (OnboardingBlocksConversation())
             return Error(req, "409 Conflict", "GUIDE_BUSY", "教程进行中，请先完成教程");
+        if (retry) {
+            if (state != kDeviceStateIdle || board.IsNetworkProbing() ||
+                board.IsAudioMaintenanceActive() || app.IsVoiceEnrollmentActive() ||
+                app.IsExternalVoicePreviewActive() || app.IsConversationRecovering())
+                return Error(req, "409 Conflict", "DEVICE_BUSY", "设备正忙，请稍后重试");
+            app.RequestConversationServiceRetry();
+            return Ok(req, "202 Accepted");
+        }
         if (state == kDeviceStateIdle &&
             !Application::GetInstance().HasConversationServiceConfiguration())
             return Error(req, "503 Service Unavailable", "CHAT_UNAVAILABLE",
-                         "对话服务暂未就绪，可以先离线玩耍");
+                         "我在准备聊天，稍等一下哦。");
         if (state != kDeviceStateIdle && state != kDeviceStateListening &&
             state != kDeviceStateSpeaking)
             return Error(req, "409 Conflict", "DEVICE_BUSY", "设备正在忙");

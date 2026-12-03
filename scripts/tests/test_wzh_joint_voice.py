@@ -35,7 +35,7 @@ class WzhJointVoiceTest(unittest.TestCase):
                                  {'local:' + name for name in body} |
                                  {'local:' + name for name in
                                   ['happy', 'affection', 'eat', 'sleepy', 'stop', 'quiet', 'rest',
-                                   'wake', 'chat_wake', 'shutdown']})
+                                   'wake', 'chat_wake', 'shutdown', 'offline_help']})
                 for bits, action, _, pinyin in rows:
                     if int(bits) & mask:
                         self.assertEqual(packed[pinyin], 'local:' + action)

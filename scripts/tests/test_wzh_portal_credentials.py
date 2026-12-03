@@ -15,7 +15,7 @@ class PortalCredentialTest(unittest.TestCase):
         source=(ROOT/'project_components/esp-wifi-connect/ssid_manager.cc').read_text()
         backup=queue_function(source,'struct PortalBackup')+';'
         names=['SaveToNvsChecked','WritePortalBackup','ClearPortalBackup','RecoverPortalBackup',
-               'SavePortalTransaction','AddSsidChecked','RestoreListChecked','ClearChecked']
+               'SavePortalTransaction','HasCredentials','GetSavedPassword','AddSsidChecked','RestoreListChecked','ClearChecked']
         methods='\n'.join(queue_function(source,'bool SsidManager::'+name+'(') for name in names)
         program=r'''
 #include <algorithm>
@@ -25,6 +25,7 @@ class PortalCredentialTest(unittest.TestCase):
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 #define ESP_LOGE(...) ((void)0)
 #define NVS_NAMESPACE "wifi"
@@ -45,15 +46,27 @@ int nvs_commit(nvs_handle_t){if(fail_commit)return 2;disk=staged;return 0;}
 std::string value(const std::string& k){auto x=disk.at(k);return std::string(x.data());}
 struct SsidItem{std::string ssid,password;};
 struct SsidManager{
- std::mutex mutex_;std::vector<SsidItem> ssid_list_;
+ mutable std::mutex mutex_;std::vector<SsidItem> ssid_list_;
  bool SaveToNvsChecked();bool WritePortalBackup(const std::vector<SsidItem>&);bool ClearPortalBackup();
  bool RecoverPortalBackup();bool SavePortalTransaction(const std::vector<SsidItem>&);
+ bool HasCredentials(std::string_view,std::string_view) const;
+ bool GetSavedPassword(std::string_view,std::string&) const;
  bool AddSsidChecked(const std::string&,const std::string&);
  bool RestoreListChecked(const std::vector<SsidItem>&);bool ClearChecked();
 };
 '''+methods+r'''
 int main(){
  SsidManager m;m.ssid_list_={{"home","old-pass"}};assert(m.SaveToNvsChecked());
+ const auto saved=disk;
+ assert(m.HasCredentials("home","old-pass"));
+ std::string password;
+ assert(m.GetSavedPassword("home",password)&&password=="old-pass");
+ assert(!m.GetSavedPassword("absent",password));
+ m.ssid_list_.push_back({"open",""});
+ assert(m.GetSavedPassword("open",password)&&password.empty());
+ m.ssid_list_.pop_back();
+ assert(!m.HasCredentials("home","new-pass")&&!m.HasCredentials("missing","old-pass"));
+ assert(disk==saved&&!disk.count(kPortalBackupKey));
  failed_writes=1;assert(!m.AddSsidChecked("new","bad"));
  assert(m.ssid_list_.size()==1&&m.ssid_list_[0].password=="old-pass");
  assert(value("ssid")=="home"&&value("password")=="old-pass");

@@ -113,7 +113,7 @@ def main(argv=None) -> int:
         print(f'应用 {len(firmware.app):,} B，语音资源 {len(firmware.assets):,} B', flush=True)
         if args.dry_run:
             return 0
-        flash_firmware(firmware, args.port, args.baud, allow_new=factory)
+        flash_firmware(firmware, args.port, args.baud, allow_new=True)
         if factory:
             from enroll_ble_factory import DEFAULT_REGISTRY, PRODUCTS, enroll
 

@@ -6,6 +6,11 @@
 #include "wzh_protection.h"
 
 namespace wzh {
+inline bool BatteryOnlyMotionBlock(uint32_t faults) {
+    constexpr uint32_t battery_faults = kBatteryPending | kLowBattery;
+    return faults != 0 && (faults & ~battery_faults) == 0;
+}
+
 inline const char* PetModeName(PetMode mode) {
     switch (mode) {
         case PetMode::kQuiet:

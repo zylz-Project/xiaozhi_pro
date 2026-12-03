@@ -50,7 +50,7 @@ def get_sound_files(directory):
         return []
     return [f for f in os.listdir(directory) if f.endswith('.ogg')]
 
-def generate_header(lang_code, output_path, excluded_common=()):
+def generate_header(lang_code, output_path, excluded_common=(), extra_common=()):
     # 从输出路径推导项目结构
     # output_path 通常是 main/assets/lang_config.h
     main_dir = os.path.dirname(output_path)  # main/assets
@@ -115,6 +115,7 @@ def generate_header(lang_code, output_path, excluded_common=()):
     current_sounds = get_sound_files(current_lang_dir)
     common_sounds = [name for name in get_sound_files(common_dir)
                      if os.path.splitext(name)[0] not in excluded_common]
+    common_sounds.extend(f'{name}.ogg' for name in extra_common)
     
     # 合并音效文件列表：用户语言覆盖基准语言
     all_sound_files = set(base_sounds)
@@ -180,10 +181,12 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, help="Output header file path")
     parser.add_argument("--exclude-common", action="append", default=[],
                         help="Exclude one common sound basename for this build")
+    parser.add_argument("--extra-common", action="append", default=[],
+                        help="Declare one additional embedded common sound basename")
     args = parser.parse_args()
 
     try:
-        generate_header(args.language, args.output, args.exclude_common)
+        generate_header(args.language, args.output, args.exclude_common, args.extra_common)
         print(f"Successfully generated language config file: {args.output}")
     except Exception as e:
         print(f"Error: {e}")

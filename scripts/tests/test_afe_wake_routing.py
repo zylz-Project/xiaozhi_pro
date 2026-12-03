@@ -331,14 +331,15 @@ struct Codec { int input_channels() { return 1; } };
 struct CustomWakeWord {
     enum class CommandMode { kAll, kStandby, kInterruption };
     struct Command { std::string command, text; bool wake; };
-    struct ShutdownAliasTail {
-        bool active = false, cancelled = false;
+    struct ShortCommandTail {
+        const char* token = nullptr; bool cancelled = false;
         size_t elapsed_samples = 0, quiet_samples = 0;
-    } shutdown_alias_;
+    } short_command_;
     Model model; Model* multinet_ = &model;
     void* multinet_model_data_ = &model;
     Codec codec; Codec* codec_ = &codec;
     float threshold_ = .5f;
+    bool local_commands_only_ = true;
     std::atomic<bool> running_{false}, reset_pending_{true};
     std::vector<int16_t> input_buffer_;
     std::mutex input_buffer_mutex_;
@@ -348,7 +349,11 @@ struct CustomWakeWord {
                                  {"xiao long xiao long", "local:chat_wake", true},
                                  {"bai bai wei ba", "local:wag_tail", true},
                                  {"guan ji", "local:shutdown", true},
-                                 {"old xing dong", "unsupported", false}};
+                                 {"old xing dong", "unsupported", false},
+                                 {"guo lai", "local:crawl", true},
+                                 {"guo lai bao bao", "local:affection", true},
+                                 {"bie guo lai", "local:stop", true},
+                                 {"wang qian pa", "local:crawl", true}};
     std::string last_detected_wake_word_;
     std::function<void(const std::string&)> wake_word_detected_callback_;
     void Start(); void Stop();
@@ -415,7 +420,7 @@ int main() {
     };
     auto short_phrase = [&]() {
         word.Start(); selected.clear(); hit(3);
-        assert(selected.empty() && word.running_ && word.shutdown_alias_.active);
+        assert(selected.empty() && word.running_ && word.short_command_.token);
         word.model.state = ESP_MN_STATE_DETECTING;
     };
     auto quiet_tail = [&]() {
@@ -448,7 +453,7 @@ int main() {
     short_phrase();
     for (int i = 0; i < 8; ++i) hit(3); // Repeated prefix results cannot refresh the deadline.
     quiet_tail();
-    assert(selected.empty() && word.running_ && !word.shutdown_alias_.active);
+    assert(selected.empty() && word.running_ && !word.short_command_.token);
 
     short_phrase(); feed(true); feed(false); quiet_tail();
     assert(selected.empty() && word.running_);
@@ -459,6 +464,23 @@ int main() {
     short_phrase(); feed(true, CommandMode::kInterruption); quiet_tail();
     assert(selected.empty() && word.running_);
 
+    word.Start(); selected.clear(); hit(8); quiet_tail();
+    assert(selected == "local:crawl");
+    word.Start(); selected.clear(); hit(8); hit(9);
+    assert(selected == "local:affection");
+    word.Start(); selected.clear(); word.model.results = {2, {8, 10}};
+    word.model.state = ESP_MN_STATE_DETECTED; feed(false);
+    assert(selected == "local:stop");
+    word.Start();
+    selected.clear();
+    word.model.results = {1, {8, 0}, {.47f, 0}};
+    feed(false); quiet_tail(); assert(selected.empty()); // Short form retains its threshold.
+    word.model.state = ESP_MN_STATE_DETECTED;
+    word.model.results = {2, {11, 9}, {.47f, .42f}};
+    feed(false); assert(selected.empty()); // Ambiguous actions.
+    word.model.results = {2, {11, 8}, {.47f, .42f}};
+    feed(false); assert(selected == "local:crawl"); // Same-action aliases can agree.
+    word.Start();
     hit(6); // Explicit shutdown needs no prefix disambiguation delay.
     assert(selected == "local:shutdown" && !word.running_);
 }

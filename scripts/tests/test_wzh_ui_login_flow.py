@@ -25,6 +25,7 @@ class Portal(SimpleHTTPRequestHandler):
     product = 'wzh-crawlpanda'
     cellular = False
     cellular_connected = True
+    cellular_hint = None
     transport_switch = None
     server_connected = False
     wifi_connected = True
@@ -87,6 +88,8 @@ class Portal(SimpleHTTPRequestHandler):
             if Portal.cellular:
                 data['cellular'] = {'connected': Portal.cellular_connected,
                                     'server_connected': Portal.server_connected}
+                if not Portal.cellular_connected and Portal.cellular_hint:
+                    data['cellular_hint'] = Portal.cellular_hint
             return self.reply(data)
         self.path = {'/': '/index.html', '/login': '/login.html', '/manual': '/manual.html',
                      '/setup': '/setup.html', '/done': '/done.html',
@@ -146,6 +149,7 @@ class LoginFlowTest(unittest.TestCase):
         Portal.product = 'wzh-crawlpanda'
         Portal.cellular = False
         Portal.cellular_connected = True
+        Portal.cellular_hint = None
         Portal.transport_switch = None
         Portal.server_connected = False
         Portal.wifi_connected = True
@@ -327,6 +331,32 @@ class LoginFlowTest(unittest.TestCase):
         self.assertTrue(p.locator('#scanBtn').is_enabled())
         self.assertEqual(self.errors, [])
 
+    def test_saved_network_reuses_device_password_and_accepts_a_replacement(self):
+        page = self.page
+        posts = []
+        page.route('**/scan', lambda route: route.fulfill(json={'aps': [
+            {'ssid': 'Saved WiFi', 'auth': 3, 'saved': True, 'rssi': -48}]}))
+        def submit(route):
+            data = route.request.post_data_json
+            posts.append(data)
+            Portal.setup_job = data['job']
+            Portal.setup_fail = len(posts) == 1
+            route.fulfill(status=202, json={'ok': True, 'job': data['job']})
+        page.route('**/submit', submit)
+        page.goto(self.url + '/setup?guide=off')
+        page.locator('.net-row').filter(has_text='Saved WiFi').click()
+        page.get_by_placeholder('留空使用已保存的密码').wait_for()
+        page.locator('#pwConnect').click()
+        page.get_by_text('连接失败，请重试', exact=True).wait_for()
+        self.assertTrue(posts[0]['use_saved'])
+        self.assertNotIn('password', posts[0])
+        page.locator('#pwInput').fill('new-passphrase')
+        page.locator('#pwConnect').click()
+        page.wait_for_url('**/done')
+        self.assertEqual(posts[1]['password'], 'new-passphrase')
+        self.assertNotIn('use_saved', posts[1])
+        self.assertEqual(self.errors, [])
+
     def test_detail_keeps_last_status_when_a_response_is_truncated(self):
         p = self.page
         p.goto(self.url + '/?guide=off')
@@ -336,12 +366,17 @@ class LoginFlowTest(unittest.TestCase):
         resume = "window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))"
         p.evaluate(resume)
         p.locator('.status-text').get_by_text('正在恢复连接…', exact=True).wait_for(timeout=3000)
+        self.assertTrue(p.locator('.sheet-main > .primary').is_disabled())
+        self.assertIn('手机暂时联系不上设备', p.locator('#chatNotice').inner_text())
+        self.assertFalse(p.locator('#chatNotice a').is_visible())
         self.assertEqual(p.locator('.net-name').first.inner_text(), 'Home')
+        self.assertEqual(p.locator('.panel-device .panel-meta').inner_text(), '上次读数')
         self.assertEqual(urlsplit(p.url).path, '/')
         p.unroute('**/api/status')
         Portal.state = 'listening'
         p.evaluate(resume)
         p.wait_for_function("document.querySelector('.status-text').textContent === '聆听中'")
+        self.assertTrue(p.locator('.sheet-main > .primary').is_enabled())
         self.assertEqual(self.errors, [])
 
     def test_detail_reloads_stale_html_for_another_product(self):
@@ -685,6 +720,57 @@ class LoginFlowTest(unittest.TestCase):
         self.assertTrue(self.page.locator('#netEmpty').is_hidden())
         self.assertEqual(self.errors, [])
 
+    def test_setup_refresh_waits_for_fresh_scan_and_clears_a_stale_network(self):
+        page = self.page
+        scans = []
+        def scan(route):
+            scans.append(1)
+            aps = [{'ssid': 'Old result', 'auth': 3}] if len(scans) == 1 else (
+                [{'ssid': 'Neighbor', 'auth': 3}] if len(scans) == 2 else
+                [{'ssid': 'Home', 'auth': 3, 'current': True}])
+            route.fulfill(json={'aps': aps, 'fresh': len(scans) != 1})
+        page.route('**/scan', scan)
+        page.goto(self.url + '/setup?guide=off')
+        page.get_by_text('Neighbor', exact=True).wait_for(timeout=4000)
+        self.assertEqual(len(scans), 2)
+        page.locator('#scanBtn').click()
+        page.get_by_text('暂未发现其他网络，可以手动输入网络名称').wait_for(timeout=3000)
+        self.assertEqual(page.locator('.net-row').count(), 0)
+        self.assertTrue(page.locator('#scanBtn').is_enabled())
+        self.assertEqual(len(scans), 3)
+
+    def test_reloading_mid_setup_resumes_the_same_job_without_the_password(self):
+        page = self.page
+        ready, queried = [], []
+        def progress(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            queried.append(query['job'][0])
+            self.assertEqual(query['job'], [Portal.setup_job])
+            route.fulfill(json={'phase': 'online', 'net_state': 'ONLINE', 'ctx': 'done'}
+                          if ready else {'phase': 'connecting'})
+        page.route('**/api/setup/status?*', progress)
+        page.goto(self.url + '/setup?guide=off')
+        page.get_by_text('Test WiFi', exact=True).click()
+        page.locator('#pwInput').fill('test-secret-phrase')
+        page.locator('#pwConnect').click()
+        page.locator('#pwError').get_by_text('设备正在连接 Wi-Fi', exact=False).wait_for()
+        self.assertNotIn('test-secret-phrase', page.evaluate('JSON.stringify(sessionStorage)'))
+        setup_cookies = {c['name']: c for c in page.context.cookies(self.url + '/setup')}
+        self.assertEqual(setup_cookies['wzh_setup_job']['value'], Portal.setup_job)
+        self.assertEqual(setup_cookies['wzh_setup_job']['path'], '/setup')
+        scans = Portal.scan_requests
+        page.reload()
+        page.locator('#setupBanner').get_by_text('设备正在连接 Wi-Fi', exact=False).wait_for()
+        self.assertTrue(page.locator('#manualSsidBtn').is_disabled())
+        ready.append(True)
+        page.wait_for_url('**/done', timeout=5000)
+        self.assertEqual(Portal.requests.count('/submit'), 1)
+        self.assertEqual(Portal.scan_requests, scans)
+        self.assertGreaterEqual(len(queried), 3)
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('wzh_setup_pending')"))
+        self.assertNotIn('wzh_setup_job', [c['name'] for c in page.context.cookies()])
+        self.assertEqual(self.errors, [])
+
     def test_setup_scan_survives_channel_switch_disconnects(self):
         Portal.product = 'wzh-dinosaur'
         Portal.wifi_connected = False
@@ -829,7 +915,25 @@ class LoginFlowTest(unittest.TestCase):
         self.assertTrue(cellular.is_enabled())
         Portal.cellular_connected = True
         p.wait_for_function("document.querySelector('[data-transport=cellular]').disabled")
+        self.assertNotIn('重新检测', p.locator('.ts-hint').inner_text())
         self.assertEqual(posts, [{'transport': 'cellular'}])
+        self.assertEqual(self.errors, [])
+
+    def test_cellular_offline_reason_tracks_registration_and_clears_on_recovery(self):
+        Portal.product = 'wzh-dinosaur'
+        Portal.cellular = True
+        Portal.cellular_connected = False
+        Portal.cellular_hint = '未检测到可用的 SIM 卡，请检查是否插好或已解锁'
+        p = self.page
+        p.goto(self.url + '/?guide=off')
+        p.locator('#chatNotice').get_by_text(Portal.cellular_hint, exact=True).wait_for()
+        p.locator('.handle').click()
+        p.locator('.ts-hint').filter(has_text=Portal.cellular_hint).wait_for()
+        Portal.cellular_hint = '已注册 4G，正在建立数据连接'
+        p.wait_for_function("document.querySelector('.ts-hint').textContent.includes('正在建立数据连接')")
+        Portal.cellular_connected = True
+        p.wait_for_function("document.querySelector('[data-transport=cellular]').disabled")
+        self.assertNotIn('数据连接', p.locator('.ts-hint').inner_text())
         self.assertEqual(self.errors, [])
 
     def test_offline_dinosaur_setup_can_open_login_for_details(self):
@@ -1096,8 +1200,9 @@ class LoginFlowTest(unittest.TestCase):
         p = self.page
         Portal.wifi_connected = False
         p.goto(self.url + '/?guide=off')
-        p.get_by_text('设备暂未联网，可以继续离线玩耍。', exact=True).wait_for()
+        p.get_by_text('我还没有连接网络。帮我连上网，就能聊天啦。', exact=True).wait_for()
         self.assertTrue(p.locator('.sheet-main > .primary').is_disabled())
+        self.assertTrue(p.get_by_role('link', name='连接 Wi-Fi').is_visible())
         for _ in range(2):
             with p.expect_response('**/api/status'):
                 p.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))")
@@ -1108,6 +1213,47 @@ class LoginFlowTest(unittest.TestCase):
         Portal.wifi_connected = True
         p.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))")
         p.wait_for_function("!document.querySelector('.sheet-main>.primary').disabled")
+        self.assertFalse(p.locator('#chatNotice a').is_visible())
+        self.assertEqual(self.errors, [])
+
+    def test_volume_keeps_latest_adjustment_after_failure_and_stale_poll(self):
+        p = self.page
+        p.goto(self.url + '/?guide=off')
+        p.wait_for_function("document.querySelector('.volume').value==='40'")
+        p.evaluate('''() => {
+          const fetchDevice=window.fetch.bind(window);
+          window.writes=[];
+          window.fetch=async (url,options)=>{
+            if(url==='/api/status'){
+              const old=await fetchDevice(url,options);
+              await new Promise(resolve=>window.releaseStatus=resolve);
+              return old;
+            }
+            if(url==='/api/user/volume'){
+              const volume=JSON.parse(options.body).volume;
+              writes.push(volume);
+              if(writes.length===1)await new Promise((resolve,reject)=>{
+                window.failFirst=()=>reject(new TypeError('offline'));
+              });
+              return new Response(JSON.stringify({ok:true,volume}));
+            }
+            return fetchDevice(url,options);
+          };
+          window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+        }''')
+        p.wait_for_function("typeof releaseStatus==='function'")
+        p.locator('.volume').first.evaluate('''slider=>{
+          for(const value of [47,52,68]){
+            slider.value=value;
+            slider.dispatchEvent(new Event('change',{bubbles:true}));
+          }
+          window.failFirst();
+        }''')
+        p.wait_for_function("document.querySelector('.volume-val').textContent==='68'")
+        self.assertEqual(p.evaluate('writes'), [47, 68])
+        p.evaluate('window.releaseStatus()')
+        p.wait_for_timeout(100)
+        self.assertEqual(p.locator('.volume').first.input_value(), '68')
         self.assertEqual(self.errors, [])
 
     def test_first_conversation_tutorial_can_be_cancelled_from_page(self):
@@ -1124,6 +1270,102 @@ class LoginFlowTest(unittest.TestCase):
             p.get_by_role('button', name='取消连接', exact=True).first.click()
         self.assertIn('/api/user/chat/stop', Portal.requests)
 
+    def test_retry_prepares_voice_service_without_starting_a_conversation(self):
+        p = self.page
+        status = {'build': 'wzh-dinosaur', 'state': 'idle', 'wifi': {'connected': True},
+                  'conversation_configured': False}
+        p.route('**/api/status', lambda r: r.fulfill(json=status))
+        p.goto(self.url + '/?guide=off')
+        button = p.locator('.sheet-main > .primary')
+        button.get_by_text('重新连接语音服务', exact=True).wait_for()
+        with p.expect_response('**/api/user/chat/retry'):
+            button.click()
+        self.assertTrue(button.is_disabled())
+        status['state'] = 'activating'
+        p.get_by_text('服务准备中', exact=True).first.wait_for(timeout=4000)
+        self.assertTrue(button.is_disabled())
+        status.update(state='idle', conversation_configured=True)
+        button.get_by_text('开始对话', exact=True).wait_for(timeout=4000)
+        self.assertEqual([path for path in Portal.requests if '/chat/' in path], ['/api/user/chat/retry'])
+        with p.expect_response('**/api/user/chat/start'):
+            button.click()
+        self.assertEqual(self.errors, [])
+
+    def test_device_readings_follow_charge_signal_and_motion_protection(self):
+        p = self.page
+        snapshot = {'build': 'wzh-dinosaur', 'state': 'idle', 'transport': 'wifi',
+                    'wifi': {'connected': True, 'ssid': 'Lab', 'rssi': -85},
+                    'battery': {'available': True, 'percent': 16, 'charging': False},
+                    'motion_pause_reason': 'low_battery'}
+        p.route('**/api/status', lambda r: r.fulfill(json=snapshot))
+        p.goto(self.url + '/?guide=off')
+        p.locator('#startupNotice').get_by_text('电量较低，动作已暂停，请先充电。').wait_for()
+        dial = p.locator('.battery-dial')
+        def level():
+            return dial.locator('.fill').evaluate("e => parseFloat(getComputedStyle(e).strokeDasharray)")
+        self.assertEqual(dial.get_attribute('aria-label'), '电量 16%')
+        self.assertEqual(level(), 16)
+        self.assertTrue(dial.locator('.battery-bolt').evaluate('e => e.hidden'))
+        self.assertEqual(p.locator('.signal-bars .on').count(), 1)
+        snapshot.update(battery={'available': True, 'percent': 80, 'charging': True},
+                        wifi={'connected': True, 'ssid': 'Lab', 'rssi': -48})
+        del snapshot['motion_pause_reason']
+        p.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        p.wait_for_function("document.querySelector('.battery-core b').textContent==='80'")
+        self.assertEqual(level(), 80)
+        self.assertEqual(dial.get_attribute('aria-label'), '电量 80%，充电中')
+        self.assertFalse(dial.locator('.battery-bolt').evaluate('e => e.hidden'))
+        self.assertEqual(p.locator('.signal-bars .on').count(), 4)
+        self.assertTrue(p.locator('#startupNotice').is_hidden())
+        snapshot.update(transport='cellular', cellular={'connected': True}, battery={'available': False})
+        p.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        p.get_by_text('网络已连接 · 服务端未连接', exact=True).first.wait_for()
+        self.assertEqual(level(), 0)
+        self.assertEqual(dial.get_attribute('aria-label'), '电量暂不可用')
+        self.assertTrue(dial.locator('.battery-bolt').evaluate('e => e.hidden'))
+        self.assertTrue(p.locator('.signal-bars').is_hidden())
+        self.assertEqual(p.locator('[data-metric-band]').text_content(), '')
+        self.assertEqual(self.errors, [])
+
+    def test_dragging_the_floating_assistant_does_not_open_the_microphone(self):
+        p = self.page
+        p.goto(self.url + '/?guide=off')
+        p.locator('.sheet-main > .primary').get_by_text('开始对话', exact=True).wait_for()
+        p.locator('.handle').click()
+        assistant = p.locator('.float-assistant')
+        assistant.hover()
+        box = assistant.bounding_box()
+        x, y = box['x'] + box['width']/2, box['y'] + box['height']/2
+        p.mouse.move(x, y)
+        p.mouse.down()
+        p.mouse.move(x-55, y-40, steps=6)
+        p.mouse.up()
+        p.wait_for_function("localStorage.getItem('panda-assistant-pos')!==null")
+        with p.expect_response('**/api/user/chat/start'):
+            assistant.click()
+        self.assertEqual(Portal.requests.count('/api/user/chat/start'), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_chat_buttons_wait_for_device_confirmation_after_start_and_stop(self):
+        page = self.page
+        page.goto(self.url + '/?guide=off')
+        button = page.locator('.sheet-main > .primary')
+        button.get_by_text('开始对话', exact=True).wait_for()
+        button.click()
+        page.wait_for_function("document.querySelector('.cta-label').textContent==='正在发起对话…'")
+        self.assertTrue(button.is_disabled())
+        Portal.state = 'listening'
+        page.wait_for_function("document.querySelector('.cta-label').textContent==='结束对话'", timeout=4000)
+        button.click()
+        page.wait_for_function("document.querySelector('.cta-label').textContent==='正在结束对话…'")
+        self.assertTrue(button.is_disabled())
+        Portal.state = 'idle'
+        page.wait_for_function("document.querySelector('.cta-label').textContent==='开始对话'", timeout=4000)
+        self.assertEqual(Portal.requests.count('/api/user/chat/start'), 1)
+        self.assertEqual(Portal.requests.count('/api/user/chat/stop'), 1)
+        self.assertTrue(button.is_enabled())
+        self.assertEqual(self.errors, [])
+
     def test_conversation_recovery_can_be_cancelled_while_network_is_down(self):
         p = self.page
         p.route('**/api/status', lambda route: route.fulfill(json={
@@ -1135,7 +1377,7 @@ class LoginFlowTest(unittest.TestCase):
         p.get_by_text('正在恢复对话连接，可以取消。', exact=True).wait_for()
         with p.expect_response('**/api/user/chat/stop'):
             p.get_by_role('button', name='取消连接', exact=True).first.click()
-        p.get_by_text('设备暂未联网，可以继续离线玩耍。', exact=True).wait_for()
+        p.get_by_text('我还没有连接网络。帮我连上网，就能聊天啦。', exact=True).wait_for()
         self.assertEqual(self.errors, [])
 
     def test_no_key_is_explained_before_start_and_record_cancel_reaches_device(self):

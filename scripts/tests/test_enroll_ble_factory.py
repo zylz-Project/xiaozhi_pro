@@ -1,3 +1,6 @@
+from importlib.util import find_spec
+import os
+import subprocess
 import tempfile
 import unittest
 import json
@@ -12,20 +15,44 @@ from wzh_factory_registry import load_registry, register, save_registry
 
 
 class EnrollBleFactoryTests(unittest.TestCase):
-    def test_retry_reuses_seed_and_unregistered_partition_is_never_overwritten(self):
+    def test_device_and_local_credentials_must_match(self):
         mac = '021122334455'
         product = 'dinosaur'
-        empty = b'\xff' * factory.FACTORY_NVS_SIZE
-        secret = factory.choose_secret({}, mac, product, empty, False)
+        secret = factory.choose_secret({}, mac, product, None)
         self.assertEqual(len(bytes.fromhex(secret)), 32)
         registry = {mac: {'secret': secret, 'product': product}}
-        seeded = bytes.fromhex(secret) + empty[32:]
-        self.assertEqual(factory.choose_secret(registry, mac, product, empty, False), secret)
-        self.assertEqual(factory.choose_secret(registry, mac, product, seeded, True), secret)
+        self.assertEqual(factory.choose_secret(registry, mac, product, None), secret)
+        self.assertEqual(factory.choose_secret(registry, mac, product, secret), secret)
+        self.assertEqual(factory.choose_secret({}, mac, product, secret), secret)
         with self.assertRaises(ValueError):
-            factory.choose_secret(registry, mac, product, seeded, False)
-        with self.assertRaises(ValueError):
-            factory.choose_secret({}, mac, product, seeded, True)
+            factory.choose_secret(registry, mac, product, '00' * 32 if secret != '00' * 32 else '11' * 32)
+
+    @unittest.skipUnless(os.environ.get('IDF_PATH') and find_spec('esp_idf_nvs_partition_gen'),
+                         'ESP-IDF NVS tools required')
+    def test_generated_factory_nvs_and_corruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'seed.csv'
+            image = Path(directory) / 'seed.bin'
+            credential = bytes(range(32))
+            source.write_text('key,type,encoding,value\nwzh_ble,namespace,,\n'
+                              f'secret,data,hex2bin,{credential.hex()}\ndone,data,u8,1\n')
+            for nvs_version in ('1', '2'):
+                with self.subTest(nvs_version=nvs_version):
+                    subprocess.run([sys.executable, '-m', 'esp_idf_nvs_partition_gen',
+                                    'generate', str(source), str(image), '0x3000', '--version',
+                                    nvs_version], check=True, capture_output=True)
+                    partition = image.read_bytes()
+                    self.assertEqual(factory.read_factory_secret(partition), credential.hex())
+                    # A page may have been recycled. Check an initialized,
+                    # entry-free page and a valid page after an erased page.
+                    self.assertIsNone(factory.read_factory_secret(
+                        partition[:32] + b'\xff' * (len(partition) - 32)))
+                    self.assertEqual(factory.read_factory_secret(
+                        b'\xff' * 4096 + partition[:-4096]), credential.hex())
+                    offset = partition.index(credential)
+                    invalid = partition[:offset] + b'\xff' + partition[offset + 1:]
+                    with self.assertRaisesRegex(ValueError, '蓝牙登记分区格式异常'):
+                        factory.read_factory_secret(invalid)
 
     def test_registry_written_privately_and_rejects_public_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -94,6 +121,9 @@ class EnrollBleFactoryTests(unittest.TestCase):
             with mock.patch.object(factory, 'version', return_value='5.3.0'), \
                     mock.patch.object(factory.subprocess, 'check_output', return_value='MAC: 02:11:22:33:44:55\n'), \
                     mock.patch.object(factory.subprocess, 'run', side_effect=run), \
+                    mock.patch.object(factory, 'read_factory_secret',
+                                      side_effect=lambda data: None if data == b'\xff' * len(data)
+                                      else data[:32].hex()), \
                     mock.patch.object(factory, 'sync_registration', side_effect=sync) as publish:
                 enroll = lambda: factory.enroll('/dev/test', 460800, 'dinosaur', path, False, sync=True)
                 publish.side_effect = ValueError('station offline')
@@ -105,6 +135,6 @@ class EnrollBleFactoryTests(unittest.TestCase):
                 self.assertEqual(enroll(), '021122334455')
                 self.assertEqual(events, ['sync', 'write', 'sync'])
                 path.unlink()
-                with self.assertRaisesRegex(ValueError, '本机缺少对应记录'):
-                    enroll()
-                self.assertEqual(events, ['sync', 'write', 'sync'])
+                self.assertEqual(enroll(), '021122334455')
+                self.assertEqual(load_registry(path)['021122334455']['secret'], seed[:32].hex())
+                self.assertEqual(events, ['sync', 'write', 'sync', 'sync'])

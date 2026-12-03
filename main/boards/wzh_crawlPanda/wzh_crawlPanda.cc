@@ -74,7 +74,7 @@ public:
                 vTaskDelay(pdMS_TO_TICKS(1000));
         }
         Application::GetInstance().GetAudioService().SetOutputAudioLevelListener(
-            [this](float level, float attack) { local_audio_.FeedTtsLevel(level, attack); });
+            [this](float level, float attack) { local_audio_.FeedTtsLevel(level, attack, true); }, true);
     }
 
     void OnAudioServiceReady() override {
@@ -130,6 +130,7 @@ public:
         };
         console.center = [this]() { return controller_.RequestCenter(); };
         wzh::ConfigureVoiceConsole(console);
+        console.motion_faults = [this]() { return controller_.servo_output().faults(); };
         console.status_extra = [this](cJSON* root) {
             wzh::AddPowerTelemetry(root, power_.battery_voltage_mv(), power_.touch_code(),
                                    power_.touch_voltage_mv());
@@ -138,8 +139,6 @@ public:
                 sensors_.AddStatus(sensors);
             cJSON_AddBoolToObject(root, "conversation", controller_.IsConversationActive());
             cJSON_AddBoolToObject(root, "servo_powered", controller_.servo_output().powered());
-            cJSON_AddNumberToObject(root, "servo_faults",
-                                    static_cast<double>(controller_.servo_output().faults()));
         };
         web_console_.Configure(std::move(console));
         WifiManager::GetInstance().SetBeforeConfigApHook([this]() { web_console_.Stop(); });
@@ -197,9 +196,15 @@ public:
         return wzh::ConversationExitSound();
     }
 
-    bool FactoryWritePowerReady() const override {
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    const ConversationWaitClips* GetConversationWaitClips() const override {
+        return &wzh::ConversationWaitSounds();
+    }
+#endif
+
+    FactoryWritePowerStatus GetFactoryWritePowerStatus() const override {
         const auto sample = power_.battery_sampling();
-        return !power_.IsShuttingDown() && sample.valid && sample.live_mv >= BATTERY_LOW_MV;
+        return {sample.valid ? sample.live_mv : 0, BATTERY_LOW_MV, power_.IsShuttingDown()};
     }
 
     bool IsAudioMaintenanceActive() override {

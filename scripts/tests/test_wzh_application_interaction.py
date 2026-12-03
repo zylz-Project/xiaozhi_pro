@@ -54,7 +54,7 @@ struct Audio {
     bool IsAfeWakeWord() { return afe; }
     void ResetDecoder() { ++resets; }
     void EnableVoiceProcessing(bool enabled) { voice = enabled; }
-    std::unique_ptr<int> PopPacketFromSendQueue() { return nullptr; }
+    void DiscardQueuedSendPackets() {}
 };
 struct Protocol {
     bool opened = true;

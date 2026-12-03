@@ -245,9 +245,9 @@ private:
     std::atomic<bool> flash_performance_active_{false};
     // 吼叫的颈尾走位由编舞控制，避免生命叠加覆盖侧仰。
     std::atomic<bool> sky_roar_active_{false};
-    // 每个行为族分别记住完整/短声上一次剪辑，避免连续复读同一轨迹。
+    // Draw each full or short performance in a family before starting another round.
     wzh::MotionShuffleBag<16> action_clip_bags_[8];
-    int last_sound_clip_indices_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    wzh::MotionShuffleBag<6> sound_clip_bags_[8];
     int last_sky_roar_clip_index_ = -1;
     wzh::SoundVariantSelector<21> roar_variants_;
     bool last_mirror_ = false;

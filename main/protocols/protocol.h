@@ -103,7 +103,7 @@ protected:
     virtual void SetError(const std::string& message);
     virtual bool IsTimeout() const;
     void SetSessionId(std::string id);
-    static void AddTextFontCapabilities(cJSON* root);
+    static std::string BuildHelloMessage(const char* transport, int version, int frame_duration);
 
 private:
     mutable std::mutex session_mutex_;

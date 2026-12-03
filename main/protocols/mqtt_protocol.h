@@ -22,6 +22,7 @@
 #define MQTT_DEFERRED_RETRY_MS 5000
 
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
+#define MQTT_PROTOCOL_DISCONNECTED_EVENT (1 << 1)
 
 class MqttProtocol : public Protocol, public std::enable_shared_from_this<MqttProtocol> {
 public:

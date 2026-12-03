@@ -87,7 +87,7 @@ struct AudioPlayer{
     std::atomic<int64_t>local_pcm_start_us_{0},tts_updated_us_{0};
     std::atomic<int>local_packet_ms_{60};
     std::atomic<float>tts_level_{0},tts_attack_{0};
-    void FeedTtsLevel(float,float);MotionData GetTtsMotionData()const;
+    void FeedTtsLevel(float,float,bool=false);MotionData GetTtsMotionData()const;
 };
 '''+methods+r'''
 int main(){
@@ -465,6 +465,36 @@ int main(){
             }
             previous=pose;
         }
+    }
+}
+''')
+
+    def test_pandas_carry_the_last_pose_into_the_next_phrase_of_continuous_speech(self):
+        self.run_cpp(r'''
+#include <cassert>
+#include "wzh_voice_motion.h"
+using namespace wzh;
+int main(){
+    for(auto mechanism:{VoiceMechanism::kCrawl,VoiceMechanism::kTail}){
+        VoiceMotion motion;
+        std::array<float,5> previous{},previous_step{};
+        unsigned changes=0,style=0;
+        for(unsigned t=0;t<60000;t+=20){
+            const auto pose=motion.Update(mechanism,true,.4f,0,t);
+            if(t&&motion.phrase()!=style){
+                assert(std::max({std::abs(previous[0]),std::abs(previous[1]),std::abs(previous[2])})>4);
+                // Already moving at the join is legitimate. Check the change
+                // of velocity at this tick rather than requiring a stop.
+                for(unsigned a=0;a<3;++a)
+                    assert(std::abs(pose[a]-previous[a]-previous_step[a])<.30f);
+                ++changes;
+            }
+            for(unsigned a=0;a<3;++a)previous_step[a]=pose[a]-previous[a];
+            style=motion.phrase();previous=pose;
+        }
+        assert(changes>=16);
+        for(unsigned t=60000;t<62000;t+=20)previous=motion.Update(mechanism,true,0,0,t);
+        for(float joint:previous)assert(std::abs(joint)<.5f);
     }
 }
 ''')

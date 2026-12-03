@@ -119,14 +119,19 @@ void RegisterAudioMcpTools(const char* prefix, AudioStore* store, AudioPlayer* p
     mcp.AddTool(ns + ".flash_status",
                 "返回本地音频 Flash 状态：芯片型号、目录格式、文件数、已用/剩余空间。",
                 PropertyList(), [store](const PropertyList&) -> ReturnValue {
+                    const auto directory = store->GetDirectoryStatus();
+                    if (directory.file_count < 0) {
+                        return std::string("外部音频 Flash：") + wzh_flash_type_name() +
+                               (store->capacity() ? "，音频目录读取异常" : "，芯片未就绪");
+                    }
                     char buf[192];
                     snprintf(buf, sizeof(buf),
                              "芯片: %s\n目录: %s\n文件数: %d\n已用: %s\n剩余: %s\n状态: %s",
                              wzh_flash_type_name(),
-                             store->layout() == AudioStore::Layout::kV3       ? "v3 (CRC 保护)"
-                             : store->layout() == AudioStore::Layout::kLegacy ? "v1/v2 (老工程)"
-                                                                              : "空",
-                             store->file_count(), FormatBytes(store->used_bytes()).c_str(),
+                             directory.layout == AudioStore::Layout::kV3       ? "v3 (CRC 保护)"
+                             : directory.layout == AudioStore::Layout::kLegacy ? "v1/v2 (老工程)"
+                                                                               : "空",
+                             directory.file_count, FormatBytes(store->used_bytes()).c_str(),
                              FormatBytes(store->free_bytes()).c_str(),
                              store->IsWriting() ? "写入中" : "空闲");
                     return std::string(buf);

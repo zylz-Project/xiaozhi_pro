@@ -26,6 +26,7 @@ constexpr size_t kPdpDialTimeoutMs = 15000;
 constexpr EventBits_t kModeChanged = BIT0;
 constexpr EventBits_t kLinkChanged = BIT1;
 constexpr EventBits_t kRecheckRequested = BIT2;
+constexpr EventBits_t kRegistrationReady = BIT3;
 constexpr EventBits_t kRetryWakeEvents = kModeChanged | kRecheckRequested;
 constexpr EventBits_t kWakeEvents = kRetryWakeEvents | kLinkChanged;
 
@@ -119,8 +120,12 @@ void DinosaurCellular::NotifyDetection(ProbeState state) {
 }
 
 void DinosaurCellular::SetReady(bool ready) {
-    if (ready_.exchange(ready) == ready || (ready && !IsReady()))
+    if (ready_.exchange(ready) == ready)
         return;
+    if (ready && !IsReady()) {
+        ready_.store(false);
+        return;
+    }
     ESP_LOGI(kTag, "ML307 network %s", ready ? "ready" : "lost");
     Notify(ready ? NetworkEvent::Connected : NetworkEvent::Disconnected, ready ? "4G" : "");
 }
@@ -129,6 +134,7 @@ void DinosaurCellular::MarkLinkLost(bool needs_dial) {
     if (needs_dial)
         needs_dial_.store(true);
     lost_generation_.fetch_add(1);
+    registration_status_.store(NetworkStatus::ErrorTimeout);
     if (auto* network = static_cast<DinosaurMl307Network*>(network_.load()))
         network->InterruptSockets();
     xEventGroupSetBits(wake_events_, kLinkChanged);
@@ -137,6 +143,19 @@ void DinosaurCellular::MarkLinkLost(bool needs_dial) {
 void DinosaurCellular::RequestRecheck() {
     recheck_generation_.fetch_add(1);
     xEventGroupSetBits(wake_events_, kRecheckRequested);
+}
+
+const char* DinosaurCellular::GetOfflineHint() const {
+    switch (registration_status_.load()) {
+        case NetworkStatus::ErrorInsertPin:
+            return "未检测到可用的 SIM 卡，请检查是否插好或已解锁";
+        case NetworkStatus::ErrorRegistrationDenied:
+            return "运营商拒绝入网，请确认 SIM 卡服务是否可用";
+        case NetworkStatus::Ready:
+            return "已注册 4G，正在建立数据连接";
+        default:
+            return "正在连接运营商网络";
+    }
 }
 
 namespace {
@@ -207,20 +226,16 @@ bool DinosaurCellular::ConfirmPdpAddress(uint32_t generation) {
     if (!uart || !IsCurrentLink(generation))
         return false;
     std::atomic<bool> valid{false};
-    std::atomic<int> csq{-1};
-    auto listener = uart->RegisterUrcCallback(
-        [&valid, &csq](const std::string& command, const std::vector<AtArgumentValue>& args) {
-            if (command == "MIPCALL" && args.size() >= 2 &&
-                args[0].type == AtArgumentValue::Type::Int &&
-                args[1].type == AtArgumentValue::Type::Int && args[0].int_value == 1) {
-                const bool active = args[1].int_value == 1 && args.size() >= 3 &&
-                                    ValidPdpAddress(args[2].string_value);
-                valid.store(active);
-            } else if (command == "CSQ" && !args.empty() &&
-                       args[0].type == AtArgumentValue::Type::Int) {
-                csq.store(args[0].int_value);
-            }
-        });
+    auto listener = uart->RegisterUrcCallback([&valid](const std::string& command,
+                                                       const std::vector<AtArgumentValue>& args) {
+        if (command == "MIPCALL" && args.size() >= 2 &&
+            args[0].type == AtArgumentValue::Type::Int &&
+            args[1].type == AtArgumentValue::Type::Int && args[0].int_value == 1) {
+            const bool active =
+                args[1].int_value == 1 && args.size() >= 3 && ValidPdpAddress(args[2].string_value);
+            valid.store(active);
+        }
+    });
     bool confirmed = false;
     for (int attempt = 0; attempt < 3 && IsCurrentLink(generation); ++attempt) {
         valid.store(false);
@@ -231,14 +246,6 @@ bool DinosaurCellular::ConfirmPdpAddress(uint32_t generation) {
         }
         if (attempt < 2 && IsCurrentLink(generation))
             xEventGroupWaitBits(wake_events_, kModeChanged, pdTRUE, pdFALSE, pdMS_TO_TICKS(500));
-    }
-    if (confirmed && IsCurrentLink(generation)) {
-        // One bounded signal sample before announcing readiness; no polling
-        // or extra AT commands while conversation traffic is active.
-        static_cast<void>(uart->SendCommand("AT+CSQ", 500));
-        confirmed = IsCurrentLink(generation);
-        if (confirmed)
-            ESP_LOGI(kTag, "PDP address confirmed; CSQ=%d", csq.load());
     }
     if (!confirmed)
         ESP_LOGW(kTag, "PDP address unavailable or network changed; registration will be retried");
@@ -344,13 +351,20 @@ void DinosaurCellular::Run() {
     network_adapter_ = std::make_unique<DinosaurMl307Network>(*this, uart);
     network_.store(network_adapter_.get());
     modem_->OnNetworkStateChanged([this](bool ready) {
-        if (!ready)
+        if (ready)
+            xEventGroupSetBits(wake_events_, kRegistrationReady);
+        else
             MarkLinkLost(true);
     });
-    // Observe explicit PDP deactivation URCs without polling or issuing AT
-    // commands while the modem is carrying conversation and TTS traffic.
+    // Read SIM and PDP reports on the UART task without sending commands from it.
+    std::atomic<bool> sim_locked{false};
     auto pdp_listener = uart->RegisterUrcCallback(
-        [this](const std::string& command, const std::vector<AtArgumentValue>& args) {
+        [this, &sim_locked](const std::string& command, const std::vector<AtArgumentValue>& args) {
+            if (command == "CPIN" && !args.empty()) {
+                const auto& state = args.front().string_value;
+                sim_locked.store(state == "SIM PIN" || state == "SIM PUK");
+                return;
+            }
             // Lost UART data invalidates modem commands already in flight.
             if (command == "FIFO_OVERFLOW") {
                 const unsigned overflow = overflow_count_.fetch_add(1) + 1;
@@ -401,13 +415,17 @@ void DinosaurCellular::Run() {
             const uint32_t generation = lost_generation_.load();
             if (!IsCurrentLink(generation))
                 continue;
+            xEventGroupClearBits(wake_events_, kRegistrationReady);
             // The SDK retries CPIN up to ten times before waiting for an AT
             // registration event. A silent UART after a modem reset should
             // reach our bounded retry path instead of blocking there.
+            sim_locked.store(false);
             const auto pin = uart->SendCommand("AT+CPIN?", 1500);
+            const bool locked = sim_locked.load();
+            const bool sim_ready = AtCommandSucceeded(pin) && !locked;
             if (!IsCurrentLink(generation))
                 continue;
-            if (AtCommandSucceeded(pin) && kDtr == GPIO_NUM_NC) {
+            if (sim_ready && kDtr == GPIO_NUM_NC) {
                 // Without DTR there is no dedicated modem wake signal. Keep
                 // the modem awake, including after a modem reboot or PDP loss.
                 if (modem_->SetSleepMode(false))
@@ -417,39 +435,29 @@ void DinosaurCellular::Run() {
             }
             if (!IsCurrentLink(generation))
                 continue;
-            const auto result = AtCommandSucceeded(pin)
-                                    ? modem_->WaitForNetworkReady(15000)
-                                    : (AtCommandCme(pin) == 10 ? NetworkStatus::ErrorInsertPin
-                                                               : NetworkStatus::Error);
-            if (paused_.load()) {
-                // A pause can arrive while the modem task is blocked in
-                // registration. Do not let that stale result bring 4G back.
-                seen_loss = lost_generation_.load();
-                seen_recheck = recheck_generation_.load();
-                SetReady(false);
-                continue;
-            }
-            seen_loss = lost_generation_.load();
-            bool transport_ok = true;
-            if (result == NetworkStatus::Ready && generation == seen_loss) {
-                // ML307 does not automatically dial after MIPCALL=0,1. The
-                // module can also lose PDP while CEREG remains registered, so
-                // recovery needs an explicit MIPCALL=1,1 before confirming the
-                // address. Do it only when a loss/failed confirmation asked for
-                // it; a healthy boot already used the modem's auto-dial.
-                if (needs_dial_.exchange(false)) {
-                    transport_ok = DialPdp(generation);
-                    if (paused_.load()) {
-                        seen_loss = lost_generation_.load();
-                        seen_recheck = recheck_generation_.load();
-                        SetReady(false);
+            // The ML307 override also polls MIPCALL up to ten times. This worker
+            // owns PDP validation and redial, so ask the base for registration only.
+            auto result = locked || AtCommandCme(pin) == 10 ? NetworkStatus::ErrorInsertPin
+                                                            : NetworkStatus::Error;
+            if (sim_ready)
+                result = modem_->AtModem::WaitForNetworkReady(15000);
+            if (IsCurrentLink(generation))
+                registration_status_.store(result);
+            bool pdp_ready = false;
+            if (result == NetworkStatus::Ready && IsCurrentLink(generation)) {
+                if (!needs_dial_.exchange(false)) {
+                    pdp_ready = ConfirmPdpAddress(generation);
+                    // An inactive-context response also arrives as a loss URC.
+                    // Start the requested dial on the fresh link generation.
+                    if (!IsCurrentLink(generation) && needs_dial_.load())
                         continue;
-                    }
-                    seen_loss = lost_generation_.load();
                 }
+                if (!pdp_ready && IsCurrentLink(generation))
+                    pdp_ready = DialPdp(generation) && ConfirmPdpAddress(generation);
             }
-            if (result == NetworkStatus::Ready && transport_ok && generation == seen_loss &&
-                ConfirmPdpAddress(generation) && IsCurrentLink(generation)) {
+            if (paused_.load())
+                continue;
+            if (pdp_ready && IsCurrentLink(generation)) {
                 connecting_reported = false;
                 last_failure = NetworkStatus::Ready;
                 ESP_LOGI(kTag, "Registration and PDP confirmed; generation=%lu",
@@ -485,10 +493,12 @@ void DinosaurCellular::Run() {
                 ESP_LOGW(kTag, "4G not ready: registration=%d generation=%lu; retry in 10s",
                          static_cast<int>(result),
                          static_cast<unsigned long>(lost_generation_.load()));
-                // Explicit requests can retry now. Repeated modem loss URCs
-                // do not interrupt a failed registration's backoff.
-                xEventGroupWaitBits(wake_events_, kRetryWakeEvents, pdTRUE, pdFALSE,
-                                    pdMS_TO_TICKS(10000));
+                // A new registration can end a failed registration's backoff.
+                // A failed dial on an already registered modem still backs off.
+                const auto wake = result == NetworkStatus::Ready
+                                      ? kRetryWakeEvents
+                                      : kRetryWakeEvents | kRegistrationReady;
+                xEventGroupWaitBits(wake_events_, wake, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
             }
         } else {
             const uint32_t recheck = recheck_generation_.load();
@@ -505,7 +515,8 @@ void DinosaurCellular::Run() {
                     seen_recheck = recheck_generation_.load();
                 } else {
                     ESP_LOGW(kTag, "PDP recheck failed; restarting registration");
-                    needs_dial_.store(true);
+                    if (IsCurrentLink(loss))
+                        MarkLinkLost(true);
                     SetReady(false);
                     seen_loss = lost_generation_.load();
                     seen_recheck = recheck_generation_.load();

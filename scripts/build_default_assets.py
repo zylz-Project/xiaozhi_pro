@@ -39,6 +39,7 @@ def wzh_offline_commands(product=None, keyword_barge=False):
         ('an jing', 'quiet'), ('an jing yi dian', 'quiet'), ('xiao sheng yi dian', 'quiet'),
         ('xing xing', 'wake'), ('qi lai wan ba', 'wake'), ('zan men ji xu wan', 'wake'),
         ('ji xu wan ba', 'wake'),
+        ('zen me wan', 'offline_help'),
         ('ting', 'stop'), ('ting xia', 'stop'), ('bie dong', 'stop'), ('xian bie dong', 'stop'),
         ('ting zhi dong zuo', 'stop'), ('bu yao yao wei ba', 'stop'),
         ('bie yao tou', 'stop'), ('bu yao dong', 'stop'),
@@ -49,8 +50,11 @@ def wzh_offline_commands(product=None, keyword_barge=False):
     if product not in masks:
         raise ValueError(f'Unknown WZH local-command product: {product}')
     product_wake = {'crawl': 'xiao hua', 'tail': 'xiao wu', 'dinosaur': 'xiao wei'}
+    if product == 'crawl':
+        phrases.extend((('bie guo lai', 'stop'), ('bu yao guo lai', 'stop')))
     if product in product_wake:
-        phrases.append((product_wake[product], 'chat_wake'))
+        name = product_wake[product]
+        phrases.extend(((name, 'chat_wake'), (f'{name} {name}', 'chat_wake')))
     if product in product_wake and keyword_barge:
         # The last two aliases are spoken by the bundled onboarding audio.
         phrases.extend((phrase, 'interrupt') for phrase in (

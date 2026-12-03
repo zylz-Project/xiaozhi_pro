@@ -2047,7 +2047,7 @@
   }
   .battery-block { flex: 0 0 78px; display: flex; flex-direction: column; align-items: center; gap: 3px; }
   .battery-dial {
-    --level: 86;
+    --level: 0;
     position: relative;
     display: grid;
     place-items: center;
@@ -2060,7 +2060,7 @@
   .battery-ring { position: absolute; z-index: 0; inset: 0; width: 100%; height: 100%; overflow: visible; }
   .battery-ring circle { fill: none; stroke-width: 4.6; }
   .battery-ring .track { stroke: rgba(47,40,34,.12); }
-  .battery-ring .fill { stroke: var(--accent); stroke-linecap: round; stroke-dasharray: 86 100; transform: rotate(-90deg); transform-origin: 29px 29px; }
+  .battery-ring .fill { stroke: var(--accent); stroke-linecap: round; stroke-dasharray: var(--level) 100; transform: rotate(-90deg); transform-origin: 29px 29px; }
   .battery-dial::before {
     content: "";
     position: absolute;
@@ -2094,6 +2094,7 @@
     background: #302720;
     box-shadow: 0 3px 7px -4px rgba(43,29,18,.7);
   }
+  .battery-bolt[hidden], .signal-bars[hidden] { display: none; }
   .battery-bolt .ico { width: 8px; height: 8px; }
 
   .readout-stack { flex: 1; min-width: 0; }

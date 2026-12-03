@@ -34,6 +34,7 @@ HARNESS = r'''
 #include "wzh_sound_choreography.h"
 #include "wzh_quiet_center.h"
 #include "wzh_speech_intent.h"
+#include "wzh_system_prompts.h"
 #include "__DINO_SPEECH_MOTION__"
 uint32_t clock_ms = 30000;
 unsigned esp_random(){return 0;}
@@ -52,13 +53,16 @@ int tutorial_audio=0,tutorial_clips=0,tutorial_sound_moves=0,last_tutorial_clip=
 int startup_sounds = 0, startup_gestures = 0, startup_fallbacks = 0, failed_pwm_writes = 0;
 uint32_t startup_at=0, gesture_at=0;
 int startup_completion_notifications=0, idle_checks_after_startup=0;
+int touch_prompts=0;
 namespace wzh {
+void RequestInteractionPrompt(InteractionPrompt prompt,bool){assert(prompt>=InteractionPrompt::kTouchAck);++touch_prompts;}
 void MarkStartupGreetingComplete(){++startup_completion_notifications;}
 bool StartupGreetingFinished(){return startup_completion_notifications>0;}
 bool StartupOnboardingPending(){return scenario==16;} bool IsOnboardingActive(){return scenario==16||scenario==19||scenario==20||scenario==21;} bool IsOnboardingVoiceMotionActive(){return (scenario==19||scenario==20)&&clock_ms>=40000&&clock_ms<45000;} bool IdleMissVoiceMotionActive(){return scenario==21&&clock_ms>=40000&&clock_ms<45000;} uint32_t IdleInteractionGeneration(){return scenario==22&&clock_ms>=200000?1:0;} bool StartupGreetingAudioReady(){return (scenario!=10 || clock_ms>=61000) && (scenario!=15 || clock_ms>=50000);}
 }
-constexpr int kDeviceStateIdle=0;
+constexpr int kDeviceStateIdle=0,kDeviceStateListening=1;
 struct AudioService {
+    bool IsVoiceDetected(){return false;}
     bool IsAudioProcessorRunning(){return false;}
     bool IsPlaybackIdle(){if(wzh::StartupGreetingFinished())++idle_checks_after_startup;return true;}
 };
@@ -85,7 +89,7 @@ constexpr uint32_t kShortSoundMaxMs = 4200;
 constexpr int BODY_COUNT = 6, C_PLAYFUL_CRAWL = 19, C_PLAYFUL_CRAWL_BOTH = 20;
 constexpr int C_BABY_PADDLE = 11, C_PLAYFUL_WELCOME = 33, C_BABY_CALL=12, C_PLAYFUL_PAW_DRUM=13, C_BABY_WIGGLE=14, C_PLAYFUL_RIBBON=15;
 constexpr int SERVO_HEAD_DEFAULT = 90, SERVO_LEFT_ARM_DEFAULT = 90, SERVO_RIGHT_ARM_DEFAULT = 90;
-constexpr int SERVO_TAIL_LR_DEFAULT = 90, SERVO_TAIL_UD_DEFAULT = 90;
+constexpr int SERVO_TAIL_LR_DEFAULT = 90, SERVO_TAIL_UD_DEFAULT = 90, SERVO_TAIL_UD_MIN = 55;
 constexpr int SERVO_NECK_TILT_DEFAULT = 70, SERVO_NECK_LEAN_DEFAULT = 90, SERVO_HEAD_TURN_DEFAULT = 90;
 const char* TAG = "test";
 template<class... T> void fake_log(const T&...) {}
@@ -196,6 +200,7 @@ struct Audio {
     wzh::MotionData GetTtsMotionData() { wzh::MotionData data; data.playing=(scenario==19||scenario==20||scenario==21)&&clock_ms>=40000&&clock_ms<45000; data.audible=data.playing; data.level=.4f; return data; }
     bool PlayForAction(Action, DinoSoundSelection* = nullptr) { return Start(); }
     bool PlayInteractionSound(wzh::PetInteraction) {
+        if(scenario==27)return false;
         if((scenario==17||scenario==18)&&injected){++tutorial_audio;} return Start(); }
 } audio;
 struct Output {
@@ -265,7 +270,7 @@ public:
             pending.created_ms=now;pending.interaction=wzh::PetInteraction::kTouch1;
             pending.is_body=true;pending.generation=intent_generation_.load();
         }
-        if (((scenario==3&&now>=39500) || scenario==5) && !injected) {
+        if (((scenario==3&&now>=39500) || scenario==5 || (scenario==27&&now>=52000)) && !injected) {
             injected=queued=true;pending.created_ms=now;
             pending.interaction=wzh::PetInteraction::kTouch1;pending.is_body=true;
             pending.generation=intent_generation_.load();
@@ -358,6 +363,7 @@ int main(int argc, char** argv) {
     if (scenario==24) assert(startup_gestures==1&&startup_sounds==1&&startup_fallbacks==0&&injected);
     if (scenario==25) assert(startup_gestures==0&&startup_sounds==0);
     if (scenario==26) assert(startup_gestures==1&&startup_sounds==1&&failed_pwm_writes>0&&startup_fallbacks==1);
+    if (scenario==27) assert(touch_prompts==1&&animations>0);
 }
 '''
 
@@ -400,7 +406,7 @@ class WzhEventDrivenTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 # A fresh process per scenario resets the harness's fake hardware and clock.
-                scenarios = [*range(23), 25]
+                scenarios = [*range(23), 25, 27]
                 if stem == 'dinosaur':
                     scenarios.extend((23, 24, 26))
                 for scenario in scenarios:

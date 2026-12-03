@@ -1150,6 +1150,10 @@ class ZipTests(unittest.TestCase):
                 Path("releases").mkdir()
                 output = Path("releases/v1.2.3_test-board.zip")
                 output.write_bytes(b"stale zip")
+                previous = output.with_name("v1.2.2_test-board.zip")
+                previous.touch()
+                other = output.with_name("v1.2.2_other-board.zip")
+                other.write_bytes(b"another board")
 
                 build.zip_bin("test-board", "1.2.3")
 
@@ -1158,6 +1162,16 @@ class ZipTests(unittest.TestCase):
                         archive.read("merged-binary.bin"),
                         b"new firmware",
                     )
+                self.assertEqual(set(output.parent.iterdir()), {output, other})
+
+                Path("build/merged-binary.bin").unlink()
+                for version in ("1.2.3", "1.2.4"):
+                    with self.assertRaises(FileNotFoundError):
+                        build.zip_bin("test-board", version)
+                self.assertEqual(set(output.parent.iterdir()), {output, other})
+                with build.zipfile.ZipFile(output) as archive:
+                    self.assertEqual(archive.read("merged-binary.bin"), b"new firmware")
+                self.assertEqual(other.read_bytes(), b"another board")
         finally:
             os.chdir(previous_cwd)
 

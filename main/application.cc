@@ -15,6 +15,7 @@
 #include "websocket_protocol.h"
 #if CONFIG_BOARD_TYPE_WZH_CRAWLPANDA || CONFIG_BOARD_TYPE_WZH_DINOSAUR || \
     CONFIG_BOARD_TYPE_WZH_TAILREDPANDA
+#include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
 #include "wzh_prompt_audio_gate.h"
 #include "wzh_system_prompts.h"
@@ -22,6 +23,7 @@
 
 #include <driver/gpio.h>
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <cstring>
@@ -74,6 +76,10 @@ int Application::AddDeviceStateChangeListener(DeviceStateMachine::StateCallback 
 }
 
 void Application::Initialize() {
+#if CONFIG_BOARD_TYPE_WZH_DINOSAUR
+    // Reserve the internal stack before board and network startup fragment the heap.
+    reserved_activation_task_ = CreateActivationTask();
+#endif
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
 
@@ -102,8 +108,19 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
-        if (GetDeviceState() == kDeviceStateListening)
-            last_listening_voice_edge_us_.store(esp_timer_get_time());
+        const auto state = GetDeviceState();
+        if (state == kDeviceStateListening) {
+            const auto now = esp_timer_get_time();
+            last_listening_voice_edge_us_.store(now);
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+            conversation_wait_turn_.ObserveSpeech(speaking, now);
+#endif
+        }
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+        // TTS start can arrive before AFE's falling edge for the user turn.
+        if (state == kDeviceStateSpeaking && !speaking)
+            conversation_wait_turn_.ObserveSpeech(false, esp_timer_get_time());
+#endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
@@ -273,6 +290,12 @@ void Application::Run() {
                 pending_listening_start_ = false;
                 StartListeningAudio();
             }
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+            // A reply reset may still be draining when the first falling VAD
+            // edge arrives. Retry after the reset, before any reply audio.
+            if (GetDeviceState() == kDeviceStateSpeaking)
+                ArmConversationWaitSound();
+#endif
             ServiceExternalVoicePreview();
         }
 
@@ -304,7 +327,14 @@ void Application::Run() {
             } else
 #endif
             {
-                while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                // Give state changes and reply audio a turn between batches of socket writes.
+                constexpr unsigned kUplinkBatch = 3;
+                unsigned remaining = kUplinkBatch;
+                while (remaining > 0) {
+                    auto packet = audio_service_.PopPacketFromSendQueue();
+                    if (!packet)
+                        break;
+                    --remaining;
                     if (interaction_stopped_.load() || voice_enrollment_active_.load() ||
                         external_voice_preview_status_.load() == 5) {
                         continue;
@@ -319,15 +349,13 @@ void Application::Run() {
                     }
 #endif
                     if (protocol_ && !sent) {
-                        while (audio_service_.PopPacketFromSendQueue()) {
-                        }
+                        audio_service_.DiscardQueuedSendPackets();
                         break;
                     }
                 }
+                if (remaining == 0)
+                    xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
             }
-#if CONFIG_USE_VOICE_BARGE_IN
-            audio_service_.ReleaseVoiceInterruptionBuffer();
-#endif
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -335,7 +363,14 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
-            if (GetDeviceState() == kDeviceStateListening) {
+            const auto state = GetDeviceState();
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+            if (state == kDeviceStateListening && audio_service_.IsVoiceDetected())
+                audio_service_.CancelConversationWaitSound();
+            else if (!audio_service_.IsVoiceDetected())
+                ArmConversationWaitSound();
+#endif
+            if (state == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
             }
@@ -356,6 +391,11 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            if (activation_task_retry_us_ && esp_timer_get_time() >= activation_task_retry_us_ &&
+                GetDeviceState() == kDeviceStateIdle && Board::GetInstance().IsNetworkAvailable()) {
+                activation_task_retry_us_ = 0;
+                HandleNetworkConnectedEvent();
+            }
             ServiceConversationNetworkRecovery();
             ServiceExternalVoicePreview();
             SendPendingTouchConversationInput();
@@ -413,16 +453,18 @@ void Application::HandleNetworkConnectedEvent() {
         }
         SetDeviceState(kDeviceStateActivating);
         activation_running_ = true;
-        if (xTaskCreate(
-                [](void* arg) {
-                    auto* app = static_cast<Application*>(arg);
-                    app->ActivationTask();
-                    xEventGroupSetBits(app->event_group_, MAIN_EVENT_ACTIVATION_DONE);
-                    vTaskDelete(nullptr);
-                },
-                "activation", 4096 * 2, this, 2, nullptr) != pdPASS) {
+        activation_task_retry_us_ = 0;
+        auto task = std::exchange(reserved_activation_task_, nullptr);
+        if (!task)
+            task = CreateActivationTask();
+        if (task) {
+            xTaskNotifyGive(task);
+        } else {
             activation_running_ = false;
-            ESP_LOGE(TAG, "Cannot start activation task");
+            ESP_LOGE(TAG, "Cannot start activation task (internal free=%zu, largest=%zu); retrying in 5s",
+                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            activation_task_retry_us_ = esp_timer_get_time() + 5000000;
             SetDeviceState(kDeviceStateIdle);
         }
     } else if (protocol_) {
@@ -594,7 +636,8 @@ void Application::HandleActivationDoneEvent() {
         return;
     }
     auto& board = Board::GetInstance();
-    const bool ready = activation_protocol_ready_.load() && board.IsNetworkAvailable() &&
+    const bool network_available = board.IsNetworkAvailable();
+    const bool ready = activation_protocol_ready_.load() && network_available &&
                        protocol_ && protocol_->IsReady();
     ESP_LOGI(TAG, "Activation finished, protocol ready: %d", ready);
 
@@ -607,6 +650,10 @@ void Application::HandleActivationDoneEvent() {
     if (ready) {
         const auto message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
         display->ShowNotification(message.c_str());
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    } else if (!network_available) {
+        display->ShowNotification("我还没有连接网络。帮我连上网，就能聊天啦。");
+#endif
     } else {
         display->ShowNotification(Lang::Strings::SERVER_NOT_CONNECTED);
     }
@@ -624,8 +671,8 @@ void Application::HandleActivationDoneEvent() {
     if (IsConversationRecovering())
         return;
 
-    Schedule([this, protocol_generation = protocol_generation_.load()]() {
-        const auto generation = audio_service_.GetPlaybackGeneration();
+    Schedule([this, protocol_generation = protocol_generation_.load(),
+              generation = audio_service_.GetPlaybackGeneration()]() {
         if (IsShuttingDown() || !Board::GetInstance().IsNetworkAvailable() ||
             protocol_generation != protocol_generation_.load() || !protocol_ ||
             !protocol_->IsReady())
@@ -633,10 +680,29 @@ void Application::HandleActivationDoneEvent() {
         // Play the success sound to indicate the device is ready
 #if CONFIG_BOARD_TYPE_WZH_CRAWLPANDA || CONFIG_BOARD_TYPE_WZH_DINOSAUR || \
     CONFIG_BOARD_TYPE_WZH_TAILREDPANDA
+        std::unique_lock<std::mutex> reservation(wzh::PromptAudioGate(), std::try_to_lock);
+        if (!reservation.owns_lock() || GetDeviceState() != kDeviceStateIdle ||
+            IsConversationRecovering() || !audio_service_.IsPlaybackIdle() ||
+            Board::GetInstance().IsLocalPlaybackPending())
+            return;
         ESP_LOGI(TAG, "Voice request: success text=我准备好啦！");
 #endif
         audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS, generation);
     });
+}
+
+TaskHandle_t Application::CreateActivationTask() {
+    TaskHandle_t task = nullptr;
+    const auto result = xTaskCreate(
+        [](void* arg) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            auto* app = static_cast<Application*>(arg);
+            app->ActivationTask();
+            xEventGroupSetBits(app->event_group_, MAIN_EVENT_ACTIVATION_DONE);
+            vTaskDelete(nullptr);
+        },
+        "activation", 8192, this, 2, &task);
+    return result == pdPASS ? task : nullptr;
 }
 
 void Application::ActivationTask() {
@@ -747,6 +813,14 @@ void Application::CheckNewVersion() {
         if (IsShuttingDown())
             return;
         if (err != ESP_OK) {
+            const bool transient = err == ESP_FAIL || err == 502 || err == 503 || err == 504;
+            if (transient && board.SupportsLocalInteraction() && !ota_->HasActivationCode() &&
+                !ota_->HasActivationChallenge() &&
+                (!Settings("mqtt", false).GetString("endpoint").empty() ||
+                 !Settings("websocket", false).GetString("url").empty())) {
+                ESP_LOGW(TAG, "Service configuration transport unavailable; trying saved settings");
+                return;
+            }
             retry_count++;
             if (retry_count >= MAX_RETRY) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
@@ -800,18 +874,22 @@ void Application::CheckNewVersion() {
         }
 
         // This will block the loop until the activation is done or timeout
-        for (int i = 0; i < 10 && !IsShuttingDown(); ++i) {
+        const auto activation_cancelled = [&]() {
+            return IsShuttingDown() || !board.IsNetworkAvailable() ||
+                   GetDeviceState() == kDeviceStateIdle;
+        };
+        for (int i = 0; i < 10; ++i) {
+            if (activation_cancelled())
+                return;
             ESP_LOGI(TAG, "Activating... %d/%d", i + 1, 10);
-            esp_err_t err = ota_->Activate();
-            if (err == ESP_OK) {
+            const esp_err_t err = ota_->Activate();
+            if (err == ESP_OK)
                 break;
-            } else if (err == ESP_ERR_TIMEOUT) {
-                vTaskDelay(pdMS_TO_TICKS(3000));
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(10000));
-            }
-            if (GetDeviceState() == kDeviceStateIdle) {
-                break;
+            const int delay_ms = err == ESP_ERR_TIMEOUT ? 3000 : 10000;
+            for (int elapsed = 0; elapsed < delay_ms; elapsed += 250) {
+                if (activation_cancelled())
+                    return;
+                vTaskDelay(pdMS_TO_TICKS(250));
             }
         }
     }
@@ -888,8 +966,8 @@ bool Application::InitializeProtocol() {
         const auto interaction = interaction_generation_.load();
         if (protocol_generation != protocol_generation_.load())
             return;
-        if (interaction_stopped_.load() || external_tts_selected_.load() ||
-            voice_enrollment_active_.load() || voice_selection_reply_guard_.load())
+        if (interaction_stopped_.load() || voice_enrollment_active_.load() ||
+            voice_selection_reply_guard_.load())
             return;
 #if CONFIG_USE_VOICE_BARGE_IN
         if (barge_in_reply_gate_.blocked()) {
@@ -900,8 +978,8 @@ bool Application::InitializeProtocol() {
         const uint32_t generation = audio_service_.GetPlaybackGeneration();
         if (protocol_generation != protocol_generation_.load() ||
             interaction != interaction_generation_.load() || interaction_stopped_.load() ||
-            external_tts_selected_.load() || voice_enrollment_active_.load() ||
-            voice_selection_reply_guard_.load())
+            (external_tts_selected_.load() && !tts_start_pending_.load()) ||
+            voice_enrollment_active_.load() || voice_selection_reply_guard_.load())
             return;
         if (GetDeviceState() == kDeviceStateSpeaking && !tts_start_pending_.load()) {
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
@@ -932,8 +1010,9 @@ bool Application::InitializeProtocol() {
                                                  AudioService::kCellularPlayoutMaxWaitMs,
                                                  AudioService::kCellularPlayoutRecoveryMs);
             } else {
-                audio_service_.SetDownlinkJitter(AudioService::kLocalPlayoutTargetMs,
-                                                 AudioService::kLocalPlayoutMaxWaitMs);
+                audio_service_.SetDownlinkJitter(AudioService::kWifiPlayoutTargetMs,
+                                                 AudioService::kLocalPlayoutMaxWaitMs,
+                                                 AudioService::kLocalPlayoutTargetMs);
             }
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
             cellular_server_connected_.store(board.UsesCellularNetwork() &&
@@ -977,6 +1056,10 @@ bool Application::InitializeProtocol() {
             if (generation != interaction_generation_.load() ||
                 (protocol_ && protocol_->IsAudioChannelOpened()))
                 return;
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+            audio_service_.CancelConversationWaitSound();
+            conversation_wait_turn_.Reset();
+#endif
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
             if (board.UsesCellularNetwork())
                 cellular_prewarm_retired_ = true;
@@ -1110,7 +1193,6 @@ bool Application::InitializeProtocol() {
                     replacing_external = external_tts_selected_.exchange(false);
                     if (replacing_external && external)
                         external->Cancel();
-                    external_tts_selected_.store(external && external->Ready());
                     external_turn = external_tts_turn_.fetch_add(1) + 1;
                     external_token = external_tts_callback_token_.fetch_add(1) + 1;
                     tts_start_pending_.store(true);
@@ -1132,15 +1214,23 @@ bool Application::InitializeProtocol() {
                     if (replacing_external)
                         audio_service_.ResetDecoder();
                     server_music_active_ = false;
-                    if (external_tts_selected_.load())
-                        ClearEarlyAudio();
-                    FlushEarlyAudio();
+                    auto* external = Board::GetInstance().GetExternalTts();
+                    // Read NVS on the app task while incoming audio can still queue its prefix.
+                    const bool use_external = external && external->Ready();
+                    {
+                        std::lock_guard<std::mutex> lock(early_audio_mutex_);
+                        if (external_turn != external_tts_turn_.load())
+                            return;
+                        external_tts_selected_.store(use_external);
+                    }
+                    if (!FlushEarlyAudio(external_turn))
+                        return;
                     if (external_tts_selected_.load()) {
-                        auto* external = Board::GetInstance().GetExternalTts();
                         const auto playback_generation = audio_service_.GetPlaybackGeneration();
-                        if (!external ||
-                            !external->Begin(playback_generation, [this, generation, external_turn,
-                                                                   external_token](bool ok) {
+                        const bool started =
+                            external &&
+                            external->Begin(playback_generation, [this, generation, external_turn,
+                                                                  external_token](bool ok) {
                                 Schedule([this, generation, external_turn, external_token, ok]() {
                                     if (external_turn != external_tts_turn_.load() ||
                                         external_token != external_tts_callback_token_.load() ||
@@ -1165,10 +1255,20 @@ bool Application::InitializeProtocol() {
                                                        ? kDeviceStateIdle
                                                        : kDeviceStateListening);
                                 });
-                            })) {
+                            });
+                        {
+                            std::lock_guard<std::mutex> lock(early_audio_mutex_);
+                            if (external_turn != external_tts_turn_.load())
+                                return;
+                            if (started) {
+                                tts_start_pending_.store(false);
+                                early_audio_.clear();
+                                return;
+                            }
                             external_tts_selected_.store(false);
-                            ESP_LOGW(TAG, "External voice task unavailable");
                         }
+                        FlushEarlyAudio(external_turn);
+                        ESP_LOGW(TAG, "External voice task unavailable; playing original reply");
                     }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
@@ -1200,9 +1300,7 @@ bool Application::InitializeProtocol() {
                                 return;
                             }
                         }
-#if CONFIG_AUDIO_PRODUCT_QUALITY
                         audio_service_.FinishPlayback();
-#endif
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
@@ -1330,12 +1428,6 @@ bool Application::InitializeProtocol() {
                 const bool native_selection = IsNativeVoiceSelection(recognized, selection_pending);
                 const bool selection_request =
                     native_selection || IsVoiceSelectionRequest(recognized);
-                const bool voice_operation_configured =
-                    !enrollment || !(clone_request || selection_request || selection_pending) ||
-                    native_selection || enrollment->IsConfigured();
-                if (!voice_operation_configured) {
-                    ESP_LOGW(TAG, "Voice operation requested but Ali API key is not configured");
-                }
                 if (enrollment &&
                     (current_state == kDeviceStateListening ||
                      current_state == kDeviceStateSpeaking) &&
@@ -1346,7 +1438,7 @@ bool Application::InitializeProtocol() {
                     voice_enrollment_resume_guard_until_us_ = 0;
                     const auto token = interaction_generation_.fetch_add(1) + 1;
                     Schedule([this, enrollment, token, clone_request, selection_pending,
-                              native_selection, recognized, voice_operation_configured]() {
+                              native_selection, recognized]() {
                         if (!voice_enrollment_active_.load() || interaction_stopped_.load() ||
                             token != interaction_generation_.load())
                             return;
@@ -1363,7 +1455,7 @@ bool Application::InitializeProtocol() {
                             protocol_->CloseAudioChannel();
                         }
                         SetDeviceState(kDeviceStateSpeaking);
-                        if (!voice_operation_configured) {
+                        if (!native_selection && !enrollment->IsConfigured()) {
                             Alert(Lang::Strings::ERROR,
                                   "音色服务未配置，请在设备管理页面设置阿里百炼 API Key。",
                                   "warning", Lang::Sounds::OGG_EXCLAMATION);
@@ -1416,10 +1508,27 @@ bool Application::InitializeProtocol() {
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                     glyphs.clear();
                 }
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+                const auto speech_start_us = conversation_wait_turn_.SpeechStartUs();
+#endif
                 Schedule([this, display, generation, message = std::string(text->valuestring),
-                          glyphs = std::move(glyphs), bpp]() {
+                          glyphs = std::move(glyphs), bpp
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+                          ,
+                          protocol_generation, speech_start_us
+#endif
+                ]() {
                     if (interaction_stopped_.load() || generation != interaction_generation_.load())
                         return;
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+                    const auto state = GetDeviceState();
+                    if ((state == kDeviceStateListening || state == kDeviceStateSpeaking) &&
+                        message.find_first_not_of(" \t\r\n") != std::string::npos &&
+                        protocol_generation == protocol_generation_.load()) {
+                        conversation_wait_turn_.ConfirmTranscript(speech_start_us);
+                        ArmConversationWaitSound();
+                    }
+#endif
                     voice_enrollment_resume_guard_until_us_ = 0;
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
@@ -1541,8 +1650,7 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
         return;
     if (!audio_service_.IsPlaybackIdle() || Board::GetInstance().IsLocalPlaybackPending())
         audio_service_.ResetDecoder();
-    ESP_LOGI(TAG,
-             "Voice request: activation text=请在小智控制台添加设备，验证码是：（数字不写入日志）");
+    ESP_LOGI(TAG, "Voice request: activation text=到小智控制台添加设备，输入这组验证码。");
 #endif
     const auto generation = audio_service_.GetPlaybackGeneration();
     struct digit_sound {
@@ -1584,7 +1692,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
 #if CONFIG_BOARD_TYPE_WZH_CRAWLPANDA || CONFIG_BOARD_TYPE_WZH_DINOSAUR || \
     CONFIG_BOARD_TYPE_WZH_TAILREDPANDA
         if (sound == Lang::Sounds::OGG_UPGRADE)
-            ESP_LOGI(TAG, "Voice request: upgrade text=正在更新，请勿断电。");
+            ESP_LOGI(TAG, "Voice request: upgrade text=我在更新，先别关机哦。");
 #endif
         audio_service_.PlaySound(sound, generation);
     }
@@ -1616,6 +1724,51 @@ void Application::ToggleConversation() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CONVERSATION);
 }
 
+void Application::RequestConversationServiceRetry() {
+    Schedule([this]() {
+        auto& board = Board::GetInstance();
+        if (GetDeviceState() != kDeviceStateIdle || HasConversationServiceConfiguration() ||
+            !board.IsNetworkAvailable() || board.IsAudioMaintenanceActive())
+            return;
+#if CONFIG_WZH_SYSTEM_PROMPTS
+        HandleConversationUnavailable();
+#else
+        HandleNetworkConnectedEvent();
+#endif
+    });
+}
+
+bool Application::HandleConversationUnavailable() {
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    const auto state = GetDeviceState();
+    if (state != kDeviceStateIdle && state != kDeviceStateWifiConfiguring)
+        return false;
+    auto& board = Board::GetInstance();
+    const bool network_available = board.IsNetworkAvailable();
+    if (state == kDeviceStateIdle && network_available && protocol_)
+        return false;
+    if (!IsShuttingDown() && !voice_enrollment_active_.load() && !IsExternalVoicePreviewActive() &&
+        !wzh::OnboardingBlocksConversation() && !IsConversationRecovering() &&
+        !board.IsNetworkProbing() &&
+        board.GetNetworkTransportSwitchStatus().state !=
+            NetworkTransportSwitchStatus::State::kPending) {
+        if (network_available) {
+            if (state == kDeviceStateIdle && !protocol_) {
+                ESP_LOGI(TAG, "Conversation requested with network available; retrying activation");
+                HandleNetworkConnectedEvent();
+            }
+            return true;
+        }
+        board.GetDisplay()->ShowNotification("我还没有连接网络。帮我连上网，就能聊天啦。");
+        wzh::NotifyIdleInteraction();
+        wzh::RequestInteractionPrompt(wzh::InteractionPrompt::kOfflineChat, true);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 void Application::HandleToggleConversationEvent() {
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
     if (cellular_prewarming_.load() && GetDeviceState() == kDeviceStateIdle) {
@@ -1643,6 +1796,10 @@ void Application::HandleToggleConversationEvent() {
         StopInteraction(true);
         return;
     }
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    if (HandleConversationUnavailable())
+        return;
+#endif
     if (state != kDeviceStateIdle)
         return;
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
@@ -1746,6 +1903,9 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     if (GetDeviceState() != kDeviceStateConnecting || interaction_stopped_.load() || !protocol_) {
         return;
     }
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    wzh::CancelInteractionPrompt();
+#endif
     const auto generation = interaction_generation_.load();
     if (protocol_->DeferUntilReconnectFinishes([this, mode, generation]() {
             if (generation == interaction_generation_.load() && !IsShuttingDown())
@@ -1897,6 +2057,20 @@ void Application::HandleWakeWordDetectedEvent() {
         return;
     }
 #endif
+
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    if (wake_word == "local:offline_help") {
+        if ((state == kDeviceStateIdle || state == kDeviceStateWifiConfiguring) &&
+            audio_service_.IsPlaybackIdle() && !Board::GetInstance().IsLocalPlaybackPending() &&
+            !wzh::OnboardingBlocksConversation()) {
+            wzh::NotifyIdleInteraction();
+            wzh::RequestInteractionPrompt(wzh::InteractionPrompt::kOfflineHelp);
+        }
+        wake_word_rearm_pending_ = true;
+        ServiceWakeWordRearm();
+        return;
+    }
+#endif
     // Boards can handle offline commands even before a protocol is available.
     if (Board::GetInstance().HandleLocalVoiceCommand(wake_word)) {
         const auto current = GetDeviceState();
@@ -1913,6 +2087,12 @@ void Application::HandleWakeWordDetectedEvent() {
         }
         return;
     }
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    if (HandleConversationUnavailable()) {
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
+#endif
     if (!protocol_) {
         audio_service_.EnableWakeWordDetection(Board::GetInstance().SupportsLocalInteraction());
         return;
@@ -1942,8 +2122,7 @@ void Application::HandleWakeWordDetectedEvent() {
         entry_prompt_before_listening_ = false;
         AbortSpeaking(kAbortReasonWakeWordDetected);
         // Clear send queue to avoid sending residues to server
-        while (audio_service_.PopPacketFromSendQueue())
-            ;
+        audio_service_.DiscardQueuedSendPackets();
 
         if (state == kDeviceStateListening) {
             protocol_->SendStartListening(GetDefaultListeningMode());
@@ -2017,6 +2196,16 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
         audio_service_.EnableWakeWordDetection(true);
         return;
     }
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    if (HandleConversationUnavailable()) {
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
+#endif
+    if (!protocol_) {
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
     interaction_generation_.fetch_add(1);
     interaction_stopped_.store(false);
     entry_prompt_before_listening_ = false;
@@ -2048,6 +2237,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     if (GetDeviceState() != kDeviceStateConnecting || interaction_stopped_.load() || !protocol_) {
         return;
     }
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    wzh::CancelInteractionPrompt();
+#endif
     const auto generation = interaction_generation_.load();
     if (protocol_->DeferUntilReconnectFinishes([this, wake_word, generation]() {
             if (generation == interaction_generation_.load() && !IsShuttingDown())
@@ -2102,6 +2294,12 @@ void Application::HandleStateChangedEvent() {
     if (IsShuttingDown())
         return;
     DeviceState new_state = state_machine_.GetState();
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    if (new_state != kDeviceStateSpeaking) {
+        conversation_wait_turn_.Reset();
+        audio_service_.CancelConversationWaitSound();
+    }
+#endif
     clock_ticks_ = 0;
     wake_word_rearm_pending_ = false;
     // Any state change invalidates a pending deferred listening start;
@@ -2255,14 +2453,19 @@ void Application::StartListeningAudio() {
     }
 }
 
-void Application::FlushEarlyAudio() {
+bool Application::FlushEarlyAudio(uint32_t external_turn) {
     std::lock_guard<std::mutex> lock(early_audio_mutex_);
-    tts_start_pending_.store(false);
+    if (external_turn != external_tts_turn_.load())
+        return false;
     if (GetDeviceState() != kDeviceStateSpeaking) {
 #if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
         keyword_interruption_until_us_.store(0);
 #endif
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+        audio_service_.ResetDecoder(std::nullopt, AudioService::PlaybackSource::kReply);
+#else
         audio_service_.ResetDecoder();
+#endif
     }
     aborted_ = false;
 #if CONFIG_USE_VOICE_BARGE_IN
@@ -2273,11 +2476,16 @@ void Application::FlushEarlyAudio() {
     }
 #endif
     SetDeviceState(kDeviceStateSpeaking);
+    // Keep the bounded original prefix until the external task has started.
+    if (external_tts_selected_.load())
+        return true;
+    tts_start_pending_.store(false);
     while (!early_audio_.empty()) {
         auto packet = std::move(early_audio_.front());
         early_audio_.pop_front();
         audio_service_.PushPacketToDecodeQueue(std::move(packet), false);
     }
+    return true;
 }
 
 void Application::ClearEarlyAudio() {
@@ -2285,6 +2493,32 @@ void Application::ClearEarlyAudio() {
     tts_start_pending_.store(false);
     early_audio_.clear();
 }
+
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+void Application::ArmConversationWaitSound() {
+    const auto state = GetDeviceState();
+    if ((state != kDeviceStateListening && state != kDeviceStateSpeaking) ||
+        pending_listening_start_ || IsShuttingDown() ||
+        interaction_stopped_.load() || voice_enrollment_active_.load() ||
+        external_voice_preview_active_.load() || barge_in_reconnecting_.load() ||
+        voice_enrollment_reconnecting_.load() || !protocol_ || !protocol_->IsAudioChannelOpened())
+        return;
+    auto& board = Board::GetInstance();
+    if (!board.IsNetworkAvailable() || board.IsAudioMaintenanceActive() ||
+        board.IsLocalPlaybackPending())
+        return;
+    const auto speech_end_us = conversation_wait_turn_.ConfirmedSpeechEndUs(esp_timer_get_time());
+    if (!speech_end_us)
+        return;
+    const auto* clips = board.GetConversationWaitClips();
+    if (!clips)
+        return;
+    std::unique_lock<std::mutex> lock(early_audio_mutex_, std::try_to_lock);
+    if (lock && early_audio_.empty() &&
+        audio_service_.ArmConversationWaitSound(*clips, speech_end_us, state == kDeviceStateSpeaking))
+        conversation_wait_turn_.MarkUsed();
+}
+#endif
 
 void Application::ConfigureWakeWordForListening() {
     if (Board::GetInstance().SupportsLocalInteraction()) {
@@ -2415,6 +2649,10 @@ void Application::StopInteraction(bool play_exit_sound) {
             external->Cancel();
     }
     interaction_stopped_.store(true);
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    conversation_wait_turn_.ClearSpeech();
+    audio_service_.CancelConversationWaitSound();
+#endif
 #if CONFIG_USE_VOICE_BARGE_IN
     // A rapid exit/re-entry can coalesce the Idle state notification.
     // Clear the reply barrier immediately, behind the stopped-input gate.
@@ -2422,8 +2660,7 @@ void Application::StopInteraction(bool play_exit_sound) {
 #endif
     // Drop frames already produced; the SEND_AUDIO gate also rejects frames
     // that finish encoding after this point.
-    while (audio_service_.PopPacketFromSendQueue()) {
-    }
+    audio_service_.DiscardQueuedSendPackets();
     ClearEarlyAudio();
     const auto generation = interaction_generation_.fetch_add(1) + 1;
     Schedule([this, generation, play_exit_sound]() {
@@ -2442,8 +2679,7 @@ void Application::StopInteraction(bool play_exit_sound) {
             AbortSpeaking(kAbortReasonNone);
             audio_service_.EnableVoiceProcessing(false);
             // Catch frames that finished encoding while the engine stopped.
-            while (audio_service_.PopPacketFromSendQueue()) {
-            }
+            audio_service_.DiscardQueuedSendPackets();
             if (protocol_ && !voice_enrollment_reconnecting_.load() &&
                 !barge_in_reconnecting_.load() && protocol_->IsAudioChannelOpened()) {
                 protocol_->CloseAudioChannel();
@@ -2696,8 +2932,7 @@ void Application::ServiceExternalVoicePreview() {
     pending_voice_preview_.reset();
     if (listening) {
         audio_service_.EnableVoiceProcessing(false);
-        while (audio_service_.PopPacketFromSendQueue()) {
-        }
+        audio_service_.DiscardQueuedSendPackets();
     }
     audio_service_.EnableWakeWordDetection(false);
     audio_service_.ResetDecoder();
@@ -2824,12 +3059,15 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     if (voice_enrollment_active_.load() || voice_enrollment_reconnecting_.load() ||
         barge_in_reconnecting_.load())
         return;
-    if (!protocol_) {
+    const auto state = GetDeviceState();
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    if (state == kDeviceStateWifiConfiguring) {
+        Schedule([this]() { HandleConversationUnavailable(); });
         return;
     }
-
-    auto state = GetDeviceState();
-
+#endif
+    if (!protocol_ && state != kDeviceStateIdle)
+        return;
     if (state == kDeviceStateIdle) {
         // May be called from outside the main task (e.g. board button
         // callbacks), so schedule the invocation instead of running it here
@@ -2916,6 +3154,11 @@ void Application::SendPendingTouchConversationInput() {
         input.protocol_generation != protocol_generation_.load())
         return;
     next_touch_input_us_ = now + 4000000;
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    conversation_wait_turn_.ClearSpeech();
+    conversation_wait_turn_.MarkUsed();
+    audio_service_.CancelConversationWaitSound();
+#endif
     protocol_->SendListenText(input.text);
 }
 
@@ -2976,6 +3219,10 @@ void Application::ResetProtocol(std::function<void()> after_reset) {
             return;
         }
         protocol_generation_.fetch_add(1);
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+        conversation_wait_turn_.Reset();
+        audio_service_.CancelConversationWaitSound();
+#endif
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
         cellular_server_connected_.store(false);
 #endif
@@ -3046,12 +3293,14 @@ void Application::QueueCellularAudioSend() {
         return;
     if (!protocol_ || interaction_stopped_.load() || voice_enrollment_active_.load() ||
         external_voice_preview_status_.load() == 5) {
-        while (audio_service_.PopPacketFromSendQueue()) {
-        }
+        audio_service_.DiscardQueuedSendPackets();
         return;
     }
-    auto packet = audio_service_.PopPacketFromSendQueue();
-    if (!packet)
+    CellularAudioSend request{
+        protocol_, {}, {protocol_generation_.load(), interaction_generation_.load()}};
+    // Snapshot one capture session and just the frames already queued.
+    if (!audio_service_.PopPacketsFromSendQueue(request.packets.data(), request.packets.size(),
+                                                &request.session.capture))
         return;
     if (!cellular_audio_task_ &&
         xTaskCreate([](void* arg) { static_cast<Application*>(arg)->RunCellularAudioSend(); },
@@ -3062,11 +3311,19 @@ void Application::QueueCellularAudioSend() {
     }
     {
         std::lock_guard<std::mutex> lock(cellular_audio_mutex_);
-        cellular_audio_send_ = {protocol_, std::move(packet), protocol_generation_.load(),
-                                interaction_generation_.load()};
+        cellular_audio_send_ = std::move(request);
     }
     cellular_audio_in_flight_ = true;
     xTaskNotifyGive(cellular_audio_task_);
+}
+
+bool Application::IsCellularAudioSendCurrent(const CellularAudioSession& session) const {
+    return session.protocol == protocol_generation_.load() &&
+           session.interaction == interaction_generation_.load() &&
+           session.capture == audio_service_.GetCaptureGeneration() &&
+           !interaction_stopped_.load() && !voice_enrollment_active_.load() &&
+           !voice_enrollment_reconnecting_.load() && !barge_in_reconnecting_.load() &&
+           external_voice_preview_status_.load() != 5 && Board::GetInstance().UsesCellularNetwork();
 }
 
 void Application::RunCellularAudioSend() {
@@ -3078,28 +3335,30 @@ void Application::RunCellularAudioSend() {
             request = std::move(cellular_audio_send_);
         }
         auto& board = Board::GetInstance();
-        const auto protocol_generation = request.protocol_generation;
-        const auto interaction_generation = request.interaction_generation;
-        const bool current = protocol_generation == protocol_generation_.load() &&
-                             interaction_generation == interaction_generation_.load() &&
-                             !interaction_stopped_.load() && board.UsesCellularNetwork();
-        const bool sent = current && board.IsNetworkAvailable() &&
-                          request.protocol->SendAudio(std::move(request.packet));
+        const auto session = request.session;
+        uint8_t sent = 0;
+        bool failed = false;
+        for (auto& packet : request.packets) {
+            if (!packet || !IsCellularAudioSendCurrent(session))
+                break;
+            if (!board.IsNetworkAvailable() || !request.protocol->SendAudio(std::move(packet))) {
+                failed = true;
+                break;
+            }
+            ++sent;
+        }
         request.protocol.reset();
-        Schedule([this, protocol_generation, interaction_generation, sent]() {
+        Schedule([this, session, sent, failed]() {
             cellular_audio_in_flight_ = false;
-            if (protocol_generation == protocol_generation_.load() &&
-                interaction_generation == interaction_generation_.load() &&
-                !interaction_stopped_.load() && Board::GetInstance().UsesCellularNetwork()) {
+            if (IsCellularAudioSendCurrent(session)) {
 #if CONFIG_WZH_DINO_OFFICIAL_ASR_PROBE
                 if (official_probe_active_.load() && !official_probe_sent_stop_) {
-                    if (sent)
-                        ++official_probe_packets_sent_;
-                    else
+                    official_probe_packets_sent_ += sent;
+                    if (failed)
                         ++official_probe_packets_failed_;
                 }
 #endif
-                if (!sent) {
+                if (failed) {
                     HandleCellularAudioSendFailure();
                     return;
                 }
@@ -3111,8 +3370,7 @@ void Application::RunCellularAudioSend() {
 }
 
 void Application::HandleCellularAudioSendFailure() {
-    while (audio_service_.PopPacketFromSendQueue()) {
-    }
+    audio_service_.DiscardQueuedSendPackets();
 #if CONFIG_USE_VOICE_BARGE_IN
     if (GetDeviceState() != kDeviceStateListening || !Board::GetInstance().IsNetworkAvailable())
         return;
@@ -3310,8 +3568,7 @@ bool Application::ReconnectAfterVoiceInterruption(uint32_t generation, bool clos
                         app->barge_in_reconnecting_.store(false);
                         app->audio_service_.ReleaseVoiceInterruptionBuffer();
                         app->audio_service_.EnableVoiceProcessing(false);
-                        while (app->audio_service_.PopPacketFromSendQueue()) {
-                        }
+                        app->audio_service_.DiscardQueuedSendPackets();
                         app->SetDeviceState(kDeviceStateIdle);
                         ESP_LOGW(TAG, "Unable to reconnect after voice interruption");
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
@@ -3481,8 +3738,7 @@ void Application::HandleVoiceInterruptionEvent() {
         barge_in_reconnecting_.store(false);
         audio_service_.ReleaseVoiceInterruptionBuffer();
         audio_service_.EnableVoiceProcessing(false);
-        while (audio_service_.PopPacketFromSendQueue()) {
-        }
+        audio_service_.DiscardQueuedSendPackets();
         SetDeviceState(kDeviceStateIdle);
     }
     ESP_LOGI(TAG, "Voice interruption: reply cancelled, post-AEC prefix retained");

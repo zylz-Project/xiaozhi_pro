@@ -9,6 +9,67 @@ from test_wzh_action_queue import queue_function
 ROOT = Path(__file__).resolve().parents[2]
 
 class UserWebPolicyTest(unittest.TestCase):
+    def test_setup_uses_saved_password_only_for_an_authenticated_matching_request(self):
+        from test_ota_network_retry import OtaNetworkRetryTest
+        portal = (ROOT / 'main/boards/common/wzh/wzh_user_web.cc').read_text()
+        helper = queue_function(portal, 'const char* String(')
+        post = queue_function(portal, 'if (path == "/submit")')
+        OtaNetworkRetryTest().compile_run(r'''
+#include <atomic>
+#include <cassert>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include "cJSON.h"
+using Json=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>;
+struct Request {const char* body;};
+Json ReadBody(Request* req){return Json(cJSON_Parse(req->body),cJSON_Delete);}
+int Error(Request*,const char* status,const char*,const char*){return std::stoi(status);}
+int httpd_resp_send_500(Request*){return 500;}
+int JsonResponse(Request*,cJSON* out,const char* status){
+    assert(!cJSON_HasObjectItem(out,"password") && cJSON_HasObjectItem(out,"job"));
+    return std::stoi(status);
+}
+std::string Token(){return std::string(32,'a');}
+struct SsidManager {
+    static SsidManager& GetInstance(){static SsidManager manager;return manager;}
+    bool GetSavedPassword(const std::string& name,std::string& out){
+        if(name!="home")return false;
+        out="on-device";return true;
+    }
+};
+constexpr int pdPASS=1;
+enum class JobPhase{kConnecting};
+''' + helper + r'''
+struct Portal {
+    struct Job{JobPhase phase;int ip;std::string id,ssid,password;}setup_;
+    std::atomic<bool> setup_running_{false}, reset_running_{false}, voice_upload_running_{false};
+    std::mutex mutex_;
+    static void SetupTask(void*){}
+    int xTaskCreate(void(*)(void*),const char*,int,Portal*,int,void*){return pdPASS;}
+    int submit(const char* body,bool session){
+        Request request{body};auto* req=&request;const std::string path="/submit";
+        bool local_accessible=false,have_saved=false;int ip=1;
+''' + post + r'''
+        return 404;
+    }
+};
+int main(){
+    Portal p;
+    auto saved=R"({"ssid":"home","use_saved":true})";
+    assert(p.submit(saved,false)==401 && !p.setup_running_);
+    assert(p.submit(R"({"ssid":"gone","use_saved":true})",true)==409 && !p.setup_running_);
+    assert(p.submit(R"({"ssid":"home","use_saved":"true"})",true)==400);
+    assert(p.submit(R"({"ssid":"home","use_saved":true,"password":"new"})",true)==400);
+    assert(p.submit(saved,true)==202 && p.setup_.password=="on-device");
+    p.setup_running_=false;
+    assert(p.submit(R"({"ssid":"home","password":"new"})",true)==202 && p.setup_.password=="new");
+    p.setup_running_=false;
+    assert(p.submit(R"({"ssid":"open","password":""})",false)==202 && p.setup_.password.empty());
+}
+''', json_parser=True)
+
     def test_offline_transport_request_returns_accepted_job_and_distinguishes_failure(self):
         compiler = shutil.which('g++')
         if not compiler:
@@ -65,12 +126,13 @@ Json ReadBody(httpd_req_t* req) {
 const char* String(cJSON* body, const char* key) { return body->fields.at(key).c_str(); }
 using State = NetworkTransportSwitchStatus::State;
 struct Board {
-    bool active_cell = true, allowed = true, supported = true;
+    bool active_cell = true, online = false, allowed = true, supported = true;
     unsigned requests = 0;
     NetworkTransportSwitchStatus job;
     bool IsNetworkProbing() const { return false; }
     bool UsesCellularNetwork() const { return active_cell; }
-    bool IsNetworkAvailable() const { return false; }
+    bool IsNetworkAvailable() const { return online; }
+    const char* GetCellularOfflineHint() const { return "SIM"; }
     bool CanSwitchNetworkTransport() const { return supported; }
     NetworkTransportSwitchStatus GetNetworkTransportSwitchStatus() const { return job; }
     bool SelectNetworkTransport(bool target_cell) {
@@ -95,6 +157,7 @@ int main() {
     assert(Switch(&req, board, true) == 202 && board.requests == 1);
     assert(req.output.fields.at("transport") == "cellular");
     assert(req.output.fields.at("network_available") == "false");
+    assert(req.output.fields.at("cellular_hint") == "SIM");
     const auto& job = req.output.objects.at("transport_switch").fields;
     assert(job.at("id") == "7" && job.at("target") == "wifi" && job.at("state") == "pending");
     board.job.state = State::kFailed;
@@ -103,6 +166,14 @@ int main() {
     assert(status.objects.at("transport_switch").fields.at("state") == "failed");
     assert(status.objects.at("transport_switch").fields.count("message") == 1);
     assert(status.fields.at("transport_switchable") == "true");
+    board.online = true;
+    cJSON online;
+    AddNetworkTransportStatus(&online, board);
+    assert(!online.fields.count("cellular_hint"));
+    board.online = board.active_cell = false;
+    cJSON wifi;
+    AddNetworkTransportStatus(&wifi, board);
+    assert(!wifi.fields.count("cellular_hint"));
     board.allowed = false;
     assert(Switch(&req, board, true) == 409 && req.code == "TRANSPORT_BUSY");
 }
@@ -122,6 +193,8 @@ int main() {
         portal = (ROOT / 'main/boards/common/wzh/wzh_user_web.cc').read_text()
         status = queue_function(portal, 'esp_err_t UserWebPortal::SetupStatus(')
         enter = queue_function(portal, 'if (path == "/api/enter")')
+        reload_setup = queue_function(portal[portal.index('case Route::kLogin:'):],
+                                      'if (path == "/setup")')
         source = r'''
 #include "wzh_user_web_policy.h"
 #include <cassert>
@@ -139,7 +212,7 @@ void cJSON_AddStringToObject(cJSON* item, const char* key, const char* value) {
 }
 cJSON* cJSON_AddObjectToObject(cJSON*, const char*) { return nullptr; }
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
-struct httpd_req_t { std::string ctx, cookie; cJSON output; };
+struct httpd_req_t { std::string ctx, cookie, setup_job; cJSON output; };
 void httpd_resp_set_hdr(httpd_req_t* req, const char*, const char* value) {
     req->cookie = value;
 }
@@ -149,7 +222,11 @@ int Error(httpd_req_t*, const char* status, const char*, const char*) {
 }
 int Ok(httpd_req_t*) { return 200; }
 int JsonResponse(httpd_req_t* req, const cJSON* data) { req->output = *data; return 200; }
-std::string Cookie(httpd_req_t*, const char*) { return {}; }
+std::string Cookie(httpd_req_t* req, const char* name) {
+    return std::string_view(name) == "wzh_setup_job" ? req->setup_job : "";
+}
+int Html(httpd_req_t*) { return 200; }
+int Redirect(httpd_req_t*, const char*) { return 302; }
 Json ReadBody(httpd_req_t* req) {
     Json data(cJSON_CreateObject(), cJSON_Delete);
     data->fields["ctx"] = req->ctx;
@@ -173,6 +250,11 @@ struct UserWebPortal {
     static uint64_t Now() { return 100; }
     static std::array<uint8_t, 16> Random() { return {2}; }
     int SetupStatus(httpd_req_t*, uint32_t, bool, std::string_view job = {});
+    int Reload(httpd_req_t* req, uint32_t ip) {
+        const std::string path = "/setup";
+''' + reload_setup + r'''
+        return 404;
+    }
     int Enter(httpd_req_t* req, uint32_t ip, bool online, bool session = false);
 };
 ''' + status + r'''
@@ -187,6 +269,11 @@ int main() {
     const uint32_t changed = 0xc0a80409, outside = 0xc0a80509;
     portal.setup_.context = portal.auth_.CreateCompletion(portal.setup_.ip, {1}, portal.Now());
     httpd_req_t req;
+    assert(portal.Reload(&req, changed) == 302);
+    req.setup_job = "old-job";
+    assert(portal.Reload(&req, changed) == 302);
+    req.setup_job = "setup-job";
+    assert(portal.Reload(&req, outside) == 302 && portal.Reload(&req, changed) == 200);
     assert(portal.SetupStatus(&req, changed, false, "wrong") == 401);
     assert(portal.SetupStatus(&req, outside, false, "setup-job") == 401);
     assert(portal.SetupStatus(&req, changed, false, "setup-job") == 200);

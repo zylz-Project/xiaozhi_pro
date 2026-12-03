@@ -16,7 +16,7 @@ class PortalNetworkTest(unittest.TestCase):
         record = queue_function((component / 'include/wifi_configuration_ap.h').read_text(),
                                 'struct PortalAccessPoint') + ';'
         update = queue_function(methods, 'void WifiConfigurationAp::UpdateAccessPoints(')
-        visit = queue_function(methods, 'void WifiConfigurationAp::VisitAccessPoints(')
+        visit = queue_function(methods, 'uint64_t WifiConfigurationAp::VisitAccessPoints(')
         portal = (ROOT / 'main/boards/common/wzh/wzh_user_web.cc').read_text()
         scan_route = queue_function(portal, 'if (path == "/scan")')
         runtime_tests.FirmwareRuntimeOptimizationsTest.run_cpp(self, r'''
@@ -38,6 +38,8 @@ class PortalNetworkTest(unittest.TestCase):
 constexpr int MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2, MALLOC_CAP_INTERNAL = 4;
 size_t bytes_allocated = 0;
 bool fail_allocation = false;
+uint64_t clock_ms = 100;
+int64_t esp_timer_get_time() { return clock_ms * 1000; }
 void* heap_caps_malloc_prefer(size_t bytes, int count, int first, int second) {
     assert(count == 2 && first == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     assert(second == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -57,8 +59,9 @@ struct WifiConfigurationAp {
     std::mutex mutex_;
     std::unique_ptr<PortalAccessPoint[], decltype(&std::free)> portal_access_points_{nullptr, std::free};
     size_t portal_access_point_count_ = 0, portal_access_point_capacity_ = 0;
+    uint64_t portal_scan_completed_ms_ = 0;
     void UpdateAccessPoints(const wifi_ap_record_t*, size_t);
-    void VisitAccessPoints(const std::function<bool(const PortalAccessPoint&)>&);
+    uint64_t VisitAccessPoints(const std::function<bool(const PortalAccessPoint&)>&);
 };
 ''' + update + visit + r'''
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
@@ -87,7 +90,7 @@ struct Wifi {
 };
 std::atomic<bool> setup_running_{false}, reset_running_{false};
 std::atomic<int64_t> last_scan_ms_{0};
-int Render(httpd_req_t* req, Wifi& wifi, int64_t now, bool session = true) {
+int Render(httpd_req_t* req, Wifi& wifi, uint64_t now, bool session = true) {
     const std::string_view path("/scan");
     const bool local_accessible = true, have_saved = true, connected = true;
     auto* portal_ = &req->portal;
@@ -113,10 +116,13 @@ int main() {
     wifi_ap_record_t records[] = {AccessPoint("Home", -20, kEnterprise),
         AccessPoint("", -22, kOpen), AccessPoint("Home", -45, kOpen),
         AccessPoint(full_name, -60, kPersonal)};
-    portal.UpdateAccessPoints(records, 4);
-    assert(bytes_allocated == 160);
     assert(Render(&request, wifi, 100, false) == 401 && wifi.scans == 0);
     assert(Render(&request, wifi, 100) == 200 && wifi.scans == 1);
+    assert(cJSON_IsFalse(Field(request.response.get(), "fresh")));
+    portal.UpdateAccessPoints(records, 4);
+    assert(bytes_allocated == 160);
+    assert(Render(&request, wifi, 110) == 200 && wifi.scans == 1);
+    assert(cJSON_IsTrue(Field(request.response.get(), "fresh")));
     const auto* list = Field(request.response.get(), "aps");
     assert(cJSON_GetArraySize(list) == 3);
     const auto* strongest = cJSON_GetArrayItem(list, 0);
@@ -132,12 +138,15 @@ int main() {
     assert(cJSON_GetArraySize(Field(request.response.get(), "aps")) == 3);
     wifi_ap_record_t larger[5]{};
     fail_allocation = true;
+    clock_ms = 6000;
     portal.UpdateAccessPoints(larger, 5);
-    assert(Render(&request, wifi, 2100) == 200 && wifi.scans == 2);
+    assert(Render(&request, wifi, clock_ms) == 200 && wifi.scans == 2);
+    assert(cJSON_IsFalse(Field(request.response.get(), "fresh")));
     assert(cJSON_GetArraySize(Field(request.response.get(), "aps")) == 3);
 
     portal.UpdateAccessPoints(nullptr, 0);
-    assert(Render(&request, wifi, 2250) == 200);
+    assert(Render(&request, wifi, clock_ms + 100) == 200 && wifi.scans == 2);
+    assert(cJSON_IsTrue(Field(request.response.get(), "fresh")));
     list = Field(request.response.get(), "aps");
     assert(cJSON_GetArraySize(list) == 2);
     assert(cJSON_IsTrue(Field(cJSON_GetArrayItem(list, 0), "current")));
@@ -157,7 +166,7 @@ int main() {
     def test_first_setup_releases_scan_buffer_and_coalesces_requests(self):
         source = (ROOT / 'project_components/esp-wifi-connect/wifi_station.cc').read_text()
         methods = '\n'.join(queue_function(source, marker) for marker in (
-            'bool WifiStation::RequestScan(', 'void WifiStation::HandleScanResult()'))
+            'bool WifiStation::RequestScan(', 'void WifiStation::HandleScanResult('))
         program = r'''
 #include <algorithm>
 #include <atomic>
@@ -175,6 +184,14 @@ using esp_err_t = int;
 constexpr int ESP_OK = 0;
 int scans = 0, releases = 0, clears = 0;
 bool fetch_ok = true;
+bool can_allocate = true, can_count = true;
+uint16_t visible = 64;
+constexpr int MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2, MALLOC_CAP_INTERNAL = 4;
+void* heap_caps_malloc_prefer(size_t bytes, int count, int first, int second) {
+    assert(count == 2 && first == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    assert(second == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return can_allocate ? std::malloc(bytes) : nullptr;
+}
 const void* driver_buffer = nullptr;
 int64_t clock_us = 100;
 struct wifi_scan_config_t {};
@@ -192,7 +209,7 @@ extern "C" void __wrap_free(void* data) {
 }
 int64_t esp_timer_get_time() { return clock_us; }
 int esp_wifi_scan_start(const wifi_scan_config_t*, bool) { ++scans; return ESP_OK; }
-void esp_wifi_scan_get_ap_num(uint16_t* count) { *count = 64; }
+int esp_wifi_scan_get_ap_num(uint16_t* count) { *count = visible; return can_count ? ESP_OK : -1; }
 void esp_wifi_clear_ap_list() { ++clears; }
 int esp_wifi_scan_get_ap_records(uint16_t* count, wifi_ap_record_t* records) {
     assert(*count == 32);
@@ -220,7 +237,7 @@ struct WifiStation {
     void UpdateScanInterval() { assert(false); }
     void StartConnect() { assert(false); }
     bool RequestScan(const wifi_scan_config_t* = nullptr);
-    void HandleScanResult();
+    void HandleScanResult(bool succeeded = true);
 };
 ''' + methods + r'''
 int main() {
@@ -228,8 +245,8 @@ int main() {
     int published = 0;
     station.on_scan_results_ = [&](const wifi_ap_record_t* records, size_t count) {
         assert(records == driver_buffer);
-        if (fetch_ok) assert(count == 32 && records[0].rssi == -40);
-        else assert(count == 0);
+        if (visible) assert(count == 32 && records[0].rssi == -40);
+        else assert(count == 0 && records == nullptr);
         ++published;
     };
     assert(station.RequestScan() && station.RequestScan() && scans == 1);
@@ -239,7 +256,18 @@ int main() {
     ++clock_us;
     assert(station.RequestScan() && scans == 2);
     station.HandleScanResult();
-    assert(published == 2 && releases == 2 && clears == 1 && !driver_buffer);
+    assert(published == 1 && releases == 2 && clears == 1 && !driver_buffer);
+    fetch_ok = true; can_allocate = false;
+    station.HandleScanResult();
+    assert(published == 1 && clears == 2);
+    visible = 0; can_count = false;
+    station.HandleScanResult();
+    assert(published == 1 && clears == 3);
+    can_count = true;
+    station.HandleScanResult(false);
+    assert(published == 1 && clears == 4);
+    station.HandleScanResult();
+    assert(published == 2 && clears == 5); // A genuine empty scan replaces the old list.
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

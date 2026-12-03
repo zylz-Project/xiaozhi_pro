@@ -4,6 +4,7 @@
 #include <cstring>
 #include <memory>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_system.h>
@@ -232,26 +233,35 @@ bool WifiStation::WaitForConnected(int timeout_ms) {
     return (bits & WIFI_EVENT_CONNECTED) != 0;
 }
 
-void WifiStation::HandleScanResult() {
+void WifiStation::HandleScanResult(bool succeeded) {
     auto completed_scan = scan_started_us_.load();
     uint16_t ap_num = 0;
-    esp_wifi_scan_get_ap_num(&ap_num);
+    bool have_results = succeeded && esp_wifi_scan_get_ap_num(&ap_num) == ESP_OK;
     if (persistent_ap_)
         ap_num = std::min<uint16_t>(ap_num, 32);
+    const size_t bytes = ap_num * sizeof(wifi_ap_record_t);
+    void* buffer = nullptr;
+    if (have_results && bytes) {
+        buffer = persistent_ap_
+                     ? heap_caps_malloc_prefer(bytes, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+                     : std::malloc(bytes);
+    }
     std::unique_ptr<wifi_ap_record_t, decltype(&std::free)> ap_records(
-        ap_num ? static_cast<wifi_ap_record_t*>(std::malloc(ap_num * sizeof(wifi_ap_record_t)))
-               : nullptr,
-        std::free);
+        static_cast<wifi_ap_record_t*>(buffer), std::free);
     if (ap_num && !ap_records)
         ESP_LOGW(TAG, "Unable to allocate Wi-Fi scan results");
     // The driver returns the strongest APs first and releases its scan list
     // on success. Keep the scan marked busy until we consume that list.
-    if (!ap_records || esp_wifi_scan_get_ap_records(&ap_num, ap_records.get()) != ESP_OK) {
+    if (ap_num &&
+        (!ap_records || esp_wifi_scan_get_ap_records(&ap_num, ap_records.get()) != ESP_OK))
+        have_results = false;
+    if (!have_results || !ap_num) {
         ap_num = 0;
         esp_wifi_clear_ap_list();
     }
     scan_started_us_.compare_exchange_strong(completed_scan, 0);
-    if (persistent_ap_ && on_scan_results_) {
+    if (persistent_ap_ && have_results && on_scan_results_) {
         ESP_LOGI(TAG, "Wi-Fi scan complete: %u access points", static_cast<unsigned>(ap_num));
         on_scan_results_(ap_records.get(), ap_num);
     }
@@ -432,7 +442,8 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
             this_->on_scan_begin_();
     } else if (event_id == WIFI_EVENT_SCAN_DONE) {
         xEventGroupSetBits(this_->event_group_, WIFI_EVENT_SCAN_DONE_BIT);
-        this_->HandleScanResult();
+        const auto* scan = static_cast<const wifi_event_sta_scan_done_t*>(event_data);
+        this_->HandleScanResult(scan && scan->status == 0);
     } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
 

@@ -125,6 +125,19 @@ size_t TimeoutForBytes(const AtUart& uart, size_t bytes, size_t floor_ms) {
     return std::max<size_t>(floor_ms, static_cast<size_t>(tx_ms) + 1500);
 }
 
+void FormatInlineSend(AtUart& uart, std::string& command, int socket_id, const char* data,
+                      size_t length) {
+    command.clear();
+    command.reserve(32 + length * 2);  // Header, hex payload and trailing quote/CRLF.
+    command += "AT+MIPSEND=";
+    command += std::to_string(socket_id);
+    command += ',';
+    command += std::to_string(length);
+    command += ",\"";
+    uart.EncodeHexAppend(command, data, length);
+    command += "\"\r\n";
+}
+
 class DinosaurMl307HexUdp final : public Udp {
 public:
     DinosaurMl307HexUdp(DinosaurMl307Network& network, std::shared_ptr<AtUart> at_uart, int udp_id)
@@ -278,6 +291,7 @@ public:
 
     void Disconnect() override {
         std::lock_guard<std::mutex> lock(io_mutex_);
+        std::string{}.swap(send_command_);
         connected_ = false;
         connected_state_.store(false);
         pending_send_size_.store(0);
@@ -314,21 +328,16 @@ public:
             return -1;
         }
 
-        std::string command =
-            "AT+MIPSEND=" + std::to_string(udp_id_) + "," + std::to_string(data.size()) + ",";
-        command += "\"";
-        command.reserve(command.size() + data.size() * 2 + 4);
-        at_uart_->EncodeHexAppend(command, data.data(), data.size());
-        command += "\"\r\n";
+        FormatInlineSend(*at_uart_, send_command_, udp_id_, data.data(), data.size());
 
         pending_send_size_.store(data.size());
         xEventGroupClearBits(event_group_handle_, kSendResolved | kSendFailed);
         const size_t send_timeout =
-            TimeoutForBytes(*at_uart_, command.size() + 4, kSendTimeoutFloorMs);
+            TimeoutForBytes(*at_uart_, send_command_.size() + 4, kSendTimeoutFloorMs);
         // One command, one final OK, followed by MIPSEND. There is no binary
         // prompt to miss, so a timeout cannot leave the modem waiting for
         // more bytes; it still invalidates the socket for the next Connect().
-        const auto send_result = at_uart_->SendCommand(command, send_timeout, false);
+        const auto send_result = at_uart_->SendCommand(send_command_, send_timeout, false);
         const bool command_ok = AtCommandSucceeded(send_result);
         EventBits_t bits = 0;
         if (command_ok) {
@@ -472,6 +481,7 @@ private:
     std::list<UrcCallback>::iterator urc_callback_it_;
     bool urc_callback_registered_ = false;
     std::mutex io_mutex_;
+    std::string send_command_;
     std::atomic<bool> connected_state_{false};
     std::atomic<bool> instance_active_{false};
     std::atomic<bool> socket_may_exist_{false};
@@ -638,6 +648,7 @@ public:
 
     void Disconnect() override {
         std::lock_guard<std::mutex> lock(io_mutex_);
+        std::string{}.swap(send_command_);
         connected_ = false;
         connected_state_.store(false);
         pending_send_size_.store(0);
@@ -671,18 +682,15 @@ public:
             if (!link_.IsActive())
                 return -1;
             const size_t chunk_size = std::min(data.size() - total_sent, kMaxInlinePayloadBytes);
-            std::string command =
-                "AT+MIPSEND=" + std::to_string(tcp_id_) + "," + std::to_string(chunk_size) + ",\"";
-            command.reserve(command.size() + chunk_size * 2 + 4);
-            at_uart_->EncodeHexAppend(command, data.data() + total_sent, chunk_size);
-            command += "\"\r\n";
+            FormatInlineSend(*at_uart_, send_command_, tcp_id_, data.data() + total_sent,
+                             chunk_size);
 
             pending_send_size_.store(chunk_size);
             xEventGroupClearBits(event_group_handle_, kSendResolved | kSendFailed);
             const size_t send_timeout =
-                TimeoutForBytes(*at_uart_, command.size() + 4, kSendTimeoutFloorMs);
+                TimeoutForBytes(*at_uart_, send_command_.size() + 4, kSendTimeoutFloorMs);
             const bool command_ok =
-                AtCommandSucceeded(at_uart_->SendCommand(command, send_timeout, false));
+                AtCommandSucceeded(at_uart_->SendCommand(send_command_, send_timeout, false));
             EventBits_t bits = 0;
             if (command_ok) {
                 bits =
@@ -817,6 +825,7 @@ private:
     std::list<UrcCallback>::iterator urc_callback_it_;
     bool urc_callback_registered_ = false;
     std::mutex io_mutex_;
+    std::string send_command_;
     std::atomic<bool> connected_state_{false};
     std::atomic<bool> instance_active_{false};
     std::atomic<bool> socket_may_exist_{false};

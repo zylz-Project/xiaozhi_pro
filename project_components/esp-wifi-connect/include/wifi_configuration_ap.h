@@ -47,8 +47,8 @@ public:
     void SetShowSleepConfig(bool show) { show_sleep_config_ = show; }
     void SetPersistentMode(bool enabled) { persistent_mode_ = enabled; }
     void UpdateAccessPoints(const wifi_ap_record_t* records, size_t count);
-    // The visitor runs under the scan cache lock and must not perform network I/O.
-    void VisitAccessPoints(const std::function<bool(const PortalAccessPoint&)>& visitor);
+    // Returns the completion time (ms since boot) of the snapshot visited under the cache lock.
+    uint64_t VisitAccessPoints(const std::function<bool(const PortalAccessPoint&)>& visitor);
     // Last disconnect reason observed while a portal credential trial was
     // running; 0 when the trial timed out or no reason was reported.
     int LastConnectFailureReason() const { return last_failure_reason_.load(); }
@@ -91,6 +91,7 @@ private:
         nullptr, std::free};
     size_t portal_access_point_count_ = 0;
     size_t portal_access_point_capacity_ = 0;
+    uint64_t portal_scan_completed_ms_ = 0;
 
     // 高级配置项
     std::string ota_url_;

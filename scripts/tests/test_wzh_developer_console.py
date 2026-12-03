@@ -91,7 +91,7 @@ int xTaskCreate(void(*fn)(void*),const char*,int,void* arg,int,void*) {
 }
 void vTaskDelete(void*) { before_self_delete(); }
 struct AudioStore{
-    enum class Layout{kEmpty,kV3};
+    enum class Layout{kEmpty,kV3,kUnreadable};
     uint64_t capacity_=0;uint32_t erase_size_=4096,toc_seq_=42;int current_slot_=3;
     std::atomic<bool>writing_{false};std::mutex mutex_;
     std::vector<int>files_{1,2};Layout layout_=Layout::kV3;
@@ -106,7 +106,7 @@ int main(){
     assert(!store.EraseAll(&error)&&raw_erases==0&&store.files_.size()==2);
     store.writing_=false;succeed=false;
     assert(!store.EraseAll(&error)&&raw_erases==1&&store.files_.empty());
-    assert(!store.writing_&&store.layout_==AudioStore::Layout::kEmpty&&store.current_slot_==-1);
+    assert(!store.writing_&&store.layout_==AudioStore::Layout::kUnreadable&&store.current_slot_==-1);
     succeed=true;assert(store.EraseAll(&error)&&raw_erases==2&&!store.writing_);
     auto owner=std::make_shared<int>(0);
     task_created=false;

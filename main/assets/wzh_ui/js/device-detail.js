@@ -6,7 +6,8 @@ const sleep=n=>new Promise(r=>setTimeout(r,n));
 let catalog=[], current=null, working=false, statusBusy=false, statusTimer=0, lastStatus=null;
 let voiceBusy=false, voiceRetry=0, catalogLoaded=false, refreshCatalog=true, statusPending=false;
 let auditionPending=false, chatBusy=false, voiceJob=null, voiceAvailable=null, volumePending=null;
-let volumeWriting=false, lastVolume=null;
+let volumeWriting=false, lastVolume=null, volumeRevision=0, statusLost=false;
+let pendingChat=null, chatDeadline=0;
 let voiceSignature='';
 let transportRequest=false, transportProgress='', transportNotice='';
 const products={'wzh-crawlpanda':'crawlPanda','wzh-tailredpanda':'redpanda','wzh-dinosaur':'dinosaur'};
@@ -16,12 +17,13 @@ async function api(path,body,options={}) {
  try{
   const o={cache:'no-store',credentials:'same-origin',...request,signal:controller.signal};
   if(body!==undefined){o.method='POST';o.headers={'Content-Type':'application/json'};o.body=JSON.stringify(body);}
-  const r=await fetch(path,o),d=await r.json().catch(()=>null);
+  const r=await fetch(path,o),d=await r.json().catch(e=>{if(e.name==='AbortError')throw e;return null;});
   if(!r.ok||d?.ok===false){const e=new Error(d?.error?.message||d?.error||'操作失败');e.status=r.status;throw e;}
   if(!d||typeof d!=='object'||Array.isArray(d))throw new Error('设备回复未接收完整，请稍后重试');
   return d;
  }catch(e){
   if(e.name==='AbortError'){const x=new Error('连接设备超时，请确认手机仍连接设备热点后重试');x.timeout=true;throw x;}
+  if(e instanceof TypeError)throw new Error('手机暂时联系不上设备，请确认仍连接设备热点。');
   throw e;
  }finally{clearTimeout(timer);}
 }
@@ -40,43 +42,110 @@ function networkOnline(s){
  return (s.transport==='cellular'||(!s.transport&&s.cellular)
   ? !!s.cellular?.connected : !!s.wifi?.connected);
 }
+function chatActive(s){return !!s&&(s.conversation_recovering||['connecting','listening','speaking'].includes(s.state));}
 function paintChat(s){
  const state=s?.state, intro=!!s?.conversation_intro, recovering=!!s?.conversation_recovering;
- const active=recovering||['connecting','listening','speaking'].includes(state);
- const available=state==='idle'&&!transportRequest&&networkOnline(s)&&!s.onboarding_blocked&&s.conversation_configured!==false;
- const label=chatBusy?'请稍候…':recovering||state==='connecting'?'取消连接':active?'结束对话':'开始对话';
- const hint=!s?'正在读取设备状态…':recovering?'正在恢复对话连接，可以取消。':intro?'正在播放首次对话教程，播完就会开始聆听。':
+ const active=chatActive(s);
+ const available=state==='idle'&&!statusLost&&!transportRequest&&networkOnline(s)&&!s.onboarding_blocked;
+ const retry=available&&!active&&s.conversation_configured===false;
+ const label=pendingChat==='retry'?'正在重新连接语音服务…':pendingChat==='start'?'正在发起对话…':pendingChat==='stop'?'正在结束对话…':
+  chatBusy?'请稍候…':recovering||state==='connecting'?'取消连接':active?'结束对话':retry?'重新连接语音服务':'开始对话';
+ const switching=transportRequest||s?.transport==='probing'||s?.transport_switch?.state==='pending';
+ const wifiOffline=!!s&&!active&&!switching&&!statusLost&&
+  (state==='idle'||state==='wifi_configuring')&&!networkOnline(s)&&
+  (s.transport==='wifi'||(!s.transport&&!s.cellular));
+ const hint=statusLost?'手机暂时联系不上设备，请确认仍连接设备热点。':!s?'正在读取设备状态…':recovering?'正在恢复对话连接，可以取消。':intro?'正在播放首次对话教程，播完就会开始聆听。':
   state==='connecting'?'正在连接对话服务…':
-  state==='activating'?'正在连接对话服务，可以先离线玩耍。':
+  switching?'正在准备网络连接…':
+  wifiOffline?'我还没有连接网络。帮我连上网，就能聊天啦。':
+  state==='activating'?'我在准备聊天，稍等一下哦。':
   state==='idle'&&s.onboarding_blocked?'设备正在完成开机教程。':
-  state==='idle'&&!networkOnline(s)?'设备暂未联网，可以继续离线玩耍。':
-  state==='idle'&&s.conversation_configured===false?'对话服务暂未就绪，可以先离线玩耍。':'';
+  state==='idle'&&!networkOnline(s)?(s.cellular_hint||'我还没有连接网络。帮我连上网，就能聊天啦。'):
+  retry?'网络已连上，语音服务还没就绪。可以重新连接。':'';
  textIfChanged($('.cta-label'),label);
  $$('.sheet-main > .primary,.talk-cta,.float-assistant').forEach(b=>{
-  b.disabled=chatBusy||(!active&&!available);
+  b.disabled=chatBusy||!!pendingChat||(!active&&!available);
   b.setAttribute('aria-label',label);
  });
  const notice=$('#chatNotice');
- if(notice){textIfChanged(notice,hint);notice.hidden=!hint;}
+ if(notice){
+  textIfChanged(notice.querySelector('span')||notice,hint);
+  const setup=notice.querySelector('a');
+  if(setup)setup.hidden=!wifiOffline;
+  notice.hidden=!hint;
+ }
 }
-function paint(s){
+const motionPauseMessages={
+ low_battery:'电量较低，动作已暂停，请先充电。',
+ battery_initializing:'正在检查电池，稍后就能动起来。',
+ free_fall:'动作已暂停，请把我放回平稳的地方。',
+ chip_overheat:'温度较高，等我降温后再玩吧。',
+ stopped_or_resting:'我正在休息，动作已暂停。',
+ maintenance:'正在维护设备，动作暂时暂停。',
+ shutdown:'正在关机，动作已停止。',
+ motion_watchdog:'这次动作已停止保护机构，请检查关节周围是否有遮挡。',
+ power_cooldown:'动作正在短暂休息。'
+};
+function paintDeviceReadings(s){
+ const battery=s?.battery, b=battery?.available&&Number.isFinite(battery.percent)&&
+  battery.percent>=0&&battery.percent<=100?battery.percent:null;
+ const charging=b!==null&&battery.charging===true;
+ const t=Number.isFinite(s?.temperature_c)?s.temperature_c.toFixed(1)+'°C':'--';
+ const metrics=$$('.metrics .metric');
+ textIfChanged(metrics[0].querySelector('b'),b===null?'--':b+'%');
+ const chargingLabel=metrics[0].querySelector('em');
+ chargingLabel.classList.toggle('is-charging',charging);
+ textIfChanged(chargingLabel,charging?'充电中':'电池');
+ textIfChanged(metrics[1].querySelector('b'),t);
+ const dial=$('.battery-dial');
+ dial.style.setProperty('--level',String(b??0));
+ const batteryLabel=b===null?'电量暂不可用':'电量 '+b+'%'+(charging?'，充电中':'');
+ if(dial.getAttribute('aria-label')!==batteryLabel)dial.setAttribute('aria-label',batteryLabel);
+ $('.battery-bolt').toggleAttribute('hidden',!charging);
+ textIfChanged($('.battery-core b'),b??'--');
+ textIfChanged($('.battery-caption'),charging?'电量 · 充电中':'电量');
+ const readouts=$$('.readout-copy b');
+ textIfChanged(readouts[0],t);
+ textIfChanged(readouts[1],Number.isFinite(s?.uptime_s)?Math.floor(s.uptime_s/60)+' 分钟':'--');
+
+ const tr=s?.transport, pending=tr==='probing'||s?.transport_switch?.state==='pending';
+ const cell=tr==='cellular'||(!tr&&!!s?.cellular), w=s?.wifi;
+ const rssi=!pending&&!cell&&w?.connected&&Number.isFinite(w.rssi)&&w.rssi<0&&w.rssi>=-127?w.rssi:null;
+ const bars=$('.signal-bars');
+ bars.toggleAttribute('hidden',rssi===null);
+ const count=rssi===null?0:1+Number(rssi>=-80)+Number(rssi>=-70)+Number(rssi>=-60);
+ bars.querySelectorAll('i').forEach((bar,i)=>bar.classList.toggle('on',i<count));
+ const name=pending?'检测网络':cell?'4G':w?.connected?w.ssid||'Wi-Fi':'--';
+ const signal=!s?'暂未读到设备状态':pending?(tr==='probing'?'正在检测模块':'正在切换网络'):
+  cell?(!s.cellular?.connected?'网络离线':s.cellular.server_connected?'服务端已连接':'网络已连接 · 服务端未连接'):
+  w?.connected?(rssi===null?'已连接':rssi+' dBm'):'离线';
+ textIfChanged($('[data-metric-band]'),s&&!pending&&!cell&&w?.connected?'Wi-Fi':'');
+ $$('[data-metric-net],.net-name,.net-val,.more-state').forEach(e=>textIfChanged(e,name));
+ $$('.net-sub,[data-metric-signal]').forEach(e=>textIfChanged(e,signal));
+ const notice=$('#startupNotice'), hint=motionPauseMessages[s?.motion_pause_reason]||s?.startup_notice||'';
+ textIfChanged(notice,hint);
+ notice.toggleAttribute('hidden',!hint);
+ textIfChanged($('.panel-device .panel-meta'),'实时');
+}
+function paint(s,readVolumeRevision){
  const state=s.state||'idle', labels={idle:'待机中',listening:'聆听中',speaking:'说话中',connecting:s.conversation_intro?'新手教程':'连接中',activating:'服务准备中',upgrading:'升级中',wifi_configuring:'配网中'};
- $$('.status-text,.sheet-state').forEach(e=>textIfChanged(e,s.conversation_recovering?'正在恢复对话':labels[state]||'设备忙'));const notice=$('#startupNotice');if(notice){textIfChanged(notice,s.startup_notice||'');notice.hidden=!s.startup_notice;} const p=$('.phone');if(p.dataset.state!==state)p.dataset.state=state;
+ $$('.status-text,.sheet-state').forEach(e=>textIfChanged(e,s.conversation_recovering?'正在恢复对话':labels[state]||'设备忙'));
+ const p=$('.phone');if(p.dataset.state!==state)p.dataset.state=state;
  paintChat(s);
- const b=s.battery?.available?s.battery.percent:null,t=s.temperature_c, w=s.wifi||{};
- const metrics=$$('.metrics .metric');if(metrics[0]){textIfChanged(metrics[0].querySelector('b'),b==null?'--':b+'%');textIfChanged(metrics[0].querySelector('em'),s.battery?.charging?'充电中':'电池');}if(metrics[1]){textIfChanged(metrics[1].querySelector('b'),t==null?'--':Number(t).toFixed(1)+'°C');textIfChanged(metrics[1].querySelector('em'),'芯片温度');}
- textIfChanged($('.battery-core b'),b==null?'--':b);textIfChanged($('.battery-caption'),s.battery?.charging?'电量 · 充电中':'电量');textIfChanged($('.readout-copy b'),t==null?'--':Number(t).toFixed(1)+'°C');const readouts=$$('.readout-copy b');if(readouts[1])textIfChanged(readouts[1],Math.floor((s.uptime_s||0)/60)+' 分钟');
- const tr=(s.transport||''), probing=tr==='probing', cell=tr==='cellular'||(tr===''&&s.cellular), netName=probing?'检测网络':(cell?'4G':(w.ssid||'--')), netState=probing?'正在检测模块':(cell?(!s.cellular?.connected?'网络离线':s.cellular?.server_connected?'服务端已连接':'网络已连接 · 服务端未连接'):(w.connected?(w.rssi==null?'已连接':w.rssi+' dBm'):'离线'));$$('[data-metric-net],.net-name,.net-val,.more-state').forEach(e=>textIfChanged(e,netName));$$('.net-sub,[data-metric-signal]').forEach(e=>textIfChanged(e,netState));$$('.net-chip').forEach(e=>{textIfChanged(e,'--');if(e.getAttribute('aria-label')!=='延迟不可用')e.setAttribute('aria-label','延迟不可用');});$$('[data-p-version]').forEach(e=>textIfChanged(e,s.version||'--'));
+ paintDeviceReadings(s);
+ $$('[data-p-version]').forEach(e=>textIfChanged(e,s.version||'--'));
  renderTransportSwitch(s);
- if(!volumeWriting&&s.audio?.volume!=null){lastVolume=s.audio.volume;paintVolume(lastVolume);}
+ if(!volumeWriting&&readVolumeRevision===volumeRevision&&s.audio?.volume!=null){lastVolume=s.audio.volume;paintVolume(lastVolume);}
  paintVoiceService();
 }
 async function status(){
  if(statusBusy||document.hidden)return;
  clearTimeout(statusTimer);
  statusBusy=true;
+ const readVolumeRevision=volumeRevision;
+ const confirming=pendingChat;
  try{
-  const s=await api('/api/status');
+  const s=await api('/api/status',undefined,{timeout:confirming?3000:10000});
   const product=products[s.build];
   if(!product||typeof s.state!=='string'||typeof s.wifi?.connected!=='boolean')
    throw new Error('设备状态未接收完整');
@@ -91,22 +160,44 @@ async function status(){
   }
   window.PandaProduct?.updateDeviceStatus?.(s);
   if(lastStatus&&!networkOnline(lastStatus)&&networkOnline(s))refreshCatalog=true;
+  if(lastStatus&&(lastStatus.transport!==s.transport||networkOnline(lastStatus)!==networkOnline(s)||
+     lastStatus.cellular_hint!==s.cellular_hint||lastStatus.transport_switch?.id!==s.transport_switch?.id))
+    transportNotice='';
   lastStatus=s;
-  paint(s);
+  statusLost=false;
+  if(confirming&&confirming===pendingChat){
+   const confirmed=confirming==='retry'?(s.state==='activating'||s.conversation_configured===true):
+    chatActive(s)===(confirming==='start');
+   if(confirmed)pendingChat=null;
+  }
+  paint(s,readVolumeRevision);
   loadBrandMark();
-  if(!auditionPending&&(refreshCatalog||!catalogLoaded)&&(s.wifi.connected||s.cellular?.connected)){
+  if(!auditionPending&&!chatBusy&&!confirming&&!pendingChat&&
+     (refreshCatalog||!catalogLoaded)&&networkOnline(s)){
    refreshCatalog=false;
    voices(true);
   }
  }catch(e){
   if(!loginFor(e)){
+   statusLost=true;
+   $('#startupNotice').toggleAttribute('hidden',true);
+   textIfChanged($('.panel-device .panel-meta'),lastStatus?'上次读数':'等待读数');
+   paintChat(lastStatus);
    $$('.status-text,.sheet-state').forEach(el=>textIfChanged(el,'正在恢复连接…'));
    loadBrandMark();
   }
  }finally{
   statusBusy=false;
+  if(pendingChat&&performance.now()>=chatDeadline){
+   const message=pendingChat==='retry'?'暂未确认语音服务已就绪，请查看设备状态':
+    '暂未确认设备已'+(pendingChat==='start'?'开始':'结束')+'对话，请查看设备状态';
+   pendingChat=null;
+   paintChat(lastStatus);
+   toast(message);
+  }
   if(statusPending){statusPending=false;status();}
-  else if(!document.hidden)statusTimer=setTimeout(status,lastStatus?.state==='connecting'||lastStatus?.conversation_recovering||lastStatus?.transport_switch?.state==='pending'?1000:5000);
+  else if(!document.hidden)statusTimer=setTimeout(status,pendingChat?650:
+   lastStatus?.state==='connecting'||lastStatus?.state==='activating'||lastStatus?.conversation_recovering||lastStatus?.transport_switch?.state==='pending'?1000:5000);
  }
 }
 function resumeStatus(){
@@ -116,9 +207,9 @@ function resumeStatus(){
  if(statusBusy)statusPending=true;
  else status();
 }
-function paintVolume(volume){
+function paintVolume(volume,force=false){
  $$('.volume').forEach(slider=>{
-  if(document.activeElement===slider)return;
+  if(!force&&slider.matches(':active'))return;
   if(slider.value!==String(volume))slider.value=volume;
   if(slider.style.getPropertyValue('--val')!==slider.value+'%')
    slider.style.setProperty('--val',slider.value+'%');
@@ -127,20 +218,28 @@ function paintVolume(volume){
 }
 async function setVolume(volume){
  volumePending=volume;
+ ++volumeRevision;
  if(volumeWriting)return;
  volumeWriting=true;
  try{
   while(volumePending!==null){
    const next=volumePending;
    volumePending=null;
-   const result=await api('/api/user/volume',{volume:next});
-   lastVolume=result.volume??next;
+   try{
+    const result=await api('/api/user/volume',{volume:next});
+    lastVolume=result.volume??next;
+   }catch(e){
+    if(loginFor(e)){volumePending=null;return;}
+    if(volumePending===null){
+     toast(e.message);
+     if(lastVolume!==null)paintVolume(lastVolume,true);
+     break;
+    }
+   }
   }
- }catch(e){
-  if(!loginFor(e))toast(e.message);
  }finally{
+  ++volumeRevision;
   volumeWriting=false;
-  volumePending=null;
   if(lastVolume!==null)paintVolume(lastVolume);
  }
 }
@@ -393,17 +492,22 @@ async function reset(){
  }
 }
 async function chat(){
- if(chatBusy||!lastStatus)return;
- const stop=lastStatus.conversation_recovering||['connecting','listening','speaking'].includes(lastStatus.state);
+ if(chatBusy||pendingChat||!lastStatus)return;
+ const stop=chatActive(lastStatus);
+ if(statusLost&&!stop)return;
  chatBusy=true;
  paintChat(lastStatus);
  try{
-  await api(stop?'/api/user/chat/stop':'/api/user/chat/start',{});
-  statusPending=statusBusy;
-  await status();
-  setTimeout(status,650);
+  const action=stop?'stop':lastStatus.conversation_configured===false?'retry':'start';
+  await api('/api/user/chat/'+action,{});
+  pendingChat=action;
+  chatDeadline=performance.now()+6000;
  }catch(e){if(!loginFor(e))toast(e.message);}
- finally{chatBusy=false;paintChat(lastStatus);}
+ finally{
+  chatBusy=false;paintChat(lastStatus);
+  if(statusBusy)statusPending=true;
+  else status();
+ }
 }
 document.addEventListener('click',async e=>{
  if(e.target.closest('.lab-record,.lab-upload,[data-voice-add],[data-vm-new],[data-create-tab]')){
@@ -419,7 +523,7 @@ document.addEventListener('click',async e=>{
   return;
  }
  const target=e.target.closest('button');if(!target)return;
- if(target.matches('.sheet-main > .primary,.talk-cta,.float-assistant')){
+ if(target.matches('.sheet-main > .primary,.talk-cta')){
   e.preventDefault();e.stopImmediatePropagation();
   await chat();
   return;
@@ -458,7 +562,7 @@ document.addEventListener('change',e=>{
 },true);
 document.addEventListener('DOMContentLoaded',()=>{
   // Clear prototype sample values before reading the device. Never expose demo data as telemetry.
-  $$('.metrics .metric b,.battery-core b,.readout-copy b,.net-chip,.net-name,.net-val,[data-metric-net],.voice-now,.voice-meta b,[data-vm-current]').forEach(e=>e.textContent='--');
+  $$('.metrics .metric b,.battery-core b,.readout-copy b,.net-name,.net-val,[data-metric-net],.voice-now,.voice-meta b,[data-vm-current]').forEach(e=>e.textContent='--');
   $$('.clone-chip').forEach(e=>e.remove());
   const list=$('[data-vm-list]'); if(list) list.textContent='';
   const track=$('.fixed-track'); if(track) track.textContent='';
@@ -480,7 +584,8 @@ function renderTransportSwitch(s){
   box.hidden=false;
   const offlineCell=s.transport==='cellular'&&!networkOnline(s)&&!pending;
   const notice=transportNotice||(job?.state==='failed'?(job.message||'网络切换失败，可重试'):'');
-  const offlineHint=notice?notice+'。可点 4G 重新检测':'4G 未联网，可点 4G 重新检测或切到 Wi-Fi';
+  const offlineHint=notice?notice+'。可点 4G 重新检测':
+    (s.cellular_hint?s.cellular_hint+'。':'4G 未联网，')+'可点 4G 重新检测或切到 Wi-Fi';
   const hint=transportProgress||(pending?'正在切换到 '+WzhNetworkTransport.label(job.target)+'…':
     probing?'正在选择联网通道…':offlineCell?offlineHint:notice||'切换会断开当前连接并重新联网');
   textIfChanged(box.querySelector('.ts-hint'),hint);

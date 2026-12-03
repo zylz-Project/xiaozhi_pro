@@ -39,6 +39,29 @@ int main(){
 }
 ''')
 
+    def test_neighbor_poses_and_timing_are_resolved_once_per_frame_and_reset_on_interrupt(self):
+        self.run_cpp(r'''
+#include <cassert>
+#include "wzh_motion_profile.h"
+struct Pose { float head; };
+int main(){
+    wzh::MotionSegment<Pose> segment;
+    unsigned poses=0,durations=0;
+    float shift=0;
+    auto target=[&](int i){++poses;return Pose{30.f*i+shift};};
+    auto duration=[&](int i){++durations;return 400+100*i;};
+    for(unsigned tick=0;tick<=40;++tick){
+        segment.Prepare(2,5,{30},{90},600,target,duration);
+        const float t=tick/40.f;
+        assert(segment.Sample(&Pose::head,t)==wzh::MotionHermite(0,30,60,90,500,600,700,t));
+    }
+    assert(poses==3&&durations==2);
+    // A new performance can interrupt during the same frame number.
+    shift=12;segment.Reset();segment.Prepare(2,5,{38},{90},600,target,duration);
+    assert(segment.Sample(&Pose::head,0)==38&&segment.Sample(&Pose::head,1)==72);
+}
+''')
+
     def test_extreme_unequal_durations_remain_monotone_and_inside_landmarks(self):
         self.run_cpp(r'''
 #include <cassert>

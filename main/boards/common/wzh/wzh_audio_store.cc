@@ -125,44 +125,48 @@ bool AudioStore::Init() {
         data_start_ = kTocSlotSize;
     }
     files_.reserve(kMaxFiles);
-    return LoadToc();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return LoadTocLocked();
 }
 
 bool AudioStore::ReadFlash(uint32_t addr, void* data, size_t size) {
     return wzh_flash_read(addr, data, size) == ESP_OK;
 }
 
-bool AudioStore::TryParseV3(const uint8_t* slot, uint32_t* seq,
-                            std::vector<AudioFileInfo>* out) const {
+bool AudioStore::ReadTocV3(uint32_t address, uint8_t* slot, uint32_t& seq,
+                           std::vector<AudioFileInfo>& out) {
     TocHeaderV3 header = {};
     std::memcpy(&header, slot, sizeof(header));
     if (header.magic != kTocV3Magic || header.version != 3 || header.count > kMaxFiles) {
         return false;
     }
-    if (kTocV3HeaderSize + header.count * kEntrySize > kTocSlotSize) {
+    const size_t entries_size = header.count * kEntrySize;
+    auto* entries = slot + kTocV3HeaderSize;
+    if (entries_size > kTocSlotSize - kTocV3HeaderSize ||
+        (entries_size && !ReadFlash(address + kTocV3HeaderSize, entries, entries_size))) {
         return false;
     }
-    uint32_t crc = esp_rom_crc32_le(0, slot + kTocV3HeaderSize, header.count * kEntrySize);
+    uint32_t crc = esp_rom_crc32_le(0, entries, entries_size);
     crc = esp_rom_crc32_le(crc, reinterpret_cast<const uint8_t*>(&header.seq), sizeof(header.seq));
     if (crc != header.crc) {
         return false;
     }
-    out->clear();
+    out.clear();
     // count==0 是合法的空目录（最后一个文件删除后的状态）。
     for (uint32_t i = 0; i < header.count; ++i) {
         AudioFileInfo file = {};
-        CopyEntry(file, slot + kTocV3HeaderSize + i * kEntrySize, true);
+        CopyEntry(file, entries + i * kEntrySize, true);
         if (!EntryValid(file, data_start_, capacity_)) {
             ESP_LOGW(TAG, "v3 目录条目 %lu 无效，跳过", static_cast<unsigned long>(i));
             continue;
         }
-        out->push_back(file);
+        out.push_back(file);
     }
-    *seq = header.seq;
-    return true;
+    seq = header.seq;
+    return header.count == 0 || !out.empty();
 }
 
-bool AudioStore::TryParseLegacy(const uint8_t* slot, std::vector<AudioFileInfo>* out) const {
+bool AudioStore::ReadLegacyToc(uint8_t* slot, std::vector<AudioFileInfo>& out) {
     uint32_t magic = 0;
     uint32_t version = 0;
     uint32_t count = 0;
@@ -174,48 +178,72 @@ bool AudioStore::TryParseLegacy(const uint8_t* slot, std::vector<AudioFileInfo>*
     }
     // v1 条目 80 字节；v2 末尾追加 16 字节 category，共 96 字节。
     const size_t entry_size = version >= 2 ? kEntrySize : 80;
-    if (kLegacyHeaderSize + count * entry_size > kTocSlotSize) {
+    const size_t entries_size = count * entry_size;
+    auto* entries = slot + kLegacyHeaderSize;
+    if (entries_size > kTocSlotSize - kLegacyHeaderSize ||
+        (entries_size && !ReadFlash(kLegacyHeaderSize, entries, entries_size))) {
         return false;
     }
-    out->clear();
-    uint32_t valid = 0;
+    out.clear();
     for (uint32_t i = 0; i < count; ++i) {
         AudioFileInfo file = {};
-        CopyEntry(file, slot + kLegacyHeaderSize + i * entry_size, version >= 2);
+        CopyEntry(file, entries + i * entry_size, version >= 2);
         // 与老工程一致：单个损坏条目只跳过，不让整颗芯片的音频失效。
         if (!EntryValid(file, data_start_, capacity_)) {
             ESP_LOGW(TAG, "旧目录条目 %lu 无效，跳过", static_cast<unsigned long>(i));
             continue;
         }
-        ++valid;
-        out->push_back(file);
+        out.push_back(file);
     }
-    return valid > 0;
+    return count == 0 || !out.empty();
 }
 
-bool AudioStore::LoadToc() {
-    std::lock_guard<std::mutex> lock(mutex_);
+void AudioStore::RetryUnreadableDirectory() {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock.owns_lock() && capacity_ && !writing_.load() && layout_ == Layout::kUnreadable)
+        LoadTocLocked();
+}
+
+bool AudioStore::LoadTocLocked() {
     files_.clear();
+    layout_ = Layout::kUnreadable;
+    current_slot_ = -1;
+    toc_seq_ = 0;
+    bool block_ok = false;
+    if (wzh_flash_unit_ok(0, &block_ok) != ESP_OK || !block_ok) {
+        ESP_LOGW(TAG, "外部 Flash 的音频目录块无法读取");
+        return false;
+    }
 
     std::vector<uint8_t> slot(kTocSlotSize);
+    const auto erased = [&slot](size_t size) {
+        return std::all_of(slot.begin(), slot.begin() + size,
+                           [](uint8_t value) { return value == 0xFF; });
+    };
     // 1) 扫描全部 v3 槽，取最大 seq。
+    bool erased_directory = true;
     int32_t best_slot = -1;
     uint32_t best_seq = 0;
     std::vector<AudioFileInfo> best;
+    std::vector<AudioFileInfo> records;
     for (uint32_t i = 0; i < toc_slot_count_; ++i) {
-        if (!ReadFlash(i * kTocSlotSize, slot.data(), slot.size())) {
-            break;
+        const auto address = i * kTocSlotSize;
+        if (!ReadFlash(address, slot.data(), kTocV3HeaderSize)) {
+            erased_directory = false;
+            continue;
         }
-        std::vector<AudioFileInfo> parsed;
+        if (erased(kTocV3HeaderSize))
+            continue;
+        erased_directory = false;
         uint32_t seq = 0;
-        if (TryParseV3(slot.data(), &seq, &parsed) && seq > best_seq) {
+        if (ReadTocV3(address, slot.data(), seq, records) && seq > best_seq) {
             best_seq = seq;
             best_slot = static_cast<int32_t>(i);
-            best = std::move(parsed);
+            best.swap(records);
         }
     }
     if (best_slot >= 0) {
-        files_ = std::move(best);
+        files_ = best;
         layout_ = Layout::kV3;
         current_slot_ = best_slot;
         toc_seq_ = best_seq;
@@ -225,36 +253,39 @@ bool AudioStore::LoadToc() {
     }
 
     // 2) 回退读老工程 v1/v2（固定第 0 槽）。
-    if (!ReadFlash(0, slot.data(), slot.size())) {
-        return false;
-    }
-    std::vector<AudioFileInfo> legacy;
-    if (TryParseLegacy(slot.data(), &legacy)) {
+    if (!erased_directory && ReadFlash(0, slot.data(), kLegacyHeaderSize) &&
+        ReadLegacyToc(slot.data(), records)) {
         uint32_t version = 0;
         std::memcpy(&version, slot.data() + 4, sizeof(version));
-        files_ = std::move(legacy);
+        files_ = records;
         layout_ = Layout::kLegacy;
         current_slot_ = -1;
         ESP_LOGI(TAG, "TOC v%lu: %u 个声音（老工程格式）", static_cast<unsigned long>(version),
                  static_cast<unsigned>(files_.size()));
         return true;
     }
-    layout_ = Layout::kEmpty;
-    ESP_LOGW(TAG, "未发现有效音频目录（出厂状态），离线动作仍可用");
+    // 数据区起点已写入而目录全部擦空时，保留现有数据以便核对。
+    if (erased_directory && ReadFlash(data_start_, slot.data(), kOpusHeaderSize) &&
+        erased(kOpusHeaderSize)) {
+        layout_ = Layout::kEmpty;
+        ESP_LOGI(TAG, "外部 Flash 音频目录为空");
+        return true;
+    }
+    ESP_LOGW(TAG, "外部 Flash 无法确认音频目录，暂停音频写入");
     return false;
 }
 
-bool AudioStore::SlotIsVirgin(uint32_t slot_index) {
+AudioStore::SlotState AudioStore::ReadSlotState(uint32_t slot_index) {
     uint8_t header[kTocV3HeaderSize];
     if (!ReadFlash(slot_index * kTocSlotSize, header, sizeof(header))) {
-        return false;
+        return SlotState::kUnreadable;
     }
     for (size_t i = 0; i < sizeof(header); ++i) {
         if (header[i] != 0xFF) {
-            return false;
+            return SlotState::kUsed;
         }
     }
-    return true;
+    return SlotState::kEmpty;
 }
 
 bool AudioStore::ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size,
@@ -287,7 +318,7 @@ bool AudioStore::CommitToc(const std::vector<AudioFileInfo>& entries, uint8_t* r
     TocHeaderV3 header = {};
     header.magic = kTocV3Magic;
     header.version = 3;
-    header.seq = ++toc_seq_;
+    header.seq = toc_seq_ + 1;
     header.count = static_cast<uint32_t>(entries.size());
     for (uint32_t i = 0; i < header.count; ++i) {
         SerializeEntry(image.get() + kTocV3HeaderSize + i * kEntrySize, entries[i]);
@@ -305,30 +336,39 @@ bool AudioStore::CommitToc(const std::vector<AudioFileInfo>& entries, uint8_t* r
     } else if (toc_slot_count_ > 1) {
         target = 1;
     }
-    if (!SlotIsVirgin(target)) {
-        bool found_virgin = false;
-        for (uint32_t i = 0; i < toc_slot_count_; ++i) {
-            if (SlotIsVirgin(i)) {
-                target = i;
-                found_virgin = true;
-                break;
-            }
+    bool compact = true;
+    bool unreadable = false;
+    for (uint32_t n = 0; n < toc_slot_count_; ++n) {
+        const uint32_t slot = (target + n) % toc_slot_count_;
+        const auto state = ReadSlotState(slot);
+        if (state == SlotState::kEmpty) {
+            target = slot;
+            compact = false;
+            break;
         }
-        if (!found_virgin) {
-            ESP_LOGW(TAG, "TOC 槽已用尽，压实后重写（压实瞬间断电需重新同步音频）");
-            if (wzh_flash_erase_unit(0) != ESP_OK) {
-                return false;
-            }
-            target = 0;
+        unreadable |= state == SlotState::kUnreadable;
+    }
+    if (compact) {
+        if (unreadable) {
+            ESP_LOGW(TAG, "目录槽读取失败，稍后重试写入");
+            return false;
+        }
+        target = 0;
+        if (wzh_flash_erase_unit(0) != ESP_OK) {
+            layout_ = Layout::kUnreadable;
+            files_.clear();
+            return false;
         }
     }
     if (!ProgramWithVerify(target * kTocSlotSize, image.get(), kTocSlotSize, readback)) {
-        ESP_LOGE(TAG, "TOC 写入校验失败，保留旧目录");
-        --toc_seq_;
+        if (compact) {
+            layout_ = Layout::kUnreadable;
+            files_.clear();
+        }
+        ESP_LOGE(TAG, "TOC 写入校验失败");
         return false;
     }
-    // files_ 的底层存储保持不变（reserve 过），条目被原位替换，因此
-    // 其他任务持有的 name 指针不会悬空。
+    toc_seq_ = header.seq;
     files_ = entries;
     layout_ = Layout::kV3;
     current_slot_ = static_cast<int32_t>(target);
@@ -352,14 +392,6 @@ bool AudioStore::GetFile(int index, AudioFileInfo* out) const {
 std::vector<AudioFileInfo> AudioStore::Snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return files_;
-}
-
-const AudioFileInfo* AudioStore::PeekFile(int index) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (index < 0 || index >= static_cast<int>(files_.size())) {
-        return nullptr;
-    }
-    return &files_[index];
 }
 
 int AudioStore::FindByName(const std::string& name) const {
@@ -410,7 +442,9 @@ uint64_t AudioStore::used_bytes() const {
 
 uint64_t AudioStore::free_bytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t used = AlignUp(UsedBytesLocked(), erase_size_);
+    if (erase_size_ == 0 || layout_ == Layout::kUnreadable)
+        return 0;
+    const uint64_t used = uint64_t(data_start_) + AlignUp(UsedBytesLocked(), erase_size_);
     return used >= capacity_ ? 0 : capacity_ - used;
 }
 
@@ -449,6 +483,8 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
     uint32_t offset = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (layout_ == Layout::kUnreadable)
+            return fail("外部音频 Flash 目录读取异常");
         entries = files_;
         replace_index = entries.size();
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -466,10 +502,14 @@ bool AudioStore::WriteFile(const std::string& name, uint32_t size, uint32_t samp
 
     // 先读头部做 OGG/Opus 校验，避免把垃圾数据写进 Flash。
     std::array<uint8_t, kOpusHeaderSize> first{};
-    size_t first_len = reader(first.data(), std::min<size_t>(first.size(), size));
-    if (first_len == 0 || first_len == static_cast<size_t>(-1) ||
-        first_len > std::min<size_t>(first.size(), size)) {
-        return fail("数据源读取失败");
+    const size_t header_bytes = std::min<size_t>(first.size(), size);
+    size_t first_len = 0;
+    while (first_len < header_bytes) {
+        const size_t remaining = header_bytes - first_len;
+        const size_t got = reader(first.data() + first_len, remaining);
+        if (!got || got > remaining)
+            return fail("数据源读取失败");
+        first_len += got;
     }
     if (!LooksLikeOggOpus(first.data(), first_len)) {
         return fail("内容不是 OGG/Opus");
@@ -598,6 +638,8 @@ bool AudioStore::DeleteFile(const std::string& name, std::string* error) {
     }
     WritingGuard guard{writing_};
     std::lock_guard<std::mutex> lock(mutex_);
+    if (layout_ == Layout::kUnreadable)
+        return fail("外部音频 Flash 目录读取异常");
     std::vector<AudioFileInfo> entries = files_;
     bool removed = false;
     for (auto it = entries.begin(); it != entries.end();) {
@@ -642,7 +684,7 @@ bool AudioStore::EraseAll(std::string* error) {
         // An incomplete erase cannot leave old in-RAM entries playable.
         std::lock_guard<std::mutex> lock(mutex_);
         files_.clear();
-        layout_ = Layout::kEmpty;
+        layout_ = Layout::kUnreadable;
         current_slot_ = -1;
         toc_seq_ = 0;
         return fail("擦除未完成，音频库已停用，请重试擦除后重新导入");

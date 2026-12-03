@@ -11,6 +11,7 @@
 
 #include "panda_motion_style.h"
 #include "wzh_audio_player.h"
+#include "wzh_motion_profile.h"
 #include "wzh_pet_behavior.h"
 #include "wzh_quiet_center.h"
 #include "wzh_servo_output.h"
@@ -218,9 +219,9 @@ private:
     uint8_t frame_ = 0;
     uint32_t frame_started_ms_ = 0;
     uint32_t frame_duration_ms_ = 1;
+    wzh::MotionSegment<wzh_panda::Pose> segment_;
     int crawl_mode_ = 0;
     wzh_panda::Pose clip_origin_{90, 90, 90};
-    float clip_gain_ = 1.0f;
     wzh_crawl::VoiceGesture voice_gesture_;
     uint32_t motion_seed_ = 0;
     float tempo_ = 1.0f;

@@ -27,6 +27,9 @@
 #include "fixed_queue.h"
 #include "ogg_demuxer.h"
 #include "protocol.h"
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+#include "conversation_wait_sound.h"
+#endif
 #if CONFIG_USE_VOICE_BARGE_IN
 #include "voice_barge_in.h"
 #endif
@@ -134,6 +137,7 @@ class AudioService {
 public:
     // Downlink jitter admission. A local link needs only a short prefix; a
     // cellular link delivers in bursts and needs a deeper one.
+    static constexpr uint32_t kWifiPlayoutTargetMs = 60;
     static constexpr uint32_t kLocalPlayoutTargetMs = 120;
     static constexpr uint32_t kLocalPlayoutMaxWaitMs = 80;
     static constexpr uint32_t kCellularPlayoutTargetMs = 360;
@@ -191,11 +195,11 @@ public:
     // sounds). Fired from the output task with a smoothed 0..1 level and a
     // short attack energy. Only meaningful when playback is running.
     using OutputAudioLevelListener = std::function<void(float level, float attack)>;
-    void SetOutputAudioLevelListener(OutputAudioLevelListener listener);
+    void SetOutputAudioLevelListener(OutputAudioLevelListener listener, bool at_write_start = false);
 
     // Optional generation binds a streaming producer to the decoder session it
     // started in. ResetDecoder invalidates queued AND waiting old producers.
-    enum class PlaybackSource { kRegular, kShutdown };
+    enum class PlaybackSource { kRegular, kShutdown, kReply };
     uint32_t GetPlaybackGeneration();
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false,
                                  std::optional<uint32_t> expected_generation = std::nullopt,
@@ -205,10 +209,20 @@ public:
     bool PushPcmToPlaybackQueue(std::vector<int16_t> pcm, int sample_rate,
                                 uint32_t expected_generation, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+    // Move up to capacity queued frames and capture their session under one lock.
+    size_t PopPacketsFromSendQueue(std::unique_ptr<AudioStreamPacket>* packets, size_t capacity,
+                                   uint32_t* capture_generation = nullptr);
+    uint32_t GetCaptureGeneration() const { return capture_generation_.load(); }
+    void DiscardQueuedSendPackets();
     // A deferred prompt may bind to the session observed before its idle/state check.
     void PlaySound(const std::string_view& sound,
                    std::optional<uint32_t> expected_generation = std::nullopt,
                    PlaybackSource source = PlaybackSource::kRegular);
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    bool ArmConversationWaitSound(const ConversationWaitClips& clips, int64_t speech_end_us,
+                                  bool reply_active);
+    void CancelConversationWaitSound();
+#endif
     // Monotonic natural-drain count. A deferred producer compares it with the
     // value sampled at enqueue so a later ResetDecoder can distinguish "already
     // finished" from "cancelled before completion".
@@ -216,7 +230,8 @@ public:
         return playback_drained_count_.load(std::memory_order_relaxed);
     }
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
-    // A shutdown reset reserves the decoder for goodbye through power-off.
+    // A shutdown reset reserves the decoder through power-off. A reply
+    // transition can keep the optional waiting sound until its audio arrives.
     void ResetDecoder(std::optional<uint32_t> expected_generation = std::nullopt,
                       PlaybackSource source = PlaybackSource::kRegular);
     // Deepen the downlink prefix for a lossy transport (cellular). Must be
@@ -231,6 +246,7 @@ private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
     OutputAudioLevelListener output_audio_level_listener_;
+    bool report_level_at_write_start_ = false;
     // 输出包络状态（双时间常数平滑），用于驱动舵机等随音频动作。
     float output_fast_env_ = 0.0f;
     float output_slow_env_ = 0.0f;
@@ -263,6 +279,7 @@ private:
     TaskHandle_t audio_output_task_handle_ = nullptr;
     TaskHandle_t opus_codec_task_handle_ = nullptr;
     std::mutex audio_queue_mutex_;
+    bool playback_input_finished_ = false;  // Cleared when a producer queues new audio.
 #if CONFIG_AUDIO_PRODUCT_QUALITY
     bool finish_requested_ = false, cancel_fade_requested_ = false;
 #endif
@@ -276,6 +293,7 @@ private:
     static constexpr size_t kPlaybackTaskCapacity = 6;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kDecodePacketCapacity> audio_decode_queue_;
     FixedQueue<std::unique_ptr<AudioStreamPacket>, MAX_SEND_PACKETS_IN_QUEUE> audio_send_queue_;
+    std::atomic<uint32_t> capture_generation_{0};
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kDecodePacketCapacity> audio_testing_queue_;
     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
     FixedQueue<AudioTask, kPlaybackTaskCapacity> audio_playback_queue_;
@@ -285,6 +303,11 @@ private:
     std::atomic<uint32_t> playback_drained_count_{0};
     uint32_t playback_generation_ = 0;
     bool shutdown_playback_ = false;
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    ConversationWaitSound conversation_wait_sound_;
+    void WriteConversationWaitFrame(std::unique_lock<std::mutex>& lock, std::vector<int16_t>& pcm,
+                                    int64_t now_us, bool during_prefill = false);
+#endif
     AudioPlayoutBuffer playout_buffer_;
     bool buffered_playback_ = false;
     size_t max_playback_tasks_ = MAX_PLAYBACK_TASKS_IN_QUEUE;
@@ -305,9 +328,10 @@ private:
     static constexpr size_t kBargePrerollPackets = 12;  // 720 ms, compressed post-AEC audio.
 #endif
     FixedQueue<std::unique_ptr<AudioStreamPacket>, kBargePrerollPackets> barge_preroll_;
-    uint32_t capture_generation_ = 0;
     bool capture_enabled_ = false;
-    bool retain_interruption_prefix_ = false;  // Protected by audio_queue_mutex_.
+    // Zero protects incoming speech until the first dequeue after reconnect.
+    // Then count down the queued prefix under audio_queue_mutex_.
+    std::optional<size_t> interruption_prefix_remaining_;
     void QueueVoicePacket(std::unique_ptr<AudioStreamPacket> packet, uint32_t generation);
     uint32_t reference_log_frames_ = 0;
     uint32_t reference_active_frames_ = 0, reference_clipped_frames_ = 0;

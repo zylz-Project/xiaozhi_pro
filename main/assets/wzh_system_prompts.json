@@ -3,12 +3,14 @@
   "language": "zh-CN",
   "profiles": {
     "dinosaur": {
-      "requested_voice": "阳光青年",
+      "requested_voice": "阳光青年 2.0",
+      "volcengine_voice_id": "zh_male_yangguangqingnian_uranus_bigtts",
       "edge_preview_voice": "zh-CN-YunxiNeural",
       "tempo": 0.92
     },
     "panda": {
-      "requested_voice": "樱桃丸子",
+      "requested_voice": "樱桃丸子 2.0",
+      "volcengine_voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
       "edge_preview_voice": "zh-CN-XiaoxiaoNeural",
       "tempo": 1.0
     }
@@ -24,12 +26,12 @@
     "7": "七。",
     "8": "八。",
     "9": "九。",
-    "wificonfig": "请用手机帮我配网。",
-    "activation": "请在小智控制台添加设备，验证码是：",
-    "welcome": "你好呀，很高兴见到你！",
+    "wificonfig": "用手机帮我连上无线网吧。",
+    "activation": "到小智控制台添加设备，输入这组验证码。",
+    "welcome": "你好呀，今天一起玩吧！",
     "success": "我准备好啦！",
-    "upgrade": "正在更新，请勿断电。",
-    "low_battery": "我的电量不足啦，请帮我充充电吧！",
+    "upgrade": "我在更新，先别关机哦。",
+    "low_battery": "电量有点低啦，帮我充充电吧。",
     "power_off": "我要休息啦，下次再一起玩吧！"
   },
   "max_duration_seconds": {
@@ -40,5 +42,15 @@
     "low_battery": 6,
     "power_off": 6,
     "default": 3.5
+  },
+  "source": {
+    "provider": "volcengine-tts-v3",
+    "resource_id": "seed-tts-2.0"
+  },
+  "retained_recordings": {
+    "power_off": {
+      "dinosaur": "45638c590356a8fff930d8fdd54ce420784390d015e252fb89cd096bdac06ef7",
+      "panda": "4820c965b47c01bd447fa70e0d52c9a2456c21b2875935f24496ac39184f8c88"
+    }
   }
 }

@@ -5,6 +5,8 @@
 #include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
 #if CONFIG_WZH_SYSTEM_PROMPTS
+#include <esp_random.h>
+
 #include "wzh_onboarding_store.h"
 #endif
 #include "wzh_prompt_audio_gate.h"
@@ -12,6 +14,8 @@
 
 #if CONFIG_WZH_SYSTEM_PROMPTS || CONFIG_BOARD_TYPE_WZH_CRAWLPANDA || \
     CONFIG_BOARD_TYPE_WZH_DINOSAUR || CONFIG_BOARD_TYPE_WZH_TAILREDPANDA
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -51,6 +55,17 @@ std::atomic<StartupProtectionNotice> startup_protection_pending{StartupProtectio
 std::atomic<bool> wifi_setup_requested{false};
 std::atomic<bool> wifi_setup_producing{false};
 std::atomic<uint32_t> wifi_setup_requested_ms{0};
+constexpr uint32_t kInteractionPromptLifetimeMs = 2000;
+constexpr uint32_t kInteractionPromptCooldownMs = 6000;
+struct InteractionRequest {
+    InteractionPrompt prompt;
+    uint32_t requested_ms;
+    uint32_t generation;
+    bool discard_when_online;
+};
+std::optional<InteractionRequest> interaction_request;
+std::optional<uint32_t> interaction_playback;
+std::array<std::optional<uint32_t>, 3> interaction_last_played;
 #endif
 std::atomic<uint32_t> shutdown_serial{0};
 std::atomic<uint32_t> shutdown_ready{0};
@@ -76,6 +91,59 @@ uint32_t QueueShutdownPrompt() {
     return request;
 }
 
+#if CONFIG_WZH_SYSTEM_PROMPTS
+void PlayInteractionPrompt(Application& app, AudioService& audio, uint32_t generation) {
+    const auto now = esp_log_timestamp();
+    std::optional<InteractionPrompt> prompt;
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        if (!interaction_request)
+            return;
+        const auto& request = *interaction_request;
+        if (request.generation != generation ||
+            now - request.requested_ms >= kInteractionPromptLifetimeMs) {
+            interaction_request.reset();
+            return;
+        }
+        auto& last_played = interaction_last_played[static_cast<size_t>(
+            std::min(request.prompt, InteractionPrompt::kTouchAck))];
+        if (last_played && now - *last_played < kInteractionPromptCooldownMs) {
+            interaction_request.reset();
+            return;
+        }
+        if (request.discard_when_online && Board::GetInstance().IsNetworkAvailable()) {
+            interaction_request.reset();
+            return;
+        }
+        if (!startup_greeting_complete.load() || OnboardingBlocksConversation() ||
+            app.IsVoiceEnrollmentActive() || app.IsExternalVoicePreviewActive() ||
+            app.IsConversationRecovering() || shutting_down.load())
+            return;
+        prompt = request.prompt;
+        interaction_request.reset();
+        interaction_playback = generation;
+        last_played = now;
+    }
+    if (*prompt >= InteractionPrompt::kTouchHead) {
+        using namespace Lang::Sounds;
+        const std::array pairs{
+            std::array{OGG_TOUCH_NUZZLE, OGG_TOUCH_CLOSE},
+            std::array{OGG_TOUCH_BACK, OGG_TOUCH_MORE},
+            std::array{OGG_TOUCH_ACK, OGG_TOUCH_TICKLE}};
+        // Only this worker advances the sequence, and only on actual playback.
+        static uint32_t variants = esp_random();
+        const unsigned index = static_cast<unsigned>(*prompt) -
+                               static_cast<unsigned>(InteractionPrompt::kTouchHead);
+        variants ^= 1U << index;
+        audio.PlaySound(pairs[index][(variants >> index) & 1U], generation);
+        return;
+    }
+    const std::array sounds{Lang::Sounds::OGG_OFFLINE_HELP, Lang::Sounds::OGG_OFFLINE_CHAT,
+                            Lang::Sounds::OGG_TOUCH_ACK};
+    audio.PlaySound(sounds[static_cast<size_t>(std::min(*prompt, InteractionPrompt::kTouchAck))], generation);
+}
+#endif
+
 void Worker(void*) {
     auto& app = Application::GetInstance();
     auto& audio = app.GetAudioService();
@@ -95,6 +163,10 @@ void Worker(void*) {
             MarkStartupGreetingComplete();
         }
 #if CONFIG_WZH_SYSTEM_PROMPTS
+        if (audio.IsPlaybackIdle()) {
+            std::lock_guard<std::mutex> lock(gate_mutex);
+            interaction_playback.reset();
+        }
         if (low_generation) {
             if (*low_generation != audio.GetPlaybackGeneration()) {
                 // A generation change alone cannot tell "finished" from
@@ -140,15 +212,19 @@ void Worker(void*) {
                         battery_gate.Take(esp_log_timestamp());
                         low_generation = generation;
                         low_drained_before = audio.GetPlaybackDrainedCount();
-                        ESP_LOGI(kTag, "Voice request: startup_low_battery text=我的电量不足啦，请帮我充充电吧！");
+                        ESP_LOGI(
+                            kTag,
+                            "Voice request: startup_low_battery text=电量有点低啦，帮我充充电吧。");
                     } else {
-                        ESP_LOGI(kTag, "Prompt queued: startup_protection=%d sound=exclamation",
+                        ESP_LOGI(kTag, "Prompt queued: startup_protection=%d",
                                  static_cast<int>(notice));
                     }
-                    audio.PlaySound(notice == StartupProtectionNotice::kLowBattery
-                                        ? Lang::Sounds::OGG_LOW_BATTERY
-                                        : Lang::Sounds::OGG_EXCLAMATION,
-                                    generation);
+                    const auto sound = notice == StartupProtectionNotice::kLowBattery
+                                           ? Lang::Sounds::OGG_LOW_BATTERY
+                                       : notice == StartupProtectionNotice::kOverheat
+                                           ? Lang::Sounds::OGG_OVERHEAT
+                                           : Lang::Sounds::OGG_MOTION_BLOCKED;
+                    audio.PlaySound(sound, generation);
                 }
             }
         }
@@ -208,7 +284,7 @@ void Worker(void*) {
                 wifi_setup_producing.store(true);
                 wifi_setup_requested.store(false);
                 ESP_LOGI(kTag, "Playing first Wi-Fi setup prompt");
-                ESP_LOGI(kTag, "Voice request: wificonfig text=请用手机帮我配网。");
+                ESP_LOGI(kTag, "Voice request: wificonfig text=用手机帮我连上无线网吧。");
                 audio.PlaySound(Lang::Sounds::OGG_WIFICONFIG, generation);
                 wifi_setup_producing.store(false);
             }
@@ -216,21 +292,26 @@ void Worker(void*) {
             // Capture BEFORE the state/idle checks: entering conversation in
             // between invalidates this generation and cancels the old prompt.
             const auto generation = audio.GetPlaybackGeneration();
+            const auto state = app.GetDeviceState();
             std::unique_lock<std::mutex> reservation(PromptAudioGate(), std::try_to_lock);
-            if (reservation.owns_lock() && app.GetDeviceState() == kDeviceStateIdle &&
+            if (reservation.owns_lock() &&
+                (state == kDeviceStateIdle || state == kDeviceStateWifiConfiguring) &&
                 audio.IsPlaybackIdle() && !audio.IsAudioProcessorRunning() &&
                 !Board::GetInstance().IsLocalPlaybackPending() &&
                 !Board::GetInstance().IsAudioMaintenanceActive()) {
                 bool play = false;
                 {
                     std::lock_guard<std::mutex> lock(gate_mutex);
-                    play = !shutting_down.load() && battery_gate.Take(esp_log_timestamp());
+                    play = state == kDeviceStateIdle && !shutting_down.load() &&
+                           battery_gate.Take(esp_log_timestamp());
                 }
                 if (play) {
                     low_generation = generation;
                     low_drained_before = audio.GetPlaybackDrainedCount();
-                    ESP_LOGI(kTag, "Voice request: low_battery text=我的电量不足啦，请帮我充充电吧！");
+                    ESP_LOGI(kTag, "Voice request: low_battery text=电量有点低啦，帮我充充电吧。");
                     audio.PlaySound(Lang::Sounds::OGG_LOW_BATTERY, generation);
+                } else {
+                    PlayInteractionPrompt(app, audio, generation);
                 }
             }
         }
@@ -263,7 +344,13 @@ void StartProductAudio() {
     if (shutting_down.load() || startup_audio_started.exchange(true))
         return;
     ESP_LOGI(kTag, "Power-on sound requested as soon as audio is ready");
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    const std::array greetings{Lang::Sounds::OGG_BOOT_HELLO, Lang::Sounds::OGG_BOOT_PLAY,
+                               Lang::Sounds::OGG_WELCOME};
+    Application::GetInstance().GetAudioService().PlaySound(greetings[esp_random() % greetings.size()]);
+#else
     Application::GetInstance().GetAudioService().PlaySound(Lang::Sounds::OGG_POWER_ON);
+#endif
     StartSystemPrompts();
     MarkPowerOnPromptQueued();
 }
@@ -299,6 +386,40 @@ void MarkStartupGreetingComplete() {
     if (worker_started.load() && power_on_prompt_queued.load() &&
         !onboarding_decided.exchange(true))
         StartOnboarding();
+}
+
+void RequestInteractionPrompt(InteractionPrompt prompt, bool discard_when_online) {
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    if (!worker_started.load() || shutting_down.load())
+        return;
+    const auto generation = Application::GetInstance().GetAudioService().GetPlaybackGeneration();
+    const auto now = esp_log_timestamp();
+    std::lock_guard<std::mutex> lock(gate_mutex);
+    if (prompt >= InteractionPrompt::kTouchAck && interaction_request &&
+        interaction_request->prompt < InteractionPrompt::kTouchAck &&
+        interaction_request->generation == generation &&
+        now - interaction_request->requested_ms < kInteractionPromptLifetimeMs)
+        return;
+    interaction_request = {prompt, now, generation, discard_when_online};
+#else
+    (void)prompt;
+    (void)discard_when_online;
+#endif
+}
+
+void CancelInteractionPrompt() {
+#if CONFIG_WZH_SYSTEM_PROMPTS
+    auto& audio = Application::GetInstance().GetAudioService();
+    std::optional<uint32_t> generation;
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        interaction_request.reset();
+        generation = interaction_playback;
+        interaction_playback.reset();
+    }
+    if (generation)
+        audio.ResetDecoder(*generation);
+#endif
 }
 
 void ObserveStartupProtection(StartupProtectionNotice notice) {

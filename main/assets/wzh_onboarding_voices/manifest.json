@@ -4,18 +4,38 @@
   "products": {
     "an": {
       "intro": {
-        "text": "你好呀，我是小华，你的大熊猫伙伴。我最喜欢你摸我的头，也听得懂小口令。来认识一下吧！",
-        "sha256": "c4c37f0f71483cc3e47fcb5c87cf26f78b8a5026e1dfc47fab73baae4e8e1c51",
-        "source_sha256": "b71416fcec198f4f5c3dcd6b834430b2376e9a602e2711d591e7532f7c9c5c55",
-        "duration_seconds": 8.766,
-        "rms_dbfs": -19.66
+        "text": "你好呀，我是小华，你的大熊猫伙伴！",
+        "sha256": "3bd8f87b24e656ba020d53bb9a5c15a9c4a31485767a9d4c515ed65da42f926c",
+        "source_sha256": "0e64bb136d0a38c1f0441190260ae0613aeefc5acec8ea1204f859744d5b0610",
+        "duration_seconds": 3.586208,
+        "rms_dbfs": -19.61,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "你好呀，我是小华，你的大熊猫伙伴！",
+          "sample_rate": 24000
+        }
       },
       "touch": {
-        "text": "我的头、肚子、背都软乎乎的，你一摸我就开心。来摸摸我的头吧。",
-        "sha256": "8c5cc2711ad7a8c172c6b616315de82944148e84bb5eb37aec5e03d8841adfbc",
-        "source_sha256": "925b4397d3242ba9b53f95d7fabc9c0f461a3e96a4952994807644b8f9061ede",
-        "duration_seconds": 7.015,
-        "rms_dbfs": -19.56
+        "text": "摸摸我的脑袋吧，轻轻一下就好。",
+        "sha256": "3e8ce8cac11b5fecaba4429bb1783c78084861062a2a7cfa6e84526f4e8365ed",
+        "source_sha256": "5bb90f66ba12b942658a3e02cf7521e8d98a8b6f47310374a8c86fc06121d2c1",
+        "duration_seconds": 3.607667,
+        "rms_dbfs": -19.52,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "摸摸我的脑袋吧，轻轻一下就好。",
+          "sample_rate": 24000
+        }
       },
       "motion": {
         "text": "也可以抱起来轻轻晃一晃，我会挥挥爪子给你看。",
@@ -39,11 +59,21 @@
         "rms_dbfs": -19.68
       },
       "wake": {
-        "text": "连上网以后，想跟我说话，就叫“小华小华”，或者快速按两下电源键。",
-        "sha256": "c1d04fdbee9c5ebbfcaf7fb7ac9a5aab34dcea5b2019e2441c36ef9c5f357d5f",
-        "source_sha256": "133c9220f09da41c1346596d53e1931fb2a149400f9f4f3ee09f1561991726cc",
-        "duration_seconds": 6.358,
-        "rms_dbfs": -19.61
+        "text": "想聊天时，叫我“小华小华”，也可以连按两下电源键。",
+        "sha256": "7e2f56dc072932a190616b4aeda0c1356698e73b48193c3b7ed225a432781fd7",
+        "source_sha256": "0a7fd511053b6fe2a80897f4012008367c7db1a6675dd5160a8bb19acbace4cf",
+        "duration_seconds": 5.029083,
+        "rms_dbfs": -19.57,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "想聊天时，叫我“小华小华”，也可以连按两下电源键。",
+          "sample_rate": 24000
+        }
       },
       "ap": {
         "text": "如果想连的话，接下来要动手机啦：先打开 Wi-Fi，连上 CrawlPanda 开头的热点。",
@@ -88,11 +118,21 @@
         "rms_dbfs": -19.63
       },
       "farewell": {
-        "text": "玩累了我就会犯困，说声“拜拜”我就睡，也可以按两下电源键。",
-        "sha256": "d3c6a4c33015873676d63b4804efdb3ffdefdbc94111ad156d001f1c09720bc2",
-        "source_sha256": "38acdbbdd407c7500cf62db38a56b1f97762bfd6e553a44eb04ce96bbcb9b147",
-        "duration_seconds": 5.97,
-        "rms_dbfs": -19.6
+        "text": "想结束聊天，就连按两下电源键。下次再来找我玩吧！",
+        "sha256": "efe40737756b618ad0291d3ae66a7c44fb471592037e2d50e805eacb8ffef883",
+        "source_sha256": "59031b811471ed840b35bcb331a979bf2f60003147ca3bf3e7bb07aae18d95c5",
+        "duration_seconds": 5.198042,
+        "rms_dbfs": -19.6,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "想结束聊天，就连按两下电源键。下次再来找我玩吧！",
+          "sample_rate": 24000
+        }
       },
       "idle_miss": {
         "text": "你去忙什么啦？我在这儿想你。",
@@ -118,21 +158,38 @@
     },
     "xing": {
       "intro": {
-        "text": "你好呀，我是小武，你的小熊猫伙伴。我最喜欢你摸我的头，也听得懂小口令。来认识一下吧！",
-        "sha256": "b3c092b9603dfcb28ff93464f859d848718f049278312494a77e3fcd0128cf51",
-        "source_sha256": "8a8e7f35e89383029936406fa30c8bf7aaa7c447c412638d28d2f218e04d6094",
-        "duration_seconds": 8.97,
-        "rms_dbfs": -19.69
+        "text": "你好呀，我是小武，你的小熊猫伙伴！",
+        "sha256": "c649b9c5be3016b01bf0118fc3d3adf72786dd26c20ba3c3dd91fc72757a801b",
+        "source_sha256": "7361546546878052ebe0278cb0ce12d481598fea20ef250c9d490e04d641c55d",
+        "duration_seconds": 3.821542,
+        "rms_dbfs": -19.58,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "你好呀，我是小武，你的小熊猫伙伴！",
+          "sample_rate": 24000
+        }
       },
       "touch": {
-        "text": "嘿嘿，我的小脑袋软乎乎的，来摸摸看呀！我会很开心哦！",
-        "sha256": "66d2d71f8efe13577b3c46e9d12e8e136eeefa331f8d998b72c1e06f466f031b",
-        "source_sha256": "af6095673838b00210806d52a7f5943fda5b1385f081dec669fc0e3c9c33697d",
-        "duration_seconds": 5.808,
-        "rms_dbfs": -19.68,
-        "source_provider": "doubao-tts-2.0",
-        "source_voice": "zh_female_yingtaowanzi_uranus_bigtts",
-        "source_file": "sources/xing_touch_2026-11-13_v4.mp3"
+        "text": "轻轻摸摸我的小脑袋吧。",
+        "sha256": "7f29ef408072bb9492eecb4a6466bcf0ce8c0bd0afd385fae7b187baaa865fde",
+        "source_sha256": "4d4d8d4f7ba0a260478a678abba2ecdc5a729e840bc9492447e2016b30e3f46f",
+        "duration_seconds": 2.217708,
+        "rms_dbfs": -19.6,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "轻轻摸摸我的小脑袋吧。",
+          "sample_rate": 24000
+        }
       },
       "motion": {
         "text": "抱起来晃一晃，我会摇摇尾巴给你看。",
@@ -156,11 +213,21 @@
         "rms_dbfs": -19.65
       },
       "wake": {
-        "text": "连上网以后，想跟我说话，就叫“小武小武”，或者快速按两下电源键。",
-        "sha256": "78e254b86a3a7367fb6684816eab5aa55da03c345072775a9ea3d2332bd83958",
-        "source_sha256": "aeaddb2676905075733eb1bd06125e50bd07d2d3bfc211a57871402094b3c8f8",
-        "duration_seconds": 6.594,
-        "rms_dbfs": -19.63
+        "text": "想聊天时，叫我“小武小武”，也可以连按两下电源键。",
+        "sha256": "7dd95b7d1e0159357624cb76b9e09cbff884502243cfcbd336326f07a9bb3993",
+        "source_sha256": "5fa73c34a1f13b9b2883a2aa744065b7ead72fd6d44ea0caa9d2a54e6b53d3f1",
+        "duration_seconds": 4.793292,
+        "rms_dbfs": -19.63,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "想聊天时，叫我“小武小武”，也可以连按两下电源键。",
+          "sample_rate": 24000
+        }
       },
       "ap": {
         "text": "如果想连的话，接下来要动手机啦：先打开 Wi-Fi，连上 RedPanda 开头的热点。",
@@ -205,11 +272,21 @@
         "rms_dbfs": -19.51
       },
       "farewell": {
-        "text": "玩累了我就会犯困，说声“拜拜”我就睡，也可以按两下电源键。",
-        "sha256": "6e21a4bb527ce1aeaf2710e5fdb2d8a541b446fffffcc80e3b9a29dd59689214",
-        "source_sha256": "4a9c995de4ca70a9bc1dfd82204e2932628a36cec288d0074e58ac92f0ec4d6f",
-        "duration_seconds": 6.359,
-        "rms_dbfs": -19.68
+        "text": "想结束聊天，就连按两下电源键。下次再来找我玩吧！",
+        "sha256": "cc76837affff7d7066e936f6bc02f0cfc801b3ac10d8747aca1da661bb187ec6",
+        "source_sha256": "7c0f60d13f5f48710678376321aa17648f1d698e4eae78af5c87ad802b44c387",
+        "duration_seconds": 5.033042,
+        "rms_dbfs": -19.63,
+        "tempo": 1.0,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "樱桃丸子 2.0",
+          "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+          "text": "想结束聊天，就连按两下电源键。下次再来找我玩吧！",
+          "sample_rate": 24000
+        }
       },
       "idle_miss": {
         "text": "好久没听见你啦，我有点想你。",
@@ -235,18 +312,38 @@
     },
     "long": {
       "intro": {
-        "text": "你好呀，我是小威，你的恐龙伙伴。我最喜欢你摸我的头，也听得懂小口令。来认识一下吧！",
-        "sha256": "6d0113ccf009c5b02b03e500106322c672fec4bdb530e5f23ce5d5aaf50b7b95",
-        "source_sha256": "7aa13ee6f8f6b2209aedc96c2f714fe6f44b0352d8a54c61dd313e6e4dd07b1f",
-        "duration_seconds": 8.03,
-        "rms_dbfs": -19.7
+        "text": "你好呀，我是小威，你的小恐龙伙伴！",
+        "sha256": "b91aca8b036f5004a46265238bb954db4b9c1fceeeb4904e1a905ccac2d65738",
+        "source_sha256": "70a595c94bb87448a84ad321a4ff626eb7c1b76d902f618b3ce5409810b2e8a4",
+        "duration_seconds": 2.831875,
+        "rms_dbfs": -19.51,
+        "tempo": 0.92,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "阳光青年 2.0",
+          "voice_id": "zh_male_yangguangqingnian_uranus_bigtts",
+          "text": "你好呀，我是小威，你的小恐龙伙伴！",
+          "sample_rate": 24000
+        }
       },
       "touch": {
-        "text": "别看我个子大，我其实很黏人。你摸摸我的头，我就用头蹭蹭你，尾巴也摇起来。",
-        "sha256": "4d8603d49f02549212511c98a305667c31513dc4f121f807eec910e5ce87798f",
-        "source_sha256": "98523082ea7f80205a93102c3b387e7c85dbd93b26d4a35c2a6a88c561325bb6",
-        "duration_seconds": 6.958,
-        "rms_dbfs": -19.51
+        "text": "别看我牙齿大，我可喜欢被摸头了。你试试？",
+        "sha256": "4e102289d47fb5905886222e5816452d310166b6cca4837a519ab070f57bf111",
+        "source_sha256": "a9b28a70de9e115b327a05fb0851f0e1e8b0af868094db27d1fa245430952bc8",
+        "duration_seconds": 3.253375,
+        "rms_dbfs": -19.59,
+        "tempo": 0.92,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "阳光青年 2.0",
+          "voice_id": "zh_male_yangguangqingnian_uranus_bigtts",
+          "text": "别看我牙齿大，我可喜欢被摸头了。你试试？",
+          "sample_rate": 24000
+        }
       },
       "motion": {
         "text": "抱起来轻轻晃一晃，我的脑袋就转过来找你。",
@@ -270,11 +367,21 @@
         "rms_dbfs": -19.51
       },
       "wake": {
-        "text": "连上网以后，想跟我说话，就叫“小威小威”，或者快速按两下电源键。",
-        "sha256": "2afd0b7520b374b3f10af77c1d6f3f79d2eca54e04093af75271e8ec619389eb",
-        "source_sha256": "aa36303021b54d555e58a5cca5d926697467b23801478e2494876bc8a8c57306",
-        "duration_seconds": 6.466,
-        "rms_dbfs": -19.51
+        "text": "想聊天时，叫我“小威小威”，也可以连按两下电源键。",
+        "sha256": "c7e366e7302b057d56221523f72e931ccebb9e6c287f56edef30f34cd5e0c5d3",
+        "source_sha256": "2eb07d87046b1cefd97baf736f3ee4d66771ce364f27c502a399c3da314d4568",
+        "duration_seconds": 3.883042,
+        "rms_dbfs": -19.51,
+        "tempo": 0.92,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "阳光青年 2.0",
+          "voice_id": "zh_male_yangguangqingnian_uranus_bigtts",
+          "text": "想聊天时，叫我“小威小威”，也可以连按两下电源键。",
+          "sample_rate": 24000
+        }
       },
       "ap": {
         "text": "如果想连的话，接下来要动手机啦：先打开 Wi-Fi，连上 Dino 开头的热点。",
@@ -319,11 +426,21 @@
         "rms_dbfs": -19.67
       },
       "farewell": {
-        "text": "玩累了我就会犯困，说声“拜拜”我就睡，也可以按两下电源键。",
-        "sha256": "a5496c7096d34a604570474d727f356612b5208f382c13e0656f6fe171dc9c02",
-        "source_sha256": "3b22fdc815b0ce3afa7f99ffeef0b7766dd76e877343c37314977cf606d9ab58",
-        "duration_seconds": 5.63,
-        "rms_dbfs": -19.66
+        "text": "想结束聊天，就连按两下电源键。下次再来找我玩吧！",
+        "sha256": "bcdc06f2d3addcb8f19f2aef7ba229ba7ad6a97647994cf44fce892e9f7f3c49",
+        "source_sha256": "8c0f052fae7e7f8681f7a8601a7f387d28a628ccbb4918157ef738081b34bd1d",
+        "duration_seconds": 4.125583,
+        "rms_dbfs": -19.67,
+        "tempo": 0.92,
+        "source_metadata": {
+          "provider": "volcengine-tts-v3",
+          "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+          "resource_id": "seed-tts-2.0",
+          "voice_label": "阳光青年 2.0",
+          "voice_id": "zh_male_yangguangqingnian_uranus_bigtts",
+          "text": "想结束聊天，就连按两下电源键。下次再来找我玩吧！",
+          "sample_rate": 24000
+        }
       },
       "idle_miss": {
         "text": "你不在，我就自己玩。有点想你了。",

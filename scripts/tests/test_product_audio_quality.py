@@ -149,7 +149,7 @@ struct Packet {OpusStreamMetadata stream;int value=0;};
 struct AudioService{
  void*event_group_=nullptr;std::mutex audio_queue_mutex_;std::condition_variable audio_queue_cv_;
  std::deque<std::unique_ptr<Packet>>audio_decode_queue_,audio_testing_queue_;
- bool playback_drained_notified_=true;
+ bool playback_drained_notified_=true,playback_input_finished_=false;
  bool shutdown_playback_=false;
  void EnableAudioTesting(bool);
 };
@@ -235,7 +235,7 @@ struct AudioTask{OpusStreamMetadata stream;};
 struct AudioService{
  std::mutex audio_queue_mutex_;std::condition_variable audio_queue_cv_;
  std::deque<std::unique_ptr<Packet>>audio_decode_queue_;std::deque<AudioTask>audio_playback_queue_;
- bool decode_in_flight_=false,output_in_flight_=false,playback_drained_notified_=true;
+ bool decode_in_flight_=false,output_in_flight_=false,playback_drained_notified_=true,playback_input_finished_=false;
  std::atomic<uint32_t> playback_drained_count_{0};
  bool finish_requested_=false,cancel_fade_requested_=false;
  bool shutdown_playback_=false;
@@ -291,7 +291,7 @@ int main(){
 #define ESP_LOGW(...) ((void)0)
 constexpr unsigned AUDIO_POWER_CHECK_INTERVAL_MS=1000;
 void esp_timer_stop(void*){}void esp_timer_start_periodic(void*,unsigned){}
-struct Packet{};
+struct Packet{OpusStreamMetadata stream;};
 struct AudioTask{uint32_t playback_generation=7,timestamp=0;OpusStreamMetadata stream;std::vector<int16_t>pcm;};
 struct Codec{
  std::vector<std::string>events;bool enabled=true;
@@ -311,8 +311,8 @@ struct AudioService{
  std::atomic<bool>waiting{false};
  AudioPlayoutBuffer playout_buffer_;uint32_t BufferedPrefixMsLocked(uint32_t){waiting=true;return 60;}
  size_t max_playback_tasks_=6;
- bool buffered_playback_=true;float output_fast_env_=0,output_slow_env_=0;
- std::function<void(float,float)>output_audio_level_listener_;
+ bool buffered_playback_=true,playback_input_finished_=false;float output_fast_env_=0,output_slow_env_=0;
+ std::function<void(float,float)>output_audio_level_listener_; bool report_level_at_write_start_=false;
  std::chrono::steady_clock::time_point last_output_time_;
  struct{int playback_count=0;}debug_statistics_;
  struct{std::function<void()>on_playback_drained;}callbacks_;
@@ -334,7 +334,7 @@ int main(){
  // Reset while a short prefix is waiting must still wake the writer, fade
  // only the old physical tail, and never deliver the dequeued old PCM.
  AudioService cancelled;cancelled.cancel_fade_requested_=false;
- cancelled.playout_buffer_.Enable(true);cancelled.audio_playback_queue_.push_back(task);
+ task.stream.end=false;cancelled.playout_buffer_.Enable(true);cancelled.audio_playback_queue_.push_back(task);
  cancelled.callbacks_.on_playback_drained=[&]{cancelled.service_stopped_=true;cancelled.audio_queue_cv_.notify_all();};
  std::thread other([&]{cancelled.AudioOutputTask();});
  while(!cancelled.waiting.load())std::this_thread::yield();
@@ -346,7 +346,7 @@ int main(){
  }
  other.join();assert(cancelled.codec.events==std::vector<std::string>({"finish"}));
  // A failed final decode still finishes playback without an empty DAC write.
- AudioService failed;failed.cancel_fade_requested_=false;task.pcm.clear();
+ AudioService failed;failed.cancel_fade_requested_=false;task.pcm.clear();task.stream.end=true;
  failed.audio_playback_queue_.push_back(task);
  failed.callbacks_.on_playback_drained=[&]{failed.service_stopped_=true;failed.audio_queue_cv_.notify_all();};
  std::thread last([&]{failed.AudioOutputTask();});last.join();
@@ -480,7 +480,7 @@ struct Codec{
 };
 struct AudioService{
  Codec codec;Codec*codec_=&codec;void*audio_power_timer_=nullptr,*input_resampler_=this;
- std::mutex input_resampler_mutex_;std::vector<int16_t>input_resample_scratch_;
+ std::mutex input_resampler_mutex_,audio_queue_mutex_;std::vector<int16_t>input_resample_scratch_;
  std::chrono::steady_clock::time_point last_input_time_;struct{int input_count=0;}debug_statistics_;
  bool ReadAudioData(std::vector<int16_t>&,int,int);
 };

@@ -53,12 +53,10 @@ Result AliProvider::Synthesize(const Request& request, Response& response) {
     if (!root)
         return Result::kNetworkError;
     auto* input = cJSON_AddObjectToObject(root.get(), "input");
-    if (!input || !cJSON_AddStringToObject(root.get(), "model", "qwen-audio-3.1-tts-flash") ||
+    if (!input || !cJSON_AddStringToObject(root.get(), "model", kAliModel) ||
         !cJSON_AddStringToObject(input, "text", request.text.c_str()) ||
         !cJSON_AddStringToObject(input, "voice", request.voice_id.c_str()) ||
-        !cJSON_AddStringToObject(input, "instruction",
-                                 "按照文本原有语言，以自然亲切的交谈语气表达，随语意和标点自然变化"
-                                 "语速、停顿和情绪，避免播报腔。") ||
+        !cJSON_AddStringToObject(input, "instruction", kAliInstruction) ||
         !cJSON_AddStringToObject(input, "format",
                                  request.opus_sink ? "opus" : (request.pcm_sink ? "pcm" : "wav")) ||
         !cJSON_AddNumberToObject(input, "sample_rate", 24000))

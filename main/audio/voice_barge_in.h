@@ -13,7 +13,7 @@
 // VAD, a bounded noise floor and a playback-correlation veto must agree for
 // 180 ms, allowing one 60 ms echo-vetoed frame within that candidate. Keyword
 // confirmation needs 60 ms of speech and allows up to 120 ms of VAD/energy gaps.
-// Settle for 300 ms of actual referenced, unclipped playback.
+// Settle for 300 ms of unclipped capture with playback reference or quiet output.
 // Input and post-AEC observations share the audio queue lock.
 class VoiceBargeIn {
 public:
@@ -30,6 +30,7 @@ public:
         confirmed_at_us_ = -1;
 #endif
         echo_reference_.Reset();
+        quiet_reference_ = false;
         last_input_us_ = last_reference_us_ = last_clipped_us_ = -1;
         return token_;
     }
@@ -37,7 +38,8 @@ public:
         ++token_;
         monitoring_ = confirmed_ = false;
     }
-    void UpdateReference(float rms, bool clipped, int64_t now_us, bool muted = false) {
+    void UpdateReference(float rms, bool clipped, int64_t now_us, bool muted = false,
+                         bool speaker_quiet = false) {
         if (!monitoring_) {
             return;
         }
@@ -49,6 +51,7 @@ public:
             ResetCandidate();
         }
         last_input_us_ = now_us;
+        quiet_reference_ = speaker_quiet && rms <= 32.0f;
         if (rms > 32.0f) {
             last_reference_us_ = now_us;
         }
@@ -70,7 +73,8 @@ public:
         const auto fresh = [now_us](int64_t time, int64_t age) {
             return time >= 0 && now_us >= time && now_us - time <= age;
         };
-        return fresh(last_input_us_, 120000) && (muted || fresh(last_reference_us_, 120000)) &&
+        return fresh(last_input_us_, 120000) &&
+               (muted || quiet_reference_ || fresh(last_reference_us_, 120000)) &&
                !fresh(last_clipped_us_, 240000);
     }
     bool Observe(const int16_t* pcm, size_t samples, bool vad_speech, int64_t now_us,
@@ -124,7 +128,7 @@ public:
 #endif
             return false;
         }
-        correlation_ = muted ? 0.0f : echo_reference_.Correlation(pcm, samples);
+        correlation_ = muted || quiet_reference_ ? 0.0f : echo_reference_.Correlation(pcm, samples);
         if (correlation_ < 0.0f) {
             ResetCandidate();
             return false;
@@ -190,6 +194,7 @@ private:
     float noise_rms_ = 40.0f;
     float residual_rms_ = 0.0f, correlation_ = -1.0f;
     EchoReferenceGuard echo_reference_;
+    bool quiet_reference_ = false;
     int64_t last_input_us_ = -1, last_reference_us_ = -1, last_clipped_us_ = -1;
 #if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
     int64_t confirmed_at_us_ = -1;

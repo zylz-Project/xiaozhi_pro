@@ -627,6 +627,8 @@ struct AtUart {
  static std::string address;static std::vector<std::string> sent_commands;static bool mipstate_active;static bool hold_mipopen;
  static inline bool drop_mqtt_on_connect=false;
  static inline bool pin_unresponsive=false;
+ static inline std::string pin_lock;
+ static inline bool report_inactive=false;
  static std::string last_data_command,last_data_payload;static std::function<void()> deferred_mqttpub;
  auto RegisterUrcCallback(Urc cb){return callbacks.insert(callbacks.end(),std::move(cb));}
  void UnregisterUrcCallback(std::list<Urc>::iterator it){callbacks.erase(it);}
@@ -639,8 +641,15 @@ struct AtUart {
   sent_commands.push_back(cmd);
   if(cmd=="AT")++at_queries;
   if(cmd=="AT+CPIN?"&&pin_unresponsive)return std::unexpected(AtError{AtErrc::Timeout});
+  if(cmd=="AT+CPIN?"&&!pin_lock.empty()){
+   AtArgumentValue pin;pin.type=AtArgumentValue::Type::String;pin.string_value=pin_lock;
+   Emit("CPIN",{pin});
+  }
   if(cmd=="AT+MIPCALL?"){++pdp_queries;if(!query_ok)return std::unexpected(AtError{AtErrc::Timeout});
-    if(require_dial)return {};
+    if(require_dial){
+     if(report_inactive)Emit("MIPCALL",{{1,""},{0,""}});
+     return {};
+    }
     if(pdp_queries>fail_pdp)Emit("MIPCALL",{{1,""},{1,""},{0,address}});
     if(drop_during_query)Emit("MIPCALL",{{1,""},{0,""}});
   }else if(cmd=="AT+MIPCALL=1,1"){++pdp_dials;require_dial=false;}
@@ -685,14 +694,19 @@ struct AtUart {
 enum class NetworkStatus {Ready,ErrorInsertPin,ErrorRegistrationDenied,ErrorTimeout,Error};
 struct AtModem: NetworkInterface {
  static int detects,waits,tx,rx,baud,timeout,sleep_disable_calls;static bool always_absent,registration_error,no_uart;static AtModem* current;std::function<void(bool)> callback;
+ static inline bool denied=false;
  std::shared_ptr<AtUart> uart=std::make_shared<AtUart>();
  std::shared_ptr<AtUart> GetAtUart(){return no_uart?nullptr:uart;}
  static AtValue<std::unique_ptr<AtModem>> Detect(gpio_num_t tx_pin,gpio_num_t rx_pin,gpio_num_t,int rate,int timeout_ms) {
   tx=tx_pin;rx=rx_pin;baud=rate;timeout=timeout_ms;
-  if(++detects==1||always_absent)return std::unexpected(AtError{AtErrc::Timeout});auto m=std::make_unique<AtModem>();current=m.get();return m;}
+  if(++detects==1||always_absent)return std::unexpected(AtError{AtErrc::Timeout});
+  struct Ml307:AtModem{
+   NetworkStatus WaitForNetworkReady(int) override{assert(false&&"duplicate SDK PDP polling");return NetworkStatus::Error;}
+  };
+  std::unique_ptr<AtModem> m=std::make_unique<Ml307>();current=m.get();return m;}
  void OnNetworkStateChanged(std::function<void(bool)> f){callback=f;}
  bool SetSleepMode(bool enable){assert(!enable);++sleep_disable_calls;return true;}
- NetworkStatus WaitForNetworkReady(int) {++waits;if(registration_error && waits==1)return NetworkStatus::Error;return waits<=2?NetworkStatus::ErrorInsertPin:NetworkStatus::Ready;}
+ virtual NetworkStatus WaitForNetworkReady(int) {++waits;if(denied)return NetworkStatus::ErrorRegistrationDenied;if(registration_error && waits==1)return NetworkStatus::Error;return waits<=2?NetworkStatus::ErrorInsertPin:NetworkStatus::Ready;}
  std::unique_ptr<Http> CreateHttp(int) override{return {};}
  std::unique_ptr<Tcp> CreateTcp(int) override{return {};}
  std::unique_ptr<Tcp> CreateSsl(int) override{return {};}
@@ -776,6 +790,13 @@ int main(){
  assert(silent.Start(cb));try{task(task_arg);}catch(const Stop&){}
  assert(silent.HasDetectedModem()&&!silent.IsReady()&&AtModem::waits==0);
  AtUart::pin_unresponsive=false;stop_on_retry=false;
+ // A locked SIM acknowledges CPIN with OK. Its reported PIN/PUK state wins.
+ for(auto lock:{"SIM PIN","SIM PUK"}){
+  AtModem::detects=1;AtModem::waits=0;AtUart::pin_lock=lock;stop_on_retry=true;
+  DinosaurCellular locked;assert(locked.Start(cb));try{task(task_arg);}catch(const Stop&){}
+  assert(!locked.IsReady()&&AtModem::waits==0&&std::string(locked.GetOfflineHint()).find("解锁")!=std::string::npos);
+ }
+ AtUart::pin_lock.clear();stop_on_retry=false;
  // A user recheck wakes the offline retry without making modem URCs spin it.
  AtModem::detects=1;AtModem::waits=3;AtUart::pin_unresponsive=true;online_delays=1;
  DinosaurCellular manual_recheck;bool retried=false;
@@ -789,18 +810,44 @@ int main(){
  };
  assert(manual_recheck.Start(cb));try{task(task_arg);}catch(const Stop&){}
  assert(retried&&manual_recheck.IsReady()&&AtModem::waits==4);
+ // Registration after SIM insertion can wake the backoff without a user recheck.
+ AtModem::detects=1;AtModem::waits=0;online_delays=1;
+ DinosaurCellular inserted;bool registration_woke=false;
+ offline_retry_wait_hook=[&](EventGroupHandle_t group,EventBits_t mask){
+  assert(std::string(inserted.GetOfflineHint()).find("SIM")!=std::string::npos);
+  assert(!(group->bits&mask));AtModem::waits=3;
+  AtModem::current->callback(true);registration_woke=(group->bits&mask)!=0;
+ };
+ assert(inserted.Start(cb));try{task(task_arg);}catch(const Stop&){}
+ assert(registration_woke&&inserted.IsReady());
+ AtModem::detects=1;AtModem::denied=true;stop_on_retry=true;
+ DinosaurCellular denied;
+ assert(denied.Start(cb));try{task(task_arg);}catch(const Stop&){}
+ assert(!denied.IsReady()&&std::string(denied.GetOfflineHint()).find("拒绝")!=std::string::npos);
+ AtModem::denied=false;stop_on_retry=false;
  // A responding modem is selected before registration completes.
  AtModem::always_absent=false;AtModem::detects=1;AtModem::waits=0;online_delays=0;
  DinosaurCellular present;choice=-1;
  assert(present.Start(cb,[&](bool detected){choice=detected?1:0;}));
  try{task(task_arg);}catch(const Stop&){}
  assert(choice==1&&present.IsReady());
+ // A registered modem that needs dialing gets one repair before a ten-second wait.
+ for(bool explicit_inactive:{false,true}){
+  AtModem::detects=1;AtModem::waits=3;online_delays=1;stop_on_retry=true;
+  AtUart::require_dial=true;AtUart::report_inactive=explicit_inactive;
+  AtUart::pdp_dials=AtUart::pdp_queries=0;AtUart::sent_commands.clear();
+  DinosaurCellular cold;assert(cold.Start(cb));try{task(task_arg);}catch(const Stop&){}
+  assert(cold.IsReady()&&AtUart::pdp_dials==1&&AtUart::pdp_queries==(explicit_inactive?2:4));
+  for(const auto& cmd:AtUart::sent_commands)assert(cmd!="AT+CSQ");
+ }
+ AtUart::report_inactive=false;stop_on_retry=false;
  // A successful registration is insufficient without a valid PDP address.
  AtModem::detects=1;AtModem::waits=0;online_delays=0;AtUart::pdp_queries=0;
- AtUart::address="0.0.0.0";stop_on_no_ip=true;DinosaurCellular no_ip;events.clear();choice=-1;
+ AtUart::address="0.0.0.0";AtUart::pdp_dials=0;stop_on_no_ip=true;DinosaurCellular no_ip;events.clear();choice=-1;
  assert(no_ip.Start(cb,[&](bool detected){choice=detected?1:0;}));
  try{task(task_arg);}catch(const Stop&){}
- assert(choice==1&&!no_ip.IsReady()&&AtUart::pdp_queries>=3);
+ assert(choice==1&&!no_ip.IsReady()&&AtUart::pdp_queries==6&&AtUart::pdp_dials==1);
+ assert(std::string(no_ip.GetOfflineHint()).find("数据连接")!=std::string::npos);
  for(auto e:events)assert(e!=NetworkEvent::Connected);
  // A transient missing PDP response is retried before publishing readiness.
  AtModem::detects=1;AtModem::waits=0;online_delays=0;AtUart::pdp_queries=0;
@@ -823,14 +870,21 @@ int main(){
  assert(recheck.Start(cb));try{task(task_arg);}catch(const Stop&){}
  connected=disconnected=0;for(auto e:events){connected+=e==NetworkEvent::Connected;disconnected+=e==NetworkEvent::Disconnected;}
  assert(connected==1&&disconnected==0&&recheck.IsReady()&&AtUart::pdp_queries>=2);recheck_action={};
+ for(const auto& cmd:AtUart::sent_commands)assert(cmd!="AT+CSQ");
  // Only a failed PDP confirmation demotes the still-registered modem.
  AtModem::detects=1;AtModem::waits=3;online_delays=0;AtUart::pdp_queries=0;
  AtUart::address="10.72.165.124";stop_on_no_ip=true;events.clear();
  DinosaurCellular recheck_failed;
- recheck_action=[&]{AtUart::address="0.0.0.0";recheck_failed.RequestRecheck();};
+ std::unique_ptr<Udp> old_audio;
+ recheck_action=[&]{
+  old_audio=recheck_failed.GetNetwork()->CreateUdp(2);
+  assert(old_audio&&old_audio->Connect("192.0.2.10",9000));
+  AtUart::address="0.0.0.0";recheck_failed.RequestRecheck();
+ };
  assert(recheck_failed.Start(cb));try{task(task_arg);}catch(const Stop&){}
  connected=disconnected=0;for(auto e:events){connected+=e==NetworkEvent::Connected;disconnected+=e==NetworkEvent::Disconnected;}
  assert(connected==1&&disconnected==1&&!recheck_failed.IsReady());
+ assert(old_audio->Send("stale")==-1);old_audio.reset();
  recheck_action={};AtUart::address="10.72.165.124";stop_on_no_ip=false;
  // A generic registration error performs one bounded AT responsiveness probe.
  AtModem::detects=1;AtModem::waits=0;online_delays=0;AtUart::at_queries=0;
@@ -873,6 +927,8 @@ int main(){
  assert(AtUart::sent_commands.size()==commands_before&&udp->Send("x")==-1);
  AtUart::mipstate_active=true;assert(udp->Connect("192.0.2.10",9000));
  assert(was_sent("AT+MIPCLOSE=2"));
+ assert(udp->Send(std::string(730,'z'))==730);
+ assert(AtUart::sent_commands.back().size()==std::string("AT+MIPSEND=2,730,").size()+1+1460+3);
  assert(udp->Send(std::string(731,'x'))==-1);
  // TCP/TLS uses the same quoted inline HEX form; the upstream driver omits
  // the quotes and times out before the modem can acknowledge the send.
@@ -887,6 +943,14 @@ int main(){
  assert(AtUart::sent_commands.back()=="AT+MIPSEND=3,3,\\\"616263\\\"\\r\\n");
  AtModem::current->uart->Emit("MIPURC",{arg_string("rtcp"),arg_int(3),arg_int(3),arg_string("414243")});
  assert(stream.size()==1&&stream[0]=="ABC");
+ const auto before_chunks=AtUart::sent_commands.size();
+ assert(tcp->Send(std::string(730,'a')+"b")==731);
+ assert(AtUart::sent_commands.size()==before_chunks+2);
+ std::string first="AT+MIPSEND=3,730,";first+='"';
+ for(int i=0;i<730;++i)first+="61";
+ const std::string ending={'"',char(13),char(10)};
+ assert(AtUart::sent_commands[before_chunks]==first+ending);
+ assert(AtUart::sent_commands.back()==std::string("AT+MIPSEND=3,1,")+'"'+ "62"+ending);
  auto ssl=network->CreateSsl(4);assert(ssl);
  assert(ssl->Connect("192.0.2.10",443));
  assert(was_sent("AT+MSSLCFG=\\\"auth\\\",0,0"));

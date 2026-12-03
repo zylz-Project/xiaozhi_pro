@@ -9,6 +9,86 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class MqttReconnectTest(unittest.TestCase):
+    def test_audio_handshake_wakes_on_disconnect_without_reporting_a_timeout(self):
+        source = (ROOT / 'main/protocols/mqtt_protocol.cc').read_text()
+        method = queue_function(source, 'bool MqttProtocol::OpenAudioChannel()')
+        wait = method[method.index('constexpr EventBits_t handshake_events'):
+                      method.index('auto network = board.GetNetwork();')]
+        output.WzhMotionOutputTest.run_cpp(self, r'''
+#include <atomic>
+#include <cassert>
+#include <string>
+#define ESP_LOGE(...) ((void)0)
+using EventBits_t=unsigned;
+constexpr unsigned MQTT_PROTOCOL_SERVER_HELLO_EVENT=1,MQTT_PROTOCOL_DISCONNECTED_EVENT=2;
+constexpr bool pdTRUE=true,pdFALSE=false;
+int pdMS_TO_TICKS(int ms){return ms;}
+namespace Lang::Strings { constexpr int SERVER_TIMEOUT=1; }
+struct Harness {
+ unsigned stale=3,incoming=0; int event_group_handle_=1,waits=0,sends=0,error=0;
+ bool publish=true; std::string hello="hello"; std::atomic<bool> mqtt_connected_{true};
+ std::string GetHelloMessage(){return hello;}
+ bool SendText(const std::string& text){assert(text=="hello");++sends;return publish;}
+ void SetError(int id){error=id;}
+ void xEventGroupClearBits(int,unsigned mask){stale&=~mask;}
+ unsigned xEventGroupWaitBits(int,unsigned mask,bool clear,bool all,int timeout){
+  assert(!stale&&mask==3&&clear&&!all&&timeout==10000);
+  ++waits;return incoming&mask;
+ }
+ bool open(){
+''' + wait + r'''
+  return true;
+ }
+};
+int main(){
+ for(unsigned bits=0;bits<=3;++bits){
+  Harness h;h.incoming=bits;
+  assert(h.open()==(bits==1));assert(h.sends==1&&h.waits==1);
+  assert(h.error==(bits==0?1:0));
+ }
+ Harness offline;offline.mqtt_connected_=false;assert(!offline.open()&&!offline.sends&&!offline.waits);
+ Harness empty;empty.hello.clear();assert(!empty.open()&&!empty.sends&&!empty.waits);
+ Harness failed;failed.publish=false;assert(!failed.open()&&failed.sends==1&&!failed.waits);
+}
+''')
+
+    def test_web_service_retry_rechecks_state_before_activation(self):
+        source = (ROOT / 'main/application.cc').read_text()
+        method = queue_function(source, 'void Application::RequestConversationServiceRetry()')
+        output.WzhMotionOutputTest.run_cpp(self, r'''
+#include <cassert>
+#include <functional>
+#define CONFIG_WZH_SYSTEM_PROMPTS 1
+constexpr int kDeviceStateIdle=1;
+struct Board{
+ bool online=true,maintenance=false;
+ static Board& GetInstance(){static Board b;return b;}
+ bool IsNetworkAvailable(){return online;} bool IsAudioMaintenanceActive(){return maintenance;}
+};
+struct Application{
+ int state=kDeviceStateIdle,retries=0; bool configured=false;
+ std::function<void()> queued;
+ void Schedule(std::function<void()> fn){queued=fn;}
+ int GetDeviceState(){return state;}
+ bool HasConversationServiceConfiguration(){return configured;}
+ void HandleConversationUnavailable(){++retries;}
+ void RequestConversationServiceRetry();
+};
+''' + method + r'''
+int main(){
+ Application app;auto& b=Board::GetInstance();
+ for(int changed=0;changed<5;++changed){
+  app.state=kDeviceStateIdle;app.configured=false;b.online=true;b.maintenance=false;
+  app.RequestConversationServiceRetry();assert(app.retries==0);
+  if(changed==0)app.state=2;
+  if(changed==1)app.configured=true;
+  if(changed==2)b.online=false;
+  if(changed==3)b.maintenance=true;
+  app.queued();assert(app.retries==(changed==4));
+ }
+}
+''')
+
     def test_short_link_loss_resumes_once_and_cancellation_expires(self):
         source = (ROOT / 'main/application.cc').read_text()
         methods = '\n'.join(queue_function(source, name) for name in (
@@ -143,26 +223,46 @@ int main(){Protocol p;assert(!p.Run(true)&&p.errors==1&&p.rechecks==0);
 
     def test_udp_connect_failure_rechecks_only_cellular(self):
         source = (ROOT / 'main/protocols/mqtt_protocol.cc').read_text()
-        failure = queue_function(source,
-                                 'if (auto connected = udp->Connect(udp_server_, udp_port_); !connected)')
+        open_channel = queue_function(source, 'bool MqttProtocol::OpenAudioChannel()')
+        connection = open_channel[open_channel.index('std::string server;'):
+                                  open_channel.index('if (on_audio_channel_opened_')]
         output.WzhMotionOutputTest.run_cpp(self, r'''
 #include <cassert>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #define ESP_LOGE(...) ((void)0)
 #define TAG "test"
 namespace Lang {namespace Strings {constexpr auto SERVER_NOT_CONNECTED="offline";}}
-struct Board {bool cellular=false;bool UsesCellularNetwork()const{return cellular;}};
+constexpr unsigned MQTT_PROTOCOL_DISCONNECTED_EVENT=2;
+unsigned xEventGroupGetBits(unsigned* group){return *group;}
+struct Board {bool cellular=false,online=true;bool UsesCellularNetwork()const{return cellular;}
+ bool IsNetworkAvailable()const{return online;}};
 struct NetError {std::string ToString()const{return "failed";}};
 struct NetResult {bool ok=false;explicit operator bool()const{return ok;}NetError error()const{return {};}};
-struct Udp {bool success=false;NetResult Connect(const std::string&,int){return NetResult{success};}};
-struct Protocol {Udp client,*udp=&client;std::string udp_server_;int udp_port_=1;
+struct Udp {bool success=false;std::function<void()> on_connect;
+ NetResult Connect(const std::string& host,int port){
+  if(on_connect)on_connect();
+  assert(host=="voice"&&port==123);
+  return NetResult{success};
+ }};
+struct Protocol {std::shared_ptr<Udp> client=std::make_shared<Udp>(),udp_;
+ std::string udp_server_="voice";int udp_port_=123;std::mutex channel_mutex_;
+ std::atomic<bool> mqtt_connected_{true};unsigned events=0,*event_group_handle_=&events;
  int errors=0,rechecks=0;void SetError(const char*){++errors;}void ScheduleCellularRecheck(){++rechecks;}
- bool Run(Board& board){
-''' + failure + r'''
+ bool Run(Board& board){auto udp=client;
+''' + connection + r'''
  return true;}};
 int main(){Board b;Protocol p;assert(!p.Run(b)&&p.errors==0&&p.rechecks==0);
  b.cellular=true;assert(!p.Run(b)&&p.errors==1&&p.rechecks==1);
- p.client.success=true;assert(p.Run(b)&&p.errors==1&&p.rechecks==1);}
+ p.client->success=true;
+ p.client->on_connect=[&]{std::lock_guard<std::mutex> guard(p.channel_mutex_);p.udp_server_="new";p.events=2;};
+ assert(!p.Run(b)&&!p.udp_);
+ p.client->on_connect={};p.udp_server_="voice";p.events=0;b.online=false;assert(!p.Run(b)&&!p.udp_);
+ b.online=true;p.mqtt_connected_=false;assert(!p.Run(b)&&!p.udp_);
+ p.mqtt_connected_=true;assert(p.Run(b)&&p.udp_==p.client&&p.errors==1&&p.rechecks==1);}
 ''')
 
     def test_stale_socket_is_destroyed_without_channel_lock(self):
@@ -289,13 +389,11 @@ int main(){Protocol p;auto& app=Application::GetInstance();int closes=0;
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
-constexpr int pdPASS=1;
 enum {kDeviceStateStarting,kDeviceStateWifiConfiguring,kDeviceStateIdle,kDeviceStateActivating};
-constexpr int MAIN_EVENT_ACTIVATION_DONE=1;
-int tasks=0;bool allocation_ok=true;
-int xTaskCreate(void(*)(void*),const char*,int,void*,int,void**){++tasks;return allocation_ok?pdPASS:0;}
-void xEventGroupSetBits(void*,int){}
-void vTaskDelete(void*){}
+int tasks=0, notifications=0;
+bool allocation_ok=true;
+int64_t esp_timer_get_time(){return 1;}
+void xTaskNotifyGive(void* task){assert(task);++notifications;}
 struct Display{int updates=0;void UpdateStatusBar(bool){++updates;}};
 struct Board{bool online=false;Display display;static Board& GetInstance(){static Board b;return b;}
  bool IsNetworkAvailable(){return online;}Display* GetDisplay(){return &display;}};
@@ -303,6 +401,9 @@ struct Protocol{int ready=0;std::function<void()> connected;
  void OnNetworkReady(){++ready;}
  void OnConnected(std::function<void()> fn){connected=std::move(fn);}};
 struct Application{int state=kDeviceStateIdle;Protocol* protocol_=nullptr;bool activation_running_=false;
+ int64_t activation_task_retry_us_=0;
+ void* reserved_activation_task_=this;
+ void* CreateActivationTask(){++tasks;return allocation_ok?this:nullptr;}
  void* event_group_=nullptr;bool activation_network_ready_pending_=false;
  std::atomic<uint32_t> protocol_generation_{1};std::function<void()> scheduled;
  bool recovering=false;int attempts=0,dismissals=0;
@@ -323,10 +424,10 @@ int main(){Application app;auto& board=Board::GetInstance();
  board.online=true;app.shutting_down=true;app.HandleNetworkConnectedEvent();
  assert(tasks==0&&app.state==kDeviceStateIdle&&board.display.updates==0);
  app.shutting_down=false;app.HandleNetworkConnectedEvent();
- assert(tasks==1&&app.state==kDeviceStateActivating&&board.display.updates==1);
+ assert(tasks==0&&notifications==1&&!app.reserved_activation_task_&&app.state==kDeviceStateActivating&&board.display.updates==1);
  Protocol p;app.protocol_=&p;app.HandleNetworkConnectedEvent();
  assert(p.ready==0&&app.activation_network_ready_pending_);
- app.state=kDeviceStateIdle;app.HandleNetworkConnectedEvent();assert(p.ready==1&&tasks==1);
+ app.state=kDeviceStateIdle;app.HandleNetworkConnectedEvent();assert(p.ready==1&&tasks==0);
  assert(!app.scheduled);
  app.recovering=true;app.HandleNetworkConnectedEvent();
  assert(p.ready==2&&app.scheduled&&app.attempts==0);
@@ -337,7 +438,7 @@ int main(){Application app;auto& board=Board::GetInstance();
  p.connected();++app.protocol_generation_;
  app.Run();assert(app.attempts==2&&app.dismissals==1);
  app.protocol_=nullptr;app.activation_running_=false;allocation_ok=false;app.HandleNetworkConnectedEvent();
- assert(tasks==2&&app.state==kDeviceStateIdle&&!app.activation_running_);
+ assert(tasks==1&&app.state==kDeviceStateIdle&&!app.activation_running_&&app.activation_task_retry_us_>0);
 }
 ''')
 
@@ -357,6 +458,8 @@ int main(){Application app;auto& board=Board::GetInstance();
 #define ESP_LOGI(...) ((void)0)
 #define TAG "test"
 constexpr int MQTT_RECONNECT_INTERVAL_MS=60000,MQTT_DEFERRED_RETRY_MS=5000;
+constexpr int MQTT_PROTOCOL_DISCONNECTED_EVENT=2;
+void xEventGroupSetBits(int* group,int bits){*group|=bits;}
 int timers=0,stops=0;int64_t delay=0;
 int esp_timer_start_once(void*,int64_t d){++timers;delay=d;return 0;}
 int esp_timer_stop(void*){++stops;return 0;}
@@ -368,6 +471,7 @@ struct Client{std::function<void()> disconnected;int disconnects=0;
  void OnDisconnected(std::function<void()> f){disconnected=std::move(f);}void Disconnect(){++disconnects;}};
 struct Udp{};
 struct Protocol{std::unique_ptr<Client> mqtt_=std::make_unique<Client>();void* reconnect_timer_=nullptr;std::mutex mqtt_mutex_;
+ int events=0;int* event_group_handle_=&events;
  std::atomic<bool> mqtt_connected_{true};
  std::mutex channel_mutex_;std::shared_ptr<Udp> udp_;std::function<void()> on_audio_channel_closed_;
  std::shared_ptr<std::atomic<bool>> alive_=std::make_shared<std::atomic<bool>>(true);
@@ -379,6 +483,7 @@ struct Protocol{std::unique_ptr<Client> mqtt_=std::make_unique<Client>();void* r
 int main(){Protocol p;auto& b=Board::GetInstance();auto& app=Application::GetInstance();p.Bind();
  int closes=0;p.on_audio_channel_closed_=[&]{++closes;};p.udp_=std::make_shared<Udp>();
  p.mqtt_->disconnected();assert(!p.mqtt_connected_&&timers==1&&delay==60000000);app.Run();assert(p.mqtt_->disconnects==0&&!p.udp_&&closes==1);
+ assert(p.events==MQTT_PROTOCOL_DISCONNECTED_EVENT);
  p.udp_=std::make_shared<Udp>();p.mqtt_->disconnected();p.udp_=std::make_shared<Udp>();app.Run();
  assert(p.udp_&&closes==1); // An old disconnect cannot close the replacement channel.
  b.online=false;p.mqtt_->disconnected();app.Run();assert(p.mqtt_->disconnects==1&&stops==1&&delay==5000000);
@@ -390,6 +495,7 @@ int main(){Protocol p;auto& b=Board::GetInstance();auto& app=Application::GetIns
  release=true;connect.join();p.SuspendUnavailableMqtt();assert(p.mqtt_->disconnects==2);
  b.online=true;b.maintenance=true;p.mqtt_->disconnected();app.Run();assert(p.mqtt_->disconnects==3);
  b.maintenance=false;p.mqtt_->disconnected();*p.alive_=false;app.Run();assert(p.mqtt_->disconnects==3);
+ const auto before=timers;p.mqtt_->disconnected();assert(!app.pending&&timers==before);
 }
 ''')
 
@@ -574,6 +680,8 @@ int main(){MqttProtocol p;auto& b=Board::GetInstance();auto& app=Application::Ge
 #define ESP_LOGW(...) ((void)0)
 #define TAG "test"
 constexpr int kDeviceStateIdle=0,pdPASS=1,kLinkResumeRetryMs=250;
+constexpr int MQTT_PROTOCOL_DISCONNECTED_EVENT=2;
+void xEventGroupSetBits(int* group,int bits){*group|=bits;}
 constexpr int MQTT_DEFERRED_RETRY_MS=5000,MQTT_RECONNECT_INTERVAL_MS=60000;
 int64_t delay=60000000;
 int esp_timer_stop(void*){delay=0;return 0;}
@@ -592,6 +700,7 @@ struct Application{int state=kDeviceStateIdle;static Application& GetInstance(){
  void Schedule(std::function<void()> fn){pending=std::move(fn);}
  void Run(){auto fn=std::exchange(pending,{});assert(fn);fn();}};
 struct MqttProtocol:std::enable_shared_from_this<MqttProtocol>{
+ int events=0;int* event_group_handle_=&events;
  bool reconnect_running_=false;std::atomic<uint32_t> link_generation_{0};
  std::atomic<bool> mqtt_connected_{true};
  std::function<void()> reconnect_completion_;
@@ -603,6 +712,7 @@ struct MqttProtocol:std::enable_shared_from_this<MqttProtocol>{
 int main(){auto p=std::make_shared<MqttProtocol>();auto& b=Board::GetInstance();
  auto& app=Application::GetInstance();int resumed=0;
  p->OnNetworkLost();assert(p->link_generation_==1&&delay==60000000&&!p->mqtt_connected_);
+ assert(p->events==MQTT_PROTOCOL_DISCONNECTED_EVENT);
  b.cellular=true;p->OnNetworkReady();assert(delay==250000);
  b.cellular=false;p->OnNetworkReady();assert(delay==250000);b.cellular=true;
  delay=0;p->StartReconnectTask();assert(task&&p->connects==0);
@@ -687,11 +797,16 @@ int main(){
 }
 ''')
 
-    def test_cellular_audio_send_keeps_one_packet_in_flight_and_drops_old_generation(self):
+    def test_cellular_audio_sends_ready_frames_in_order_and_cancels_stale_work(self):
         source = (ROOT / 'main/application.cc').read_text()
         methods = '\n'.join(queue_function(source, name) for name in (
-            'void Application::QueueCellularAudioSend(', 'void Application::RunCellularAudioSend('))
+            'void Application::QueueCellularAudioSend(', 'bool Application::IsCellularAudioSendCurrent(',
+            'void Application::RunCellularAudioSend('))
+        header = (ROOT / 'main/application.h').read_text()
+        request_type = '\n'.join(queue_function(header, name) + ';' for name in
+                                 ('struct CellularAudioSession', 'struct CellularAudioSend'))
         output.WzhMotionOutputTest.run_cpp(self, r'''
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -700,7 +815,9 @@ int main(){
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 #define ESP_LOGW(...) ((void)0)
+#define CONFIG_WZH_DINO_OFFICIAL_ASR_PROBE 1
 constexpr int pdPASS=1,pdTRUE=1,portMAX_DELAY=1,MAIN_EVENT_SEND_AUDIO=1;
 using TaskHandle_t=void*;
 std::function<void()> worker;
@@ -719,28 +836,41 @@ struct Board{
  bool UsesCellularNetwork(){return cellular;}
  bool IsNetworkAvailable(){return online;}
 };
-struct AudioStreamPacket{};
+struct AudioStreamPacket{int id;};
 struct Protocol{
- int sends=0;bool send_ok=true;
- bool SendAudio(std::unique_ptr<AudioStreamPacket> packet){assert(packet);++sends;return send_ok;}
+ std::vector<int> writes;
+ int fail_id=-1;
+ std::function<void()> after_write;
+ bool SendAudio(std::unique_ptr<AudioStreamPacket> packet){
+  writes.push_back(packet->id);
+  if(after_write)std::exchange(after_write,{})();
+  return packet->id!=fail_id;
+ }
 };
 struct Audio{
- int queued=0;
- std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue(){
-  if(!queued)return {};
-  --queued;return std::make_unique<AudioStreamPacket>();
+ std::deque<int> queued;
+ unsigned capture=1;
+ unsigned GetCaptureGeneration() const{return capture;}
+ void DiscardQueuedSendPackets(){queued.clear();}
+ size_t PopPacketsFromSendQueue(std::unique_ptr<AudioStreamPacket>* packets,size_t capacity,uint32_t* gen){
+  *gen=capture;size_t count=0;
+  while(count<capacity&&!queued.empty()){
+   auto packet=std::make_unique<AudioStreamPacket>();
+   packet->id=queued.front();queued.pop_front();packets[count++]=std::move(packet);
+  }
+  return count;
  }
 };
 struct Application{
- struct CellularAudioSend {
-  std::shared_ptr<Protocol> protocol;
-  std::unique_ptr<AudioStreamPacket> packet;
-  uint32_t protocol_generation,interaction_generation;
- };
+''' + request_type + r'''
  std::shared_ptr<Protocol> protocol_=std::make_shared<Protocol>();
  std::atomic<uint32_t> protocol_generation_{1},interaction_generation_{1};
  std::atomic<bool> interaction_stopped_{false},voice_enrollment_active_{false};
+ std::atomic<bool> voice_enrollment_reconnecting_{false},barge_in_reconnecting_{false};
  std::atomic<int> external_voice_preview_status_{0};
+ std::atomic<bool> official_probe_active_{true};
+ bool official_probe_sent_stop_=false;
+ unsigned official_probe_packets_sent_=0,official_probe_packets_failed_=0;
  Audio audio_service_;
  int event_group_=0,failures=0;
  bool cellular_audio_in_flight_=false;
@@ -749,6 +879,7 @@ struct Application{
  CellularAudioSend cellular_audio_send_{};
  std::function<void()> completion;
  void QueueCellularAudioSend();
+ bool IsCellularAudioSendCurrent(const CellularAudioSession&) const;
  void RunCellularAudioSend();
  void HandleCellularAudioSendFailure(){++failures;}
  void Schedule(std::function<void()> callback){assert(!completion);completion=std::move(callback);}
@@ -758,16 +889,43 @@ int main(){
  Application app;
  auto work=[] {try{worker();}catch(const WaitForMoreWork&){};};
  auto finish=[&] {auto run=std::exchange(app.completion,{});assert(run);run();};
- app.audio_service_.queued=2;
+ auto& queued=app.audio_service_.queued;
+ auto& protocol=*app.protocol_;
+ queued={1,2,3,4};
  app.QueueCellularAudioSend();app.QueueCellularAudioSend();
- assert(notification&&app.audio_service_.queued==1&&app.protocol_->sends==0);
- work();assert(app.protocol_->sends==1&&app.cellular_audio_in_flight_);finish();
+ assert(notification&&queued.size()==1&&protocol.writes.empty());
+ work();assert(protocol.writes==std::vector<int>({1,2,3})&&app.cellular_audio_in_flight_);finish();
  assert(send_events==1&&!app.cellular_audio_in_flight_);
- app.QueueCellularAudioSend();++app.protocol_generation_;
- work();finish();assert(app.protocol_->sends==1&&app.failures==0&&send_events==2);
- app.protocol_->send_ok=false;app.audio_service_.queued=1;
  app.QueueCellularAudioSend();work();finish();
- assert(app.protocol_->sends==2&&app.failures==1);
+ assert(protocol.writes.back()==4&&app.official_probe_packets_sent_==4&&queued.empty());
+ queued={5,6};
+ app.QueueCellularAudioSend();++app.protocol_generation_;
+ queued.push_back(7);work();finish();
+ assert(protocol.writes.size()==4&&app.failures==0&&queued.front()==7);
+ app.QueueCellularAudioSend();work();finish();assert(protocol.writes.back()==7);
+ queued={8,9,10};protocol.fail_id=9;
+ app.QueueCellularAudioSend();work();finish();
+ assert(protocol.writes.back()==9&&app.failures==1&&app.official_probe_packets_sent_==6);
+ assert(app.official_probe_packets_failed_==1);
+ // Barge-in, enrollment, preview, stop and route changes between two modem writes.
+ auto cancel_batch=[&](auto cancel,auto resume){
+  queued={11,12,13};auto before=protocol.writes.size();
+  protocol.after_write=cancel;app.QueueCellularAudioSend();work();finish();
+  assert(protocol.writes.size()==before+1&&protocol.writes.back()==11&&app.failures==1);
+  resume();
+ };
+ cancel_batch([&]{app.barge_in_reconnecting_=true;},[&]{app.barge_in_reconnecting_=false;});
+ cancel_batch([&]{app.voice_enrollment_active_=true;},[&]{app.voice_enrollment_active_=false;});
+ cancel_batch([&]{app.external_voice_preview_status_=5;},[&]{app.external_voice_preview_status_=0;});
+ cancel_batch([&]{app.interaction_stopped_=true;},[&]{app.interaction_stopped_=false;});
+ cancel_batch([&]{++app.interaction_generation_;},[]{});
+ cancel_batch([&]{++app.audio_service_.capture;},[]{});
+ cancel_batch([]{Board::GetInstance().cellular=false;},[]{Board::GetInstance().cellular=true;});
+ // A late error from a previous turn must not close the new channel.
+ queued={9};app.QueueCellularAudioSend();work();++app.interaction_generation_;finish();
+ assert(app.failures==1);
+ queued={14};Board::GetInstance().online=false;
+ app.QueueCellularAudioSend();work();finish();assert(app.failures==2&&protocol.writes.back()==9);
 }
 ''')
 

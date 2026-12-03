@@ -67,10 +67,7 @@ public:
             entry_ms_ = std::max<uint32_t>(650, std::ceil(travel * 7.5f));
             body_ms_ = std::max(body_ms_, entry_ms_ + 1150);
         }
-        const float speed = kind_ == SoundKind::kSleep ? 65.f
-                            : pair_->axes == 5         ? 100.f
-                            : rest[2] == 150           ? 90.f
-                                                       : 115.f;
+        const float speed = kind_ == SoundKind::kSleep || pair_->axes == 5 ? 65.f : 100.f;
         exit_ms_ = SettlingDuration(exit_travel, speed);
         window_ms_ = std::min<uint32_t>(
             pair_->axes == 5
@@ -92,7 +89,7 @@ public:
                 }
             }
             tail_motion_.Begin(std::max(pair_->audio_ms, pair_->motion_ms), origin, kind_, variant,
-                               seed);
+                               seed, false, 75.f);
             tail_motion_.SetRecordedRange(low, high);
         }
     }
@@ -160,7 +157,9 @@ private:
             pose[0] = DinosaurContentTilt(pose[0], kind_);
         if (kind_ != SoundKind::kSleep && kind_ != SoundKind::kAmbient) {
             const bool dino = pair_->axes == 5, tail = !dino && rest_[2] == 150;
-            for (unsigned a = 1; a < pair_->axes; ++a)
+            for (unsigned a = 1; a < pair_->axes; ++a) {
+                const bool preserve =
+                    authored_roar_ || kind_ == SoundKind::kSteps || (dino && a == 2);
                 pose[a] = StoryAngle(pose[a], rest_[a],
                                      dino   ? (a == 3 ? 55 : 0)
                                      : tail ? (a == 1 ? 6 : 10)
@@ -168,7 +167,10 @@ private:
                                      dino   ? 180
                                      : tail ? (a == 1 ? 174 : 178)
                                             : 172,
-                                     dino ? 1.10f : 1.10f);
+                                     preserve ? 1.10f
+                                     : dino   ? 1.20f
+                                              : 1.24f);
+            }
         }
         if (pair_->axes == 5 && kind_ == SoundKind::kSteps) {
             // Walking/listening needs an alert neck, not the ground-feeding

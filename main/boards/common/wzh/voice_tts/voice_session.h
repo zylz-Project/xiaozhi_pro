@@ -27,8 +27,12 @@ public:
     void Cancel() override;
 
 private:
+    enum class DuplexResult { kFallback, kDone, kFailed };
     static void TaskEntry(void* context);
     void Run(uint32_t generation);
+    DuplexResult RunDuplex(
+        const std::function<bool()>& cancelled,
+        const std::function<bool(const uint8_t*, size_t, const std::atomic<bool>*)>& sink);
     void CompleteWorker(uint32_t generation);
     struct PendingTurn {
         std::string provider, api_key, voice_id;
@@ -51,6 +55,7 @@ private:
     bool had_text_ = false;
     bool overflow_ = false;
     size_t queued_bytes_ = 0;
+    int64_t retry_duplex_at_us_ = 0;  // Only accessed by the active worker.
     std::string provider_;
     std::string api_key_;
     std::string voice_id_;

@@ -42,6 +42,7 @@ public:
         std::string ap_prefix;
         // Board-specific status fields (conversation, servo power, ...).
         std::function<void(cJSON*)> status_extra;
+        std::function<uint32_t()> motion_faults;
         std::function<bool(bool)> set_touch_sw4_isolated;
         // The erase guard uses the latest live ADC reading before the UI filter.
         std::function<bool(int&)> live_battery_level;

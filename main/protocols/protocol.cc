@@ -2,26 +2,48 @@
 #include "assets.h"
 
 #include <esp_log.h>
+#include <cstdio>
+#include <cstring>
+#include <memory>
 #include <utility>
 
 #define TAG "Protocol"
 
-void Protocol::AddTextFontCapabilities(cJSON* root) {
-    auto capability = Assets::GetInstance().text_font_capability();
-    cJSON* features = cJSON_GetObjectItem(root, "features");
-    if (cJSON_IsObject(features)) {
-        cJSON_AddBoolToObject(features, "glyph_push", capability.glyph_push);
-    }
+std::string Protocol::BuildHelloMessage(const char* transport, int version, int frame_duration) {
+    const auto capability = Assets::GetInstance().text_font_capability();
+#if CONFIG_USE_SERVER_AEC
+    constexpr const char* aec = "\"aec\":true,";
+#else
+    constexpr const char* aec = "";
+#endif
+    // The transports supply fixed names. A plain audio hello needs only the
+    // outgoing string allocation, even while the network tasks are starting.
+    char base[224];
+    const int used = std::snprintf(
+        base, sizeof(base),
+        R"({"type":"hello","version":%d,"transport":"%s","features":{%s"mcp":true,"glyph_push":%s},"audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":%d}})",
+        version, transport, aec, capability.glyph_push ? "true" : "false", frame_duration);
+    if (used <= 0 || static_cast<size_t>(used) >= sizeof(base))
+        return {};
+    if (!capability.glyph_push)
+        return std::string(base, used);
 
-    if (!capability.glyph_push) {
-        return;
-    }
-    cJSON* font = cJSON_CreateObject();
-    cJSON_AddStringToObject(font, "bundle", capability.bundle.c_str());
-    cJSON_AddStringToObject(font, "charset", capability.charset.c_str());
-    cJSON_AddNumberToObject(font, "size", capability.size);
-    cJSON_AddNumberToObject(font, "bpp", capability.bpp);
-    cJSON_AddItemToObject(root, "text_font", font);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> font(cJSON_CreateObject(), cJSON_Delete);
+    if (!font || !cJSON_AddStringToObject(font.get(), "bundle", capability.bundle.c_str()) ||
+        !cJSON_AddStringToObject(font.get(), "charset", capability.charset.c_str()) ||
+        !cJSON_AddNumberToObject(font.get(), "size", capability.size) ||
+        !cJSON_AddNumberToObject(font.get(), "bpp", capability.bpp))
+        return {};
+    std::unique_ptr<char, decltype(&cJSON_free)> json(cJSON_PrintUnformatted(font.get()),
+                                                      cJSON_free);
+    font.reset();
+    if (!json)
+        return {};
+    constexpr char prefix[] = ",\"text_font\":";
+    std::string message;
+    message.reserve(used + sizeof(prefix) - 1 + std::strlen(json.get()));
+    message.append(base, used - 1).append(prefix).append(json.get()).push_back('}');
+    return message;
 }
 
 void Protocol::OnIncomingJson(std::function<void(const cJSON* root)> callback) {

@@ -28,6 +28,7 @@ public:
     bool HasDetectedModem() const { return GetProbeState() == ProbeState::kDetected; }
     bool ProbeInProgress() const { return GetProbeState() == ProbeState::kProbing; }
     bool Absent() const { return !HasDetectedModem(); }
+    const char* GetOfflineHint() const;
     void RequestRecheck();
     NetworkInterface* GetNetwork() const { return network_.load(); }
 
@@ -55,6 +56,7 @@ private:
     std::unique_ptr<NetworkInterface> network_adapter_;
     std::atomic<NetworkInterface*> network_{nullptr};
     std::atomic<ProbeState> probe_state_{ProbeState::kNotChecked};
+    std::atomic<NetworkStatus> registration_status_{NetworkStatus::ErrorTimeout};
     std::atomic<bool> ready_{false};
     std::atomic<uint32_t> ready_generation_{0};
     std::atomic<bool> paused_{false};

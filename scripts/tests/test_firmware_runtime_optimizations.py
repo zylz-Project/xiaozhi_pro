@@ -41,6 +41,86 @@ class FirmwareRuntimeOptimizationsTest(unittest.TestCase):
                                     text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_transport_hello_metadata_and_allocation_failures(self):
+        protocols = ROOT / 'main/protocols'
+        source = (protocols / 'protocol.cc').read_text()
+        build = source[source.index('std::string Protocol::BuildHelloMessage'):
+                       source.index('void Protocol::OnIncomingJson')]
+        websocket = queue_function((protocols / 'websocket_protocol.cc').read_text(),
+                                   'std::string WebsocketProtocol::GetHelloMessage()')
+        mqtt = queue_function((protocols / 'mqtt_protocol.cc').read_text(),
+                              'std::string MqttProtocol::GetHelloMessage()')
+        harness = r'''
+#include <cassert>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include "cJSON.h"
+struct Assets {
+ struct Font {bool glyph_push=false; std::string bundle="my\"font",charset="中文";int size=24,bpp=4;};
+ Font font;
+ static Assets& GetInstance(){static Assets a;return a;}
+ const Font& text_font_capability(){return font;}
+};
+constexpr int OPUS_FRAME_DURATION_MS=40;
+struct Protocol{static std::string BuildHelloMessage(const char*,int,int);};
+struct WebsocketProtocol:Protocol{int version_;std::string GetHelloMessage();};
+struct MqttProtocol:Protocol{std::string GetHelloMessage();};
+''' + build + websocket + '\n' + mqtt + r'''
+int allocations=0,live=0,fail_at=0;
+void* allocate(size_t n){
+ if(++allocations==fail_at)return nullptr;
+ void* ptr=std::malloc(n);if(ptr)++live;return ptr;
+}
+void release(void* ptr){if(ptr){--live;std::free(ptr);}}
+void check(std::string message,const char* transport,int version,bool glyph){
+ auto root=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>(cJSON_Parse(message.c_str()),cJSON_Delete);
+ assert(root);
+ auto get=cJSON_GetObjectItemCaseSensitive;
+ auto match=[&](cJSON* obj,const char* key,const char* value){
+  const char* text=cJSON_GetStringValue(get(obj,key));return text&&!std::strcmp(text,value);};
+ assert(match(root.get(),"type","hello")&&match(root.get(),"transport",transport));
+ assert(cJSON_GetNumberValue(get(root.get(),"version"))==version);
+ const auto features=get(root.get(),"features"),audio=get(root.get(),"audio_params");
+ assert(cJSON_IsTrue(get(features,"mcp")));
+ assert(glyph?cJSON_IsTrue(get(features,"glyph_push")):cJSON_IsFalse(get(features,"glyph_push")));
+ assert(CONFIG_USE_SERVER_AEC?cJSON_IsTrue(get(features,"aec")):!get(features,"aec"));
+ assert(match(audio,"format","opus")&&cJSON_GetNumberValue(get(audio,"sample_rate"))==16000);
+ assert(cJSON_GetNumberValue(get(audio,"channels"))==1);
+ assert(cJSON_GetNumberValue(get(audio,"frame_duration"))==OPUS_FRAME_DURATION_MS);
+ const auto font=get(root.get(),"text_font");
+ if(glyph){
+  assert(match(font,"bundle","my\"font")&&match(font,"charset","中文"));
+  assert(cJSON_GetNumberValue(get(font,"size"))==24&&cJSON_GetNumberValue(get(font,"bpp"))==4);
+ }else assert(!font);
+}
+int main(){
+ cJSON_Hooks hooks{allocate,release};
+ MqttProtocol mqtt;WebsocketProtocol ws;
+ cJSON_InitHooks(&hooks);fail_at=1;
+ const auto plain=mqtt.GetHelloMessage();
+ assert(!allocations&&!live);cJSON_InitHooks(nullptr);
+ check(plain,"udp",3,false);
+ for(int version:{1,2,3}){ws.version_=version;check(ws.GetHelloMessage(),"websocket",version,false);}
+ Assets::GetInstance().font.glyph_push=true;
+ check(ws.GetHelloMessage(),"websocket",3,true);
+ check(mqtt.GetHelloMessage(),"udp",3,true);
+ cJSON_InitHooks(&hooks);allocations=0;fail_at=0;
+ assert(!mqtt.GetHelloMessage().empty()&&!live);
+ const int total=allocations;
+ assert(total>0);
+ for(int i=1;i<=total;++i){
+  fail_at=i;allocations=0;assert(mqtt.GetHelloMessage().empty()&&!live);
+ }
+ cJSON_InitHooks(nullptr);
+}
+'''
+        for aec in (0, 1):
+            with self.subTest(server_aec=aec):
+                self.run_cpp(f'#define CONFIG_USE_SERVER_AEC {aec}\n' + harness, use_json=True)
+
     def test_opus_work_buffer_reused_without_retaining_capacity_in_queued_packets(self):
         source = (AUDIO / 'audio_service.cc').read_text()
         worker = queue_function(source, 'void AudioService::OpusCodecTask(')
@@ -182,7 +262,7 @@ int main() {
             with self.subTest(enabled=enabled):
                 self.run_cpp(f'#define CONFIG_SEND_WAKE_WORD_DATA {enabled}\n' + program)
 
-    def test_cellular_uplink_dispatches_to_worker_and_wifi_drains_inline(self):
+    def test_cellular_uplink_dispatches_to_worker_and_wifi_yields_between_batches(self):
         source = (ROOT / 'main/application.cc').read_text()
         block = queue_function(source, 'if ((bits & MAIN_EVENT_SEND_AUDIO)')
         self.run_cpp(r'''
@@ -190,23 +270,29 @@ int main() {
 #include <cassert>
 #include <deque>
 #include <memory>
+#include <vector>
 #define CONFIG_BOARD_TYPE_WZH_DINOSAUR 1
+#define CONFIG_USE_VOICE_BARGE_IN 1
 constexpr unsigned MAIN_EVENT_SEND_AUDIO=1;
+unsigned pending=0;
+void xEventGroupSetBits(void*,unsigned bits){pending|=bits;}
 struct Board{bool cellular=true;
  static Board& GetInstance(){static Board board;return board;}
  bool UsesCellularNetwork(){return cellular;}};
 struct Audio{std::deque<int> queue;
+ void DiscardQueuedSendPackets(){queue.clear();}
  std::unique_ptr<int> PopPacketFromSendQueue(){
   if(queue.empty())return {};
-  queue.pop_front();return std::make_unique<int>(1);
+  auto packet=std::make_unique<int>(queue.front());queue.pop_front();return packet;
  }};
-struct Protocol{int sent=0;bool ok=true;
- bool SendAudio(std::unique_ptr<int>){++sent;return ok;}};
+struct Protocol{int sent=0;bool ok=true;std::vector<int> order;
+ bool SendAudio(std::unique_ptr<int> packet){++sent;order.push_back(*packet);return ok;}};
 struct Application{
  Audio audio_service_;Protocol transport;Protocol* protocol_=&transport;
  std::atomic<bool> barge_in_reconnecting_{false},interaction_stopped_{false},voice_enrollment_active_{false};
  std::atomic<int> external_voice_preview_status_{0};
  int cellular_dispatches=0;
+ void* event_group_=nullptr;
  void QueueCellularAudioSend(){++cellular_dispatches;}
  void RunSend(unsigned bits){
 ''' + block + r'''
@@ -217,11 +303,16 @@ int main(){
  app.RunSend(MAIN_EVENT_SEND_AUDIO);
  assert(app.cellular_dispatches==1&&app.transport.sent==0&&app.audio_service_.queue.size()==3);
  Board::GetInstance().cellular=false;
+ app.audio_service_.queue={1,2,3,4,5};
  app.RunSend(MAIN_EVENT_SEND_AUDIO);
- assert(app.cellular_dispatches==1&&app.transport.sent==3&&app.audio_service_.queue.empty());
+ assert(app.transport.sent==3&&app.audio_service_.queue.size()==2&&pending==MAIN_EVENT_SEND_AUDIO);
+ pending=0;
+ app.RunSend(MAIN_EVENT_SEND_AUDIO);
+ assert(app.transport.order==std::vector<int>({1,2,3,4,5})&&app.audio_service_.queue.empty());
+ assert(pending==0);
  app.audio_service_.queue={1,2,3};app.transport.ok=false;
  app.RunSend(MAIN_EVENT_SEND_AUDIO);
- assert(app.transport.sent==4&&app.audio_service_.queue.empty());
+ assert(app.transport.sent==6&&app.audio_service_.queue.empty());
 }
 ''')
 
@@ -596,6 +687,7 @@ int main(){
  auto owned=std::move(b.front());b.pop_front();b.clear();assert(*owned==first&&b.empty());
  // A recorded test can be transferred in full, beyond the 96-packet live budget.
  FixedQueue<std::unique_ptr<int>,166>recorded,decode;
+ static_assert(sizeof(recorded) <= sizeof(std::unique_ptr<int>) * 166 + 2 * sizeof(size_t));
  for(int i=0;i<166;++i)assert(recorded.push_back(std::make_unique<int>(i)));
  decode.swap(recorded);assert(recorded.empty()&&decode.size()==166);
  for(int i=0;i<166;++i){assert(*decode.front()==i);decode.pop_front();}
@@ -719,6 +811,7 @@ struct AudioService{
  int decoder_sample_rate_=0,decoder_duration_ms_=0,decoder_frame_size_=0;
  std::mutex audio_queue_mutex_;std::condition_variable audio_queue_cv_;
  unsigned playback_generation_=0;
+ bool playback_input_finished_=true;
  bool shutdown_playback_=false;
  std::deque<int>timestamp_queue_,audio_decode_queue_,audio_playback_queue_,audio_testing_queue_;
  struct{std::function<void()>on_playback_drained;}callbacks_;
@@ -789,7 +882,7 @@ struct AudioService {
  std::mutex audio_queue_mutex_;std::condition_variable audio_queue_cv_;
  std::atomic<bool> service_stopped_{false};
  uint32_t playback_generation_=7,decode_queue_full_count_=0;
- bool shutdown_playback_=false,playback_drained_notified_=true,decode_in_flight_=false;
+ bool shutdown_playback_=false,playback_drained_notified_=true,decode_in_flight_=false,playback_input_finished_=true;
  size_t max_decode_packets_=2,max_playback_tasks_=2;
  FixedQueue<std::unique_ptr<AudioStreamPacket>,2> audio_decode_queue_;
  FixedQueue<AudioTask,2> audio_playback_queue_;
@@ -802,8 +895,12 @@ int main(){
  AudioService audio;const auto goodbye=AudioService::PlaybackSource::kShutdown;
  const auto packet=[](){return std::make_unique<AudioStreamPacket>();};
  assert(audio.PushPacketToDecodeQueue(packet()));
+ assert(!audio.playback_input_finished_);
+ audio.playback_input_finished_=true;
  assert(!audio.PushPacketToDecodeQueue(packet(),false,7,goodbye));
+ assert(audio.playback_input_finished_);
  assert(audio.PushPcmToPlaybackQueue({123},24000,7));
+ assert(!audio.playback_input_finished_);
 
  audio.audio_decode_queue_.clear();audio.audio_playback_queue_.clear();
  ++audio.playback_generation_;audio.shutdown_playback_=true;

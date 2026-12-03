@@ -4,12 +4,143 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import test_firmware_runtime_optimizations as runtime_tests
 from test_wzh_action_queue import queue_function
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class AliProviderTest(unittest.TestCase):
+    def test_duplex_sends_later_text_without_waiting_for_pcm_and_retains_fallback_prefix(self):
+        provider = ROOT / 'main/boards/common/wzh/voice_tts'
+        source = (provider / 'voice_session.cc').read_text()
+        methods = '\n'.join(queue_function(source, name) for name in (
+            'bool SendAliEvent(', 'std::string NewAliTaskId(', 'VoiceSession::DuplexResult VoiceSession::RunDuplex(',
+        ))
+        runtime_tests.FirmwareRuntimeOptimizationsTest.run_cpp(self, f'#include "{provider / "voice_text_batch.h"}"\n'
+            + f'#include "{provider / "ali_provider.h"}"\n' + r'''
+#include <atomic>
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include "cJSON.h"
+#define ESP_LOGI(...) ((void)0)
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) (ms)
+int64_t now = 1000000;
+int64_t esp_timer_get_time() { return now; }
+void esp_fill_random(void* out, size_t count) { std::memset(out, 0x55, count); }
+void* xTaskGetCurrentTaskHandle() { return nullptr; }
+void xTaskNotifyGive(void*) {}
+void ulTaskNotifyTake(int, int ms) { now += ms * 1000; }
+enum class Outcome { kNormal, kBeforeAudio, kPartial };
+Outcome outcome = Outcome::kNormal;
+std::vector<std::string> submitted;
+bool closed = false;
+struct WebSocket {
+    std::function<void(const char*, size_t, bool)> data;
+    std::string task;
+    void SetHeader(const char* key, const char* value) {
+        assert(std::string(key) == "Authorization" && std::string(value) == "Bearer fixture");
+    }
+    void OnData(decltype(data) callback) { data = std::move(callback); }
+    void OnDisconnected(std::function<void()> callback) { assert(callback); }
+    bool Connect(const char* url) { return std::string(url).find("wss://") == 0; }
+    bool IsConnected() const { return true; }
+    ~WebSocket() { closed = true; }
+    void Event(const char* name) {
+        const std::string event = R"({"header":{"task_id":")" + task + R"(","event":")"
+                                + name + "\"}}";
+        data(event.data(), event.size(), false);
+    }
+    bool Send(const void* message, size_t size) {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> json(
+            cJSON_ParseWithLength(static_cast<const char*>(message), size), cJSON_Delete);
+        auto item = cJSON_GetObjectItemCaseSensitive;
+        auto text = cJSON_GetStringValue;
+        const auto* header = item(json.get(), "header");
+        const auto* payload = item(json.get(), "payload");
+        const std::string action = text(item(header, "action"));
+        const auto* id = text(item(header, "task_id"));
+        if (action == "run-task") {
+            task = id;
+            assert(task.size() == 36 && std::string(text(item(payload, "model"))) == voice_tts::kAliModel);
+            assert(std::string(text(item(item(payload, "parameters"), "voice"))) == "cloned");
+            Event("task-started");
+        } else if (action == "continue-task") {
+            assert(task == id);
+            submitted.emplace_back(text(item(item(payload, "input"), "text")));
+            if (submitted.size() == 2) {
+                if (outcome != Outcome::kBeforeAudio)
+                    data("\x01\x02", 2, true);
+                if (outcome != Outcome::kNormal)
+                    Event("task-failed");
+            }
+        } else {
+            assert(action == "finish-task" && task == id);
+            data("\x03\x04", 2, true);
+            Event("task-finished");
+        }
+        return true;
+    }
+};
+struct Network {
+    std::unique_ptr<WebSocket> CreateWebSocket(int) { return std::make_unique<WebSocket>(); }
+};
+struct Board {
+    static Board& GetInstance() { static Board board; return board; }
+    Network* GetNetwork() { return &network; }
+    Network network;
+};
+namespace voice_tts {
+constexpr char kDuplexUrl[] = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+constexpr int64_t kDuplexIdleUs = 15000000;
+enum class StreamState { kStarting, kReady, kDone, kError };
+enum class StreamAction { kRun, kContinue, kFinish };
+struct VoiceSession {
+    enum class DuplexResult { kFallback, kDone, kFailed };
+    std::mutex mutex_;
+    std::deque<QueuedText> queue_{{"First.", 0}, {"Second.", 0}};
+    size_t queued_bytes_ = 13;
+    std::string api_key_ = "fixture", voice_id_ = "cloned";
+    bool finished_ = true;
+    DuplexResult RunDuplex(const std::function<bool()>&,
+                           const std::function<bool(const uint8_t*, size_t,
+                                                    const std::atomic<bool>*)>&);
+};
+''' + methods + r'''
+}
+int main() {
+    using Session = voice_tts::VoiceSession;
+    for (const auto test : {Outcome::kNormal, Outcome::kBeforeAudio, Outcome::kPartial}) {
+        outcome = test;
+        submitted.clear();
+        closed = false;
+        Session session;
+        std::vector<uint8_t> pcm;
+        auto result = session.RunDuplex([] { return false; },
+            [&](const uint8_t* data, size_t count, const std::atomic<bool>* closing) {
+                assert(!*closing);
+                pcm.insert(pcm.end(), data, data + count);
+                return true;
+            });
+        assert(closed && (submitted == std::vector<std::string>{"First.", "Second."}));
+        if (test == Outcome::kNormal) {
+            assert(result == Session::DuplexResult::kDone && session.queue_.empty());
+            assert((pcm == std::vector<uint8_t>{1, 2, 3, 4}));
+        } else if (test == Outcome::kBeforeAudio) {
+            assert(result == Session::DuplexResult::kFallback && pcm.empty());
+            assert(session.queued_bytes_ == 13 && session.queue_.size() == 2);
+        } else {
+            assert(result == Session::DuplexResult::kFailed && pcm.size() == 2);
+        }
+    }
+}
+''', use_json=True)
+
     def test_turn_snapshots_ali_credentials(self):
         if not shutil.which('g++'):
             self.skipTest('C++ compiler required')

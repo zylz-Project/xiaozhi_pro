@@ -128,9 +128,9 @@ struct AudioService{
  std::atomic<bool>waiting{false};AudioPlayoutBuffer playout_buffer_;
  uint32_t BufferedPrefixMsLocked(uint32_t){waiting=true;return 60;}
  size_t max_playback_tasks_=6;
- bool buffered_playback_=true;
+ bool buffered_playback_=true,playback_input_finished_=false;
  bool output_in_flight_=false;float output_fast_env_=0,output_slow_env_=0;
- std::function<void(float,float)>output_audio_level_listener_;
+ std::function<void(float,float)>output_audio_level_listener_; bool report_level_at_write_start_=false;
  std::chrono::steady_clock::time_point last_output_time_;
  struct{int playback_count=0;}debug_statistics_;
  struct{std::function<void()>on_playback_drained;}callbacks_;
@@ -175,7 +175,7 @@ struct AudioService{
  std::mutex audio_queue_mutex_;std::condition_variable audio_queue_cv_;
  std::deque<std::unique_ptr<AudioStreamPacket>>audio_decode_queue_;
  std::atomic<bool>service_stopped_{false};
- bool playback_drained_notified_=true,shutdown_playback_=false;
+ bool playback_drained_notified_=true,shutdown_playback_=false,playback_input_finished_=false;
  uint32_t playback_generation_=7,decode_queue_full_count_=0;
  size_t max_decode_packets_=40;
  bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket>,bool,
@@ -206,6 +206,7 @@ int main(){
             'bool SupportsOpusDecodeFormat(',
             'uint32_t AudioService::BufferedPlaybackMsLocked(',
             'uint32_t AudioService::BufferedPrefixMsLocked(',
+            'void AudioService::FinishPlayback(',
             'void AudioService::AudioOutputTask(',
         ))
         program = f'#include "{HEADER}"\n#include "{HEADER.with_name("opus_stream_metadata.h")}"\n' + r'''
@@ -216,6 +217,7 @@ int main(){
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #define ESP_LOGW(...) ((void)0)
 #define AS_OPUS_GET_FRAME_DRU_ENUM(ms) ((ms)==5||(ms)==10||(ms)==20||(ms)==40||(ms)==60||(ms)==80||(ms)==100||(ms)==120?0:-1)
 constexpr unsigned AUDIO_POWER_CHECK_INTERVAL_MS = 1000;
@@ -234,13 +236,14 @@ struct AudioTask {
 };
 struct QueueEvent {
     std::function<void()> on_wait;
+    unsigned max_wait_ms = 480;
     void notify_all() {}
     template <typename Predicate>
     void wait(std::unique_lock<std::mutex>&, Predicate ready) { assert(ready()); }
     template <typename Predicate>
     void wait_for(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout,
                   Predicate ready) {
-        assert(timeout.count() == 480 && !ready() && on_wait);
+        assert(timeout.count() > 0 && timeout.count() <= max_wait_ms && !ready() && on_wait);
         lock.unlock();
         std::exchange(on_wait, {})();
         lock.lock();
@@ -270,11 +273,12 @@ struct AudioService {
     std::atomic<bool> service_stopped_{false};
     uint32_t playback_generation_ = 7;
     AudioPlayoutBuffer playout_buffer_;
-    bool buffered_playback_ = true;
+    bool buffered_playback_ = true, playback_input_finished_ = false;
     bool decode_in_flight_ = false, output_in_flight_ = false;
     bool finish_requested_ = false, cancel_fade_requested_ = false;
+    bool shutdown_playback_ = false, playback_drained_notified_ = false;
     float output_fast_env_ = 0, output_slow_env_ = 0;
-    std::function<void(float,float)> output_audio_level_listener_;
+    std::function<void(float,float)> output_audio_level_listener_; bool report_level_at_write_start_=false;
     std::chrono::steady_clock::time_point last_output_time_;
     struct { int playback_count = 0; } debug_statistics_;
     struct { std::function<void()> on_playback_drained; } callbacks_;
@@ -282,6 +286,7 @@ struct AudioService {
     bool MarkPlaybackDrainedLocked() { return false; }
     uint32_t BufferedPlaybackMsLocked() const;
     uint32_t BufferedPrefixMsLocked(uint32_t target_ms) const;
+    void FinishPlayback(std::optional<uint32_t> expected = std::nullopt);
     void AudioOutputTask();
 };
 ''' + methods + r'''
@@ -361,6 +366,24 @@ int main() {
     recovering.AudioOutputTask();
     assert(recovering.debug_statistics_.playback_count == 1 &&
            recovering.playout_buffer_.rebuffer_count() == 1 && !recovering.audio_queue_cv_.on_wait);
+    // Finishing an already queued short reply changes no queue depth. Exercise
+    // the condition-variable predicate as well as admission on the next pass.
+    for (unsigned limit : {80u, 480u}) {
+        for (int tail = 0; tail < 3; ++tail) {
+            AudioService short_reply;
+            short_reply.playout_buffer_.Enable(true);
+            short_reply.playout_buffer_.Configure(360, limit);
+            short_reply.audio_queue_cv_.max_wait_ms = limit;
+            short_reply.audio_playback_queue_.resize(tail == 2 ? 6 : 1);
+            if (tail == 1) short_reply.decode_in_flight_ = true;
+            if (tail == 2) short_reply.audio_decode_queue_.push_back(std::make_unique<Packet>());
+            short_reply.FinishPlayback(short_reply.playback_generation_ - 1);
+            short_reply.audio_queue_cv_.on_wait = [&] { short_reply.FinishPlayback(); };
+            short_reply.codec.wrote = [&] { short_reply.service_stopped_ = true; };
+            short_reply.AudioOutputTask();
+            assert(short_reply.debug_statistics_.playback_count == 1 && !short_reply.audio_queue_cv_.on_wait);
+        }
+    }
 }
 '''
         for quality in (0, 1):

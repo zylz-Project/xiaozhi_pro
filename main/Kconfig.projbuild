@@ -576,14 +576,25 @@ if BOARD_TYPE_WZH_DINOSAUR
         default y
 endif
 
+config WZH_CONVERSATION_WAIT_SOUND
+    bool "Play short animal calls while waiting for a conversation reply"
+    depends on (BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA || BOARD_TYPE_WZH_DINOSAUR) && USE_VOICE_BARGE_IN
+    default y
+    help
+        Rotate short calls after a transcript confirms completed local speech.
+        Regular playback immediately takes priority.
+
 config WZH_FACTORY_BLE
     bool "Enable Audio Hub BLE configuration"
     depends on BT_NIMBLE_ENABLED
     depends on BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA || BOARD_TYPE_WZH_DINOSAUR
+    select BT_NIMBLE_SECURITY_ENABLE
+    select BT_NIMBLE_SM_SC
+    select BT_NIMBLE_NVS_PERSIST
     default y
     help
-        Advertise during normal operation. Allow configuration writes when
-        the factory NVS partition holds a valid per-device credential.
+        Advertise during normal operation. Allow Audio Hub configuration over
+        an encrypted Bluetooth LE connection using standard pairing.
 
 config WZH_AUDIO_SYNC_SERVER
     string

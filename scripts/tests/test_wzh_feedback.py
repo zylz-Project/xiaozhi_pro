@@ -301,6 +301,8 @@ int main() {
 ''')
 
     def test_production_touch_routes_four_pads_and_handling_without_losing_fast_taps(self):
+        feedback = (COMMON / 'wzh_pet_feedback.h').read_text()
+        battery_gate = queue_function(feedback, 'inline bool BatteryOnlyMotionBlock(')
         harness = r'''
 #include <atomic>
 #include <array>
@@ -309,10 +311,20 @@ int main() {
 #include <vector>
 #include "wzh_pet_behavior.h"
 #include "wzh_conversation_touch.h"
+#include "wzh_protection.h"
 #include "wzh_sound_choreography.h"
+#include "wzh_system_prompts.h"
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
-namespace wzh { struct Sensors { enum class Event { kHuman,kPickedUp,kShaken,kFlipped,kPutDown }; }; }
+namespace wzh {
+struct Sensors { enum class Event { kHuman,kPickedUp,kShaken,kFlipped,kPutDown }; };
+int touch_prompts=0;
+void RequestInteractionPrompt(InteractionPrompt prompt, bool) {
+    assert(prompt>=InteractionPrompt::kTouchAck);
+    ++touch_prompts;
+}
+''' + battery_gate + r'''
+}
 enum class Action { kListen,kHappy,kDiscover };
 using PandaAction=Action;using DinoAction=Action;
 enum class Body { kShakeHead,kWaveLeft,kWaveRight,kRaiseArms,kLookLeft,kLookRight,kWagTail };
@@ -330,7 +342,7 @@ int64_t esp_timer_get_time(){return clock_us;}
 constexpr int pdTRUE=1;
 std::vector<Request> requests;
 int xQueueOverwrite(void*,const Request* request){requests.push_back(*request);return pdTRUE;}
-struct Output { bool locked=false;bool blocked(){return locked;}bool powered(){return false;}unsigned faults(){return locked?1:0;} };
+struct Output { unsigned fault=0;bool blocked(){return fault!=0;}bool powered(){return false;}unsigned faults(){return fault;} };
 struct Audio { struct Data{bool playing=false;};Data GetTtsMotionData(){return {};} };
 struct Application {
     static Application& GetInstance(){static Application app;return app;}
@@ -394,14 +406,24 @@ int main(){
     const auto count=requests.size();c.HandleTouch(8);c.HandleTouch(0);
     assert(requests.size()==count);
     c.pet_.Control(wzh::PetControl::kWake,clock_us/1000);
-    c.servo_output_.locked=true;c.HandleTouch(1);
+    clock_us+=650000;
+    c.servo_output_.fault=wzh::kBatteryPending;c.HandleTouch(1);
     assert(requests.size()==count); // Feedback never bypasses motion protection.
+    assert(wzh::touch_prompts==1);
+    c.HandleTouch(1);c.HandleTouch(2); // Holding or drifting between pads never repeats.
+    assert(wzh::touch_prompts==1);
+    c.HandleTouch(0);
+    c.servo_output_.fault=wzh::kLowBattery|wzh::kFalling;c.HandleTouch(1);c.HandleTouch(0);
+    assert(wzh::touch_prompts==1); // Fall protection takes priority over feedback.
+    c.pet_.Control(wzh::PetControl::kQuiet,clock_us/1000);
+    c.servo_output_.fault=wzh::kLowBattery;c.HandleTouch(1);c.HandleTouch(0);
+    assert(wzh::touch_prompts==1);
     Controller busy;busy.request_active_.store(true);
     assert(!busy.HandleSensorEvent(int(wzh::Sensors::Event::kPickedUp)));
     assert(!busy.HandleSensorEvent(int(wzh::Sensors::Event::kPutDown)));
     assert(!busy.pet_.Get(clock_us/1000).gentle);
     assert(!busy.HandleSensorEvent(int(wzh::Sensors::Event::kShaken)));
-    Controller blocked;blocked.servo_output_.locked=true;
+    Controller blocked;blocked.servo_output_.fault=wzh::kLowBattery;
     assert(!blocked.HandleSensorEvent(int(wzh::Sensors::Event::kShaken)));
     assert(!blocked.pet_.Get(clock_us/1000).gentle); // A rejected event cannot shrink the next motion.
     auto& touches=Application::GetInstance().touches;
@@ -424,6 +446,10 @@ int main(){
     attached_late.HandleTouch(0,false);
     attached_late.HandleTouch(1,true);
     assert(requests.size()==before+3);
+    online.HandleTouch(0);
+    online.servo_output_.fault=wzh::kBatteryPending;
+    online.HandleTouch(1);
+    assert(requests.size()==before+3&&touches.size()==3&&wzh::touch_prompts==1);
 }
 '''
         for board, stem, cls in [('wzh_crawlPanda','panda','PandaController'),
@@ -483,7 +509,7 @@ int main() {
     def test_external_sound_queue_preserves_file_and_rejects_busy_and_chat(self):
         source=(COMMON/'wzh_audio_player.cc').read_text()
         methods='\n'.join(queue_function(source,marker) for marker in [
-            'bool AudioPlayer::PlayIndex(', 'bool AudioPlayer::QueueFile(',
+            'bool AudioPlayer::GetSoundInfo(', 'bool AudioPlayer::PlayIndex(', 'bool AudioPlayer::QueueFile(',
             'std::vector<AudioFileInfo> AudioPlayer::PairedFiles(',
             'bool AudioPlayer::PlayInteractionSound('])
         program=r'''
@@ -532,6 +558,8 @@ struct AudioPlayer {
     std::atomic<unsigned> playback_generation_{7};
     InteractionSoundSelector interaction_sounds_;std::mutex reaction_mutex_,playback_mutex_;
     bool playback_pending_=false;
+    bool Playing() const {return playback_pending_;}
+    bool GetSoundInfo(int,AudioFileInfo&) const;
     bool PlayIndex(int);bool QueueFile(int,const AudioFileInfo&);
     std::vector<AudioFileInfo> PairedFiles()const;
     bool PlayInteractionSound(PetInteraction);
@@ -563,7 +591,10 @@ int main(){
     // Rejections above must not change the next variety choice.
     assert(p.PlayInteractionSound(PetInteraction::kTouch1));
     assert(queue.back().file.offset==100);
+    AudioFileInfo original{};
+    assert(p.GetSoundInfo(0,original));
     p.store.files.erase(p.store.files.begin());
+    assert(original.offset==100);
     assert(queue.back().file.offset==100); // copied entry, not a later directory index lookup
     p.playback_pending_=false;
     assert(p.PlayIndex(0));assert(queue.back().file.offset==200);

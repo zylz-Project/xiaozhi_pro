@@ -15,7 +15,7 @@ public:
     uint32_t duration() const { return active_ ? body_ms_ + exit_ms_ : 0; }
     uint32_t body_duration() const { return active_ ? body_ms_ : 0; }
     void Begin(uint32_t duration_ms, const Pose& origin, SoundKind kind, unsigned variant,
-               uint32_t seed, bool match_short_recording = false) {
+               uint32_t seed, bool match_short_recording = false, float return_peak_speed = 130.f) {
         active_ = true;
         origin_ = origin;
         kind_ = kind;
@@ -38,7 +38,10 @@ public:
         // unpaired call can fit both sides in a smaller arc at a natural speed.
         body_ms_ = std::max(duration_ms, entry_ms_ + minimum_phrase);
         const auto last = Target(1, body_ms_ - entry_ms_);
-        exit_ms_ = SettlingDuration(std::abs(150 - last[2]), kind == SoundKind::kSleep ? 65 : 130);
+        const float return_travel =
+            std::max({std::abs(90 - last[0]), std::abs(90 - last[1]), std::abs(150 - last[2])});
+        exit_ms_ =
+            SettlingDuration(return_travel, kind == SoundKind::kSleep ? 65.f : return_peak_speed);
     }
     void SetRecordedRange(const Pose& low, const Pose& high) {
         for (unsigned a = 0; a < 3; ++a) {

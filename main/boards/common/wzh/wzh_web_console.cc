@@ -76,6 +76,8 @@ const char* LayoutName(AudioStore::Layout layout) {
             return "v3";
         case AudioStore::Layout::kLegacy:
             return "v1/v2";
+        case AudioStore::Layout::kUnreadable:
+            return "unreadable";
         default:
             return "empty";
     }
@@ -105,11 +107,16 @@ const char* HttpStatusText(int status) {
 void AddNetworkTransportStatus(cJSON* root, const Board& board) {
     const auto status = board.GetNetworkTransportSwitchStatus();
     using State = NetworkTransportSwitchStatus::State;
-    const char* transport = board.IsNetworkProbing()      ? "probing"
-                            : board.UsesCellularNetwork() ? "cellular"
-                                                          : "wifi";
+    const bool probing = board.IsNetworkProbing();
+    const bool cellular = !probing && board.UsesCellularNetwork();
+    const bool online = board.IsNetworkAvailable();
+    const char* transport = probing ? "probing" : (cellular ? "cellular" : "wifi");
     cJSON_AddStringToObject(root, "transport", transport);
-    cJSON_AddBoolToObject(root, "network_available", board.IsNetworkAvailable());
+    cJSON_AddBoolToObject(root, "network_available", online);
+    if (cellular && !online) {
+        if (const char* hint = board.GetCellularOfflineHint())
+            cJSON_AddStringToObject(root, "cellular_hint", hint);
+    }
     cJSON_AddBoolToObject(root, "transport_switchable", board.CanSwitchNetworkTransport());
     if (status.state == State::kIdle)
         return;
@@ -528,10 +535,9 @@ void WebConsole::AddStatus(cJSON* root) {
 
     auto& wifi = WifiManager::GetInstance();
     const bool wifi_connected = wifi.IsConnected();
-    const bool uses_cellular = board.UsesCellularNetwork();
     AddNetworkTransportStatus(root, board);
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
-    if (uses_cellular) {
+    if (board.UsesCellularNetwork()) {
         cJSON_AddBoolToObject(root, "cellular_server_connected", app.IsCellularServerConnected());
     }
 #endif
@@ -552,9 +558,11 @@ void WebConsole::AddStatus(cJSON* root) {
         auto* store = options_.store;
         cJSON* flash = cJSON_AddObjectToObject(root, "flash");
         if (flash != nullptr) {
+            const auto directory = store->GetDirectoryStatus();
             cJSON_AddStringToObject(flash, "type", wzh_flash_type_name());
-            cJSON_AddStringToObject(flash, "layout", LayoutName(store->layout()));
-            cJSON_AddNumberToObject(flash, "files", store->file_count());
+            cJSON_AddStringToObject(flash, "layout", LayoutName(directory.layout));
+            if (directory.file_count >= 0)
+                cJSON_AddNumberToObject(flash, "files", directory.file_count);
             cJSON_AddNumberToObject(flash, "used", static_cast<double>(store->used_bytes()));
             cJSON_AddNumberToObject(flash, "free", static_cast<double>(store->free_bytes()));
             cJSON_AddNumberToObject(flash, "capacity", static_cast<double>(store->capacity()));
@@ -592,6 +600,8 @@ void WebConsole::AddStatus(cJSON* root) {
     }
     cJSON_AddBoolToObject(root, "maintenance", maintenance_active_.load());
 
+    if (options_.motion_faults)
+        cJSON_AddNumberToObject(root, "servo_faults", options_.motion_faults());
     if (options_.status_extra) {
         options_.status_extra(root);
     }
@@ -654,7 +664,7 @@ esp_err_t WebConsole::HandleAudio(httpd_req_t* req) {
         return httpd_resp_send_500(req);
     }
     cJSON_AddStringToObject(root, "flash_type", wzh_flash_type_name());
-    cJSON_AddStringToObject(root, "layout", LayoutName(store->layout()));
+    cJSON_AddStringToObject(root, "layout", LayoutName(store->GetDirectoryStatus().layout));
     cJSON_AddNumberToObject(root, "used", static_cast<double>(store->used_bytes()));
     cJSON_AddNumberToObject(root, "free", static_cast<double>(store->free_bytes()));
     cJSON_AddBoolToObject(root, "writing", store->IsWriting());

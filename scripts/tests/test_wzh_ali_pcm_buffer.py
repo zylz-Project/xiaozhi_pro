@@ -17,6 +17,7 @@ class AliPcmBufferTest(unittest.TestCase):
         code = r'''
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -32,7 +33,8 @@ using TaskHandle_t = void*;
 #define pdPASS 1
 #define pdMS_TO_TICKS(x) (x)
 #define ESP_LOGI(...) ((void)0)
-void* heap_caps_malloc(size_t n,int){return malloc(n);}
+size_t largest_block = 64000;
+void* heap_caps_malloc(size_t n,int){return n <= largest_block ? malloc(n) : nullptr;}
 void vTaskDelay(int ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));}
 void vTaskDelete(void*){}
 int xTaskCreate(void (*fn)(void*),const char*,int,void* p,int,TaskHandle_t* task){
@@ -57,7 +59,8 @@ int main(){
  for(size_t i=0;i<input.size();++i)input[i]=static_cast<uint8_t>(i*17);
  for(size_t i=0;i<input.size();){
   size_t n=std::min<size_t>(997,input.size()-i);
-  if(!ring.Write(input.data()+i,n))return 2;i+=n;
+  if(!ring.Write(input.data()+i,n))return 2;
+  i+=n;
  }
  if(!ring.Finish()||audio.samples.size()!=input.size()/2)return 3;
  for(size_t i=0;i<audio.samples.size();++i){
@@ -68,26 +71,33 @@ int main(){
  // for the original 500 ms prefix or the 1.2 second startup deadline.
  AudioService gaps; AliPcmBuffer gap_ring(gaps,3,[&]{return cancel.load();});
  if(!gap_ring.Start())return 8;
- std::vector<uint8_t> burst(24000,0);
- if(!gap_ring.Write(burst.data(),burst.size()))return 9;
- auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
- while(gaps.delivered.load()<12000 && std::chrono::steady_clock::now()<deadline)
+ std::vector<uint8_t> burst(5760,0);
+ // Supply exactly one complete 60 ms frame. The old 120 ms prefix held
+ // this until a second frame, EOS, or the old 180 ms fallback.
+ if(!gap_ring.Write(burst.data(),2880))return 9;
+ auto first=std::chrono::steady_clock::now()+std::chrono::milliseconds(130);
+ while(!gaps.delivered.load() && std::chrono::steady_clock::now()<first)
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+ if(gaps.delivered.load()!=1440)return 16;
+ if(!gap_ring.Write(burst.data()+2880,2880))return 17;
+ auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
+ while(gaps.delivered.load()<2880 && std::chrono::steady_clock::now()<deadline)
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
- if(gaps.delivered.load()!=12000)return 10;
+ if(gaps.delivered.load()!=2880)return 10;
  std::this_thread::sleep_for(std::chrono::milliseconds(75));
  if(!gap_ring.Write(burst.data(),5760))return 11;
  deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(600);
- while(gaps.delivered.load()<14880 && std::chrono::steady_clock::now()<deadline)
+ while(gaps.delivered.load()<5760 && std::chrono::steady_clock::now()<deadline)
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
- if(gaps.delivered.load()!=14880)return 12;
+ if(gaps.delivered.load()!=5760)return 12;
  if(!gap_ring.Finish())return 13;
- // A short cellular response waits for the end of the response instead of
- // starting immediately and starving between UART chunks.
- AudioService mobile; AliPcmBuffer mobile_ring(mobile,4,[&]{return cancel.load();},true);
- if(!mobile_ring.Start() || !mobile_ring.Write(burst.data(),burst.size()))return 14;
- std::this_thread::sleep_for(std::chrono::milliseconds(100));
- if(mobile.delivered.load()!=0)return 15;
- if(!mobile_ring.Finish() || mobile.delivered.load()!=12000)return 16;
+ // Closing the duplex receiver stops its producer without cancelling the reply audio.
+ AudioService ending; AliPcmBuffer end_ring(ending,4,[&]{return cancel.load();});
+ std::atomic<bool> closing{true};
+ if(!end_ring.Start() || end_ring.Write(burst.data(),burst.size(),&closing))return 14;
+ if(!end_ring.Finish() || ending.delivered.load()!=0)return 15;
+ AudioService short_reply; AliPcmBuffer tail(short_reply,5,[&]{return cancel.load();});
+ if(!tail.Start()||!tail.Write(burst.data(),2)||!tail.Finish()||short_reply.samples.size()!=1)return 18;
  AudioService other; AliPcmBuffer stopped(other,2,[&]{return cancel.load();});
  if(!stopped.Start())return 5;
  cancel=true;
@@ -98,7 +108,7 @@ int main(){
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / 'test.cc').write_text(code)
-            result = subprocess.run(['g++', '-std=c++17', '-pthread', '-Wall', '-Wextra',
+            result = subprocess.run(['g++', '-std=c++20', '-pthread', '-Wall', '-Wextra',
                                      str(path / 'test.cc'), '-o', str(path / 'test')],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

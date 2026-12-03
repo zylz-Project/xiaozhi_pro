@@ -94,6 +94,21 @@ int main(){
     assert(ActionAngle(70,90,8,172,1.85f)<=45);
     assert(ActionAngle(180,90,8,172,1.85f)==172);
     assert(ActionAngle(130,150,10,178,1.85f)<=105);
+    for(float gain:{1.45f,1.85f,2.10f,2.30f}){
+        for(float center:{70.f,90.f,150.f}){
+            float previous=0;
+            for(int degree=1;degree<=180;++degree){
+                float value=ActionAngle(degree,center,0,180,gain);
+                assert(value>previous&&value<=180);previous=value;
+            }
+        }
+    }
+    // These authored paw positions previously all commanded the 8-degree stop.
+    long previous=-1;
+    for(float angle:{10.f,30.f,45.f,58.f}){
+        long target=std::lround(ActionAngle(angle,90,8,172,2.30f));
+        assert(target>previous+1);previous=target;
+    }
 }
 ''')
 
@@ -156,6 +171,10 @@ int main(){
         assert(bag.Draw(0,0)==-1&&bag.Draw(17,0)==-1);
         assert(bag.Draw(3,0)>=0); // Changing the family size resets the pool.
     }
+    static_assert(sizeof(MotionShuffleBag<8>) == 11);
+    MotionShuffleBag<256> large;
+    bool seen[256]={};
+    for(int i=0;i<256;++i){int draw=large.Draw(256,i);assert(!seen[draw]);seen[draw]=true;}
 }
 ''')
 

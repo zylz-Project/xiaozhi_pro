@@ -6,6 +6,7 @@
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -71,6 +72,7 @@ public:
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
     bool HasConversationServiceConfiguration() const { return conversation_configured_.load(); }
+    void RequestConversationServiceRetry();
     bool IsVoiceEnrollmentActive() const { return voice_enrollment_active_.load(); }
     bool RequestDeviceVoiceEnrollment(const std::string& name);
     bool RequestCancelDeviceVoiceEnrollment(uint32_t request);
@@ -178,20 +180,29 @@ private:
     std::mutex touch_input_mutex_;
     TouchConversationInput pending_touch_input_;
     std::atomic<int64_t> last_listening_voice_edge_us_{0};
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    ConversationWaitTurn conversation_wait_turn_;
+    void ArmConversationWaitSound();
+#endif
     int64_t next_touch_input_us_ = 0;  // Main task only.
     void SendPendingTouchConversationInput();
 #if CONFIG_BOARD_TYPE_WZH_DINOSAUR
+    struct CellularAudioSession {
+        uint32_t protocol;
+        uint32_t interaction;
+        uint32_t capture = 0;
+    };
     struct CellularAudioSend {
         std::shared_ptr<Protocol> protocol;
-        std::unique_ptr<AudioStreamPacket> packet;
-        uint32_t protocol_generation;
-        uint32_t interaction_generation;
+        std::array<std::unique_ptr<AudioStreamPacket>, 3> packets;
+        CellularAudioSession session;
     };
     TaskHandle_t cellular_audio_task_ = nullptr;
     std::mutex cellular_audio_mutex_;
     CellularAudioSend cellular_audio_send_{};
     bool cellular_audio_in_flight_ = false;  // Main task only.
     void QueueCellularAudioSend();
+    bool IsCellularAudioSendCurrent(const CellularAudioSession& session) const;
     void RunCellularAudioSend();
     void HandleCellularAudioSendFailure();
     std::atomic<bool> cellular_server_connected_{false};
@@ -296,7 +307,9 @@ private:
     // Wake-word and other original XiaoZhi entry paths keep their behavior.
     bool entry_prompt_before_listening_ = false;
     int clock_ticks_ = 0;
+    TaskHandle_t reserved_activation_task_ = nullptr;
     bool activation_running_ = false;
+    int64_t activation_task_retry_us_ = 0;
     std::atomic<bool> activation_protocol_ready_{false};
     std::atomic<bool> conversation_configured_{false};
     std::atomic<uint32_t> network_resume_generation_{0};
@@ -307,6 +320,7 @@ private:
     void HandleStateChangedEvent();
     void HandleToggleChatEvent();
     void HandleToggleConversationEvent();
+    bool HandleConversationUnavailable();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();
     void HandleNetworkConnectedEvent();
@@ -321,7 +335,7 @@ private:
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
-    void FlushEarlyAudio();
+    bool FlushEarlyAudio(uint32_t external_turn);
     void ClearEarlyAudio();
     void ConfigureWakeWordForListening();
     void ResumeAfterVoiceEnrollment(uint32_t generation);
@@ -331,6 +345,7 @@ private:
 #endif
 
     // Activation task (runs in background)
+    TaskHandle_t CreateActivationTask();
     void ActivationTask();
 
     // Helper methods

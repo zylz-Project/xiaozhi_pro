@@ -47,11 +47,11 @@ int main() {
         stt = source.split('} else if (strcmp(type->valuestring, "stt") == 0)', 1)[1].split(
             '} else if (strcmp(type->valuestring, "llm") == 0)', 1)[0]
         self.assertLess(stt.index('Speech transcript received'), stt.index('IsVoiceEnrollmentRequest'))
-        self.assertLess(stt.index('enrollment->IsConfigured()'), stt.index('voice_enrollment_active_.exchange'))
+        self.assertLess(stt.index('Schedule('), stt.index('enrollment->IsConfigured()'))
         interception = stt.split('if (enrollment &&', 1)[1].split('Schedule(', 1)[0]
         self.assertNotIn('voice_operation_configured &&', interception)
         self.assertIn('voice_selection_reply_guard_.store(true)', interception)
-        self.assertIn('if (!voice_operation_configured)', stt)
+        self.assertIn('if (!native_selection && !enrollment->IsConfigured())', stt)
         self.assertIn('ResumeAfterVoiceEnrollment(token)', stt)
         self.assertIn('Local voice operation: %s', stt)
 
