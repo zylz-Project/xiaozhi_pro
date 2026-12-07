@@ -17,6 +17,8 @@
 #include "camera.h"
 #include "led/led.h"
 
+struct ConversationWaitClips;
+
 /**
  * Network events for unified callback
  */
@@ -45,6 +47,16 @@ enum class PowerSaveLevel {
 // Network event callback type (event, data)
 // data contains additional info like SSID for Connecting/Connected events
 using NetworkEventCallback = std::function<void(NetworkEvent event, const std::string& data)>;
+
+#if CONFIG_WZH_FACTORY_BLE
+struct FactoryWritePowerStatus {
+    int voltage_mv = 0;
+    int minimum_mv = 0;
+    bool shutting_down = false;
+
+    bool ready() const { return !shutting_down && minimum_mv > 0 && voltage_mv >= minimum_mv; }
+};
+#endif
 
 void* create_board();
 class AudioCodec;
@@ -75,6 +87,7 @@ public:
     virtual Backlight* GetBacklight() { return nullptr; }
     virtual Led* GetLed();
     virtual AudioCodec* GetAudioCodec() = 0;
+    virtual void OnAudioServiceReady() {}
     virtual bool GetTemperature(float& esp32temp);
     virtual Display* GetDisplay();
     virtual Camera* GetCamera();
@@ -90,12 +103,19 @@ public:
     virtual void OnProtocolServiceUnavailable() {}
     // Optional bundled exit cue; empty keeps the application's default sound.
     virtual std::string_view GetConversationExitSound() const { return {}; }
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    virtual const ConversationWaitClips* GetConversationWaitClips() const { return nullptr; }
+#endif
+    virtual void OnConversationChannelOpened() {}
     // Optional, bounded lookup for trusted bundled source loudness calibration.
     virtual int16_t GetAudioSourceGainQ8(const uint8_t*, size_t) const { return 0; }
     virtual ExternalTts* GetExternalTts() { return nullptr; }
     virtual VoiceEnrollment* GetVoiceEnrollment() { return nullptr; }
     virtual void SetVoiceEnrollmentRecording(bool) {}
     virtual bool KeepAudioOutputEnabled() const { return false; }
+#if CONFIG_WZH_FACTORY_BLE
+    virtual FactoryWritePowerStatus GetFactoryWritePowerStatus() const { return {}; }
+#endif
     virtual bool IsAudioMaintenanceActive() { return false; }
     virtual bool IsLocalPlaybackPending() const { return false; }
 #if CONFIG_USE_VOICE_BARGE_IN
@@ -120,11 +140,13 @@ public:
     // Return true when the board consumes a recognized phrase locally.
     virtual bool HandleLocalVoiceCommand(const std::string&) { return false; }
     virtual NetworkInterface* GetNetwork() = 0;
-#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
     virtual bool IsNetworkAvailable() const { return true; }
     virtual bool UsesCellularNetwork() const { return false; }
     virtual size_t GetProtocolPayloadLimit() const { return 0; }
-#endif
+    virtual bool HasSystemNetwork() const { return IsNetworkAvailable(); }
+    virtual bool IsNetworkProbing() const { return false; }
+    virtual const char* GetCellularOfflineHint() const { return nullptr; }
+    virtual void RequestNetworkRecheck() {}
     virtual bool HasCellularModem() const { return false; }
     virtual bool HasSavedCellularNetwork() const { return false; }
     // BLE provisioning runs these hooks off the application task.
@@ -139,6 +161,8 @@ public:
     virtual void OnNetworkStackReady() {}
     // Called on the application task after initial network activation finishes.
     virtual void OnActivationDone() {}
+    // Network deadlines continue to run while the device is interacting.
+    virtual void OnNetworkTick() {}
     // Periodic idle maintenance after a network connection is available.
     virtual void OnNetworkIdleTick() {}
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) { (void)callback; }

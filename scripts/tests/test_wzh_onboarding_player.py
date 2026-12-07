@@ -41,6 +41,11 @@ struct WifiManager{static WifiManager& GetInstance(){static WifiManager w;return
             (root / 'board.h').write_text('''#pragma once
 #include <cstdint>
 struct Board{static Board& GetInstance(){static Board b;return b;}
+ bool cellular=false,online=true;
+ bool UsesCellularNetwork()const{return cellular;}
+ bool HasCellularModem()const{return cellular;}
+ bool IsNetworkAvailable()const{return online;}
+ bool IsNetworkProbing()const{return false;}
  bool TriggerOnboardingFeedback(uint8_t){return true;}
  bool IsOnboardingFeedbackPending()const{return false;}
  bool IsAudioMaintenanceActive(){return false;}bool IsLocalPlaybackPending(){return false;}};
@@ -61,6 +66,7 @@ constexpr int kDeviceStateIdle=0,kDeviceStateConnecting=1;
 struct Audio{uint32_t until=0,generation=1;std::vector<std::string_view> played;
  bool IsPlaybackIdle(){return clock_ms>=until;}bool IsAudioProcessorRunning(){return false;}
  uint32_t GetPlaybackGeneration(){return generation;}
+ void ResetDecoder(uint32_t current){if(current==generation){++generation;until=0;}}
  void PlaySound(std::string_view sound,uint32_t){played.push_back(sound);until=clock_ms+100;}};
 struct Application{Audio audio;int state=kDeviceStateIdle;std::function<void()> scheduled;static Application& GetInstance(){static Application a;return a;}
  int GetDeviceState(){return state;}Audio& GetAudioService(){return audio;}
@@ -90,17 +96,18 @@ int main(){
  using namespace wzh;
  StartOnboarding();assert(worker && OnboardingBlocksConversation());run();
  assert(saved.step==7 && !worker && !IsOnboardingActive() && OnboardingBlocksConversation());
- assert(Application::GetInstance().audio.played.size()==7);
+ const auto& intro=Application::GetInstance().audio.played;
+ assert(intro.size()==7&&intro[3]=="CMD1"&&intro[5]=="WAKE"&&intro[6]=="AP");
  NotifyOnboarding(OnboardingEvent::kBleConnected);assert(worker);run();
  assert(saved.step==7 && !worker && !IsOnboardingActive() && OnboardingBlocksConversation());
- assert(Application::GetInstance().audio.played.size()==8);
+ assert(intro.size()==8&&intro.back()=="PAGE");
  NotifyOnboarding(OnboardingEvent::kWifiRequest);assert(worker);run();
  assert(saved.step==8 && !worker && !OnboardingBlocksConversation() && IsOnboardingIntroPending());
  NotifyOnboarding(OnboardingEvent::kNetworkConnected);
  NotifyOnboarding(OnboardingEvent::kServiceReady);assert(!worker);
  NotifyOnboarding(OnboardingEvent::kServiceLost);
  NotifyOnboarding(OnboardingEvent::kNetworkLost);
- PrepareOnboardingDoubleClick();assert(!worker);
+ assert(!worker);
  NotifyOnboarding(OnboardingEvent::kNetworkConnected);assert(!worker);
  NotifyOnboarding(OnboardingEvent::kServiceConfigured);assert(!worker);
  auto& app=Application::GetInstance();app.state=kDeviceStateConnecting;
@@ -116,7 +123,7 @@ int main(){
  assert(handoff==-1&&app.scheduled);app.scheduled();assert(handoff==1);
  app.state=kDeviceStateIdle;
  assert(saved.Done() && !worker && !IsOnboardingActive() && !OnboardingBlocksConversation());
- assert(Application::GetInstance().audio.played.size()==14);
+ assert(intro.size()==14);
  // A failed task allocation keeps the guide pending and can be retried.
  saved=OnboardingProgress{};started.store(false);stopping.store(false);wifi_online=false;
  ble_connected.store(false);wifi_requested.store(false);wifi_narrated.store(false);
@@ -129,6 +136,17 @@ int main(){
  // A failed NVS write must also release the conversation gate.
  fail_load=false;fail_save=true;saved=OnboardingProgress{};StartOnboarding();assert(worker);run();
  assert(!worker && !IsOnboardingActive() && !OnboardingBlocksConversation());
+ // A detected and selected 4G modem follows the same physical tutorial,
+ // then waits for the first conversation without speaking Wi-Fi instructions.
+ fail_save=false;saved=OnboardingProgress{};Board::GetInstance().cellular=true;
+ const auto first=app.audio.played.size();
+ StartOnboarding();assert(worker);run();
+ assert(saved.step==8&&!worker&&IsOnboardingIntroPending());
+ assert(app.audio.played.size()==first+5&&app.audio.played.back()=="WAKE");
+ // An interruption cannot skip past a physical demonstration.
+ OnboardingProgress interrupted;
+ for(int i=0;i<3;++i)assert(SaveInterrupted(interrupted));
+ assert(interrupted.step==0&&interrupted.skipped==0&&interrupted.attempts==0);
 }
 ''')
             exe = root / 'test'

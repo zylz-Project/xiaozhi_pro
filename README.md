@@ -10,6 +10,8 @@
 
 产品还保留打断、VAD 与诊断等现有变体；用构建脚本列出完整名称。不同产品的固件不可互刷。
 
+配网、设备状态、音量、音色和恢复出厂统一通过泽元灵智微信小程序。设备通过 BLE 广播，支持 2.4 GHz Wi-Fi 和选装 ML307 4G。待机时 MultiNet7 在设备本地识别动作口令及产品名。联网后可叫「小华」「小武」或「小威」开启对应设备的对话，也可双击按键或在小程序开启。播报时需识别「等一下」「我要说话」等关键词，并确认 AEC 后的近端人声。局域网 8080 端口提供开发者工具。
+
 ## 构建与测试
 
 优先使用 ESP-IDF **v6.0.2**。先加载对应环境，再运行：
@@ -28,7 +30,18 @@ python3 scripts/test.py
 
 `scripts/test.py` 默认读取相对 `HEAD` 的改动，包括暂存、未暂存和未忽略的新文件。加 `--list` 可先查看会运行的模块。工作区里有多个任务的改动时，用 `python3 scripts/test.py -- main/audio/speaker_protection.h` 显式限定本次文件。已提交的改动可用 `--base <基线提交>` 比较。发布检查或需要完整回归时运行 `python3 scripts/test.py --all`。
 
+主机回归需要 `g++` 编译 C++ 用例。小程序用例从 `PATH` 调用 `node`，可先用 `node --version` 检查。
+
 CI 使用相同的路径规则，PR 比较目标分支基线，推送比较推送前的提交。缺少可比较的前序提交时，以空树为基线。纯文档修改跳过主机测试。新目录或新功能应把相关测试纳入 `scripts/test.py` 的规则。
+
+工位可在构建时加 `--zip` 打包，再用 `flash_prebuilt.py` 检查或通过 USB 安装对应固件。VS Code 任务也提供产品选择。默认布局和旧版 ZYLZ 大槽布局各自保留原有地址，工位 NVS 使用 OTA 应用槽之前的空闲区。固件包可在不连接设备的情况下先校验。
+
+```sh
+python3 scripts/build.py wzh_tailRedPanda --name wzh-tailredpanda --zip
+python3 scripts/flash_prebuilt.py wzh-tailredpanda --dry-run
+```
+
+需要登记 Audio Hub 工位设备时，可在烧录时传入 `--factory-registry`，也可单独运行 `scripts/enroll_ble_factory.py`。本地登记文件由工位私有保存。工位已配置同步凭据时可显式使用 `--auto-factory`。
 
 按报错或现象查询已有解决方法，解决后把原因、修复方法与验证结果补回同一条记录。见[问题索引](docs/issues.md)。
 

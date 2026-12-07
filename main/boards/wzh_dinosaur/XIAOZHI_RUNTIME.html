@@ -594,6 +594,7 @@
 
 <!-- ═══════════ MAIN ═══════════ -->
 <main id="main">
+<section><h2 id="current">2026-12-03 小程序与运行逻辑合并</h2><p>恐龙使用微信小程序进行 BLE 配网和设备管理，支持 2.4 GHz Wi-Fi 与选装 ML307 4G。对话、音频等待音、动作和电源管理采用 <code>test_xiaozhi_Final</code> 的 <code>9cbd44db</code>。电源键和 BOOT 键双击可开始或结束对话。待机时 MultiNet7 识别本地动作口令和名字「小威」。MultiNet 识别打断关键词并确认 AEC 后的近端人声后停止播报。</p><p>Audio Hub 工位通过同一 NimBLE 主机的加密服务读取状态、写入阿里 Key 和更新外闪音频。两种广播名轮流发送。阿里语音合成任务采用参考版的 PSRAM 栈。</p><p>ML307 掉线后先尝试恢复。回退期限约 15 秒，在互动时也会检查。旧协议关闭前后均复查 4G 是否恢复。切换到已保存的 Wi-Fi 时播放原声。没有已保存的 Wi-Fi 时保留 4G 重试，配网通过小程序。使用已检测到的 4G 模块时跳过 Wi-Fi 配网指引。</p><p>早期版本按日期保留。构建与真机检查见 <a href="CURRENT_STATUS.md">当前状态</a>。</p></section>
 <section><h2>2026-10-19 参考动作库与大幅故事</h2><p>三款迁入参考编舞 86 段，新增故事动作 24 段；恐龙普通动作池 67 段，每族不放回洗牌。触摸与姿态回应增加到每类四个候选，共 44 个入口，包含额头贴近、螺旋招呼和高低巡视。新编舞保留大幅空间轨迹、观察停顿与稳定节拍变奏，五轴仍共用插值进度，完成后回默认并释放。静置安静与保护继续生效。<a href="../../../docs/wzh/archive/2026-10/wzh_reference_motion_2026-10-19.md">当前动作库与验证说明</a>。</p></section>
 <section><h2>2026-10-16 当前快动作</h2><p>三款缩短移动与停顿，扩大明确目标，最终指令上限 400°/s；恐龙取消身体指令额外慢放，长声音不再成倍拉慢普通动作，五轴说话跟随也加强。爬爬熊猫使用参考工程的 800ms／1200ms 连续有限步态。下文 160°/s 等早期参数为历史。<a href="../../../docs/wzh/archive/2026-10/wzh_fast_motion_2026-10-16.md">本轮幅度、速度与验证</a>。</p></section>
 <section><h2>2026-10-16 整机流程优化</h2><p>正常唤醒直接衔接对话，普通情绪不反复打断，模式切换清除旧接触，退出会话消耗旧动作。电源键异常不当成操作；活动舵机有限关机收尾，空闲保持释放。动作工具默认布尔兼容，可选详情与新状态工具；后台声音更新避让互动并保留失败文件的旧条目。<a href="../../../docs/wzh/archive/2026-10/wzh_product_polish_2026-10-16.md">本轮产品优化与验证</a>。</p></section>
@@ -812,7 +813,7 @@ flowchart TD
   </div>
   <div class="highlight-card reveal">
     <strong style="color:#f43f5e">⑥ GPIO 回调</strong>
-    <p style="font-size:13px;color:var(--text-secondary);margin:4px 0 0">单击/双击回调，投递无声 discover 动作</p>
+    <p style="font-size:13px;color:var(--text-secondary);margin:4px 0 0">双击回调将对话开关投递到主循环</p>
   </div>
 </div>
 </div>
@@ -881,27 +882,27 @@ stateDiagram-v2
 </div>
 
 <!-- ═══════ 7 ═══════ -->
-<h2 id="c7"><span class="section-num">7</span> Wi-Fi 与配网流程</h2>
+<h2 id="c7"><span class="section-num">7</span> Wi-Fi、4G 与配网流程</h2>
 
 <div class="reveal">
+<p>设备广播 <code>Dino-XXXX</code>。小程序试连 Wi-Fi 时，设备确认取得 IP 后保存凭据。选择 4G 时，设备确认 ML307 的 PDP 数据连接后保存偏好。4G 掉线约 15 秒后可转到已保存的 Wi-Fi，再重建对话通道。</p>
 <div class="mermaid-wrap">
-  <span class="diagram-label">Wi-Fi 事件消费链路</span>
+  <span class="diagram-label">联网事件处理</span>
 <div class="mermaid">
 flowchart TD
-    A["📡 WifiManager"] --> B["WifiBoard::OnNetworkEvent"]
-    B --> C["🦖 WzhDinosaur 包装"]
-    C --> D["设置 online/offline"]
-    C --> E["转发给 Application"]
+    A["Wi-Fi Station"] --> B["NetworkBoard"]
+    C["ML307 4G"] --> B
+    B --> E["Application"]
     E --> F["更新公共状态"]
     E --> G["激活/初始化协议"]
-    E --> H["断网关闭会话"]
+    E --> H["断网时挂起会话"]
 </div>
 </div>
 </div>
 
 <div class="reveal">
 <div class="callout warn">
-  ⚠️ 恐龙的 <code>online_</code> 表示 <strong>Wi-Fi 已连接</strong>，不表示语音会话已打开。语音通道在用户开始对话时才建立。
+  <code>idle</code> 时网络可保持连接，设备按本地陪伴策略处理动作和声音。用户开启对话后进入 <code>connecting</code>。
 </div>
 </div>
 
@@ -1001,23 +1002,13 @@ flowchart LR
 </div>
 
 <!-- ═══════ 11 ═══════ -->
-<h2 id="c11"><span class="section-num">11</span> 按键和唤醒词如何开始一轮对话</h2>
+<h2 id="c11"><span class="section-num">11</span> 开始、打断和结束对话</h2>
 
 <div class="reveal">
-<h3 id="c11-1">11.1 GPIO0 单击行为</h3>
-
-<table>
-  <thead><tr><th>当前状态</th><th>单击行为</th></tr></thead>
-  <tbody>
-    <tr><td><code>starting</code> / <code>wifi_configuring</code></td><td>进入/保持配网流程</td></tr>
-    <tr><td><code>idle</code></td><td>→ <code>connecting</code> → <code>listening</code></td></tr>
-    <tr><td><code>speaking</code></td><td>发送中断 TTS 命令</td></tr>
-    <tr><td><code>listening</code></td><td>关闭当前语音通道</td></tr>
-  </tbody>
-</table>
-
-<p style="margin-top:12px"><strong>GPIO0 双击：</strong>直接提交 <code>happy</code> 动作——在线只做动作，离线还会播放本地声音。</p>
+<h3 id="c11-1">11.1 按键和小程序</h3>
+<p>双击电源键或 BOOT 键，也可在小程序开启对话。主循环打开语音通道，播放提示音并进入监听。连接、监听和播报期间再次触发后清理当前通道并回到 <code>idle</code>。</p>
 <p style="margin-top:12px"><strong>IO5 四路触摸：</strong>SW1～SW4 经 R-2R 网络接入 ADC1_CH4；每 20ms 连读 3 次取中值，连续 5 次解码一致才发布。单点提交 <code>affection</code>，组合触摸提交 <code>happy</code>。回调只投递有界动作队列，在线期间不叠加本地声音。</p>
+<p style="margin-top:12px">收到识别结果后可短暂播放恐龙等待音，正式回复或会话取消后停止。播放期间识别「等一下」等关键词并确认近端人声后，停止播报并恢复监听。</p>
 </div>
 
 <!-- ═══════ 12 ═══════ -->

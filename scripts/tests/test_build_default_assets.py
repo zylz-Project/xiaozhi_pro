@@ -148,6 +148,32 @@ class BuildDefaultAssetsTest(unittest.TestCase):
         self.assertEqual(info['threshold'], 0.6)
         self.assertEqual(info['commands'][1:], BUILD.wzh_offline_commands())
 
+    def test_offline_commands_package_multinet_without_wakenet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cfg = folder / 'sdkconfig'
+            cfg.write_text('CONFIG_BOARD_TYPE_WZH_TAILREDPANDA=y\n'
+                           'CONFIG_WAKE_WORD_DISABLED=y\nCONFIG_WZH_OFFLINE_COMMANDS=y\n'
+                           'CONFIG_SR_MN_CN_MULTINET7_QUANT=y\n'
+                           'CONFIG_WZH_DINO_KEYWORD_BARGE_IN=y\n'
+                           'CONFIG_SR_WN_WN9L_NI3HAO3XING1BAO3_TTS3=y\n')
+            for name in ('multinet_model/mn7_cn', 'multinet_model/fst'):
+                (folder / name).mkdir(parents=True)
+            args = ['build_default_assets.py', '--sdkconfig', str(cfg),
+                    '--esp_sr_model_path', tmp, '--noto_fonts_path', tmp,
+                    '--output', str(folder / 'assets.bin')]
+            with mock.patch('sys.argv', args), mock.patch.object(
+                    BUILD, 'build_assets_integrated', return_value=True) as pack:
+                BUILD.main()
+            wake_models, local_models = pack.call_args.args[:2]
+            self.assertEqual(wake_models, [])
+            self.assertEqual({Path(path).name for path in local_models}, {'mn7_cn', 'fst'})
+            commands = pack.call_args.args[6]['commands']
+            self.assertTrue({'local:shake_head', 'local:interrupt'} <=
+                            {command['text'] for command in commands})
+            self.assertEqual([command['command'] for command in commands
+                              if command['text'] == 'local:chat_wake'], ['xiao wu', 'xiao wu xiao wu'])
+
     def test_local_commands_reject_english_model_and_invalid_threshold(self):
         with self.assertRaises(ValueError):
             BUILD.make_multinet_model_info(['mn7_en'], None, {'threshold': 0.5})
@@ -158,16 +184,21 @@ class BuildDefaultAssetsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 BUILD.read_local_command_config(sdkconfig)
 
-    def test_each_wzh_variant_selects_one_distinct_wakenet_model(self):
-        selected = []
-        for board in ['wzh_dinosaur', 'wzh_crawlPanda', 'wzh_tailRedPanda']:
-            data = json.loads((ROOT / 'main/boards' / board / 'config.json').read_text())
-            config = data['builds'][0]['sdkconfig_append']
-            self.assertIn('CONFIG_USE_AFE_WAKE_WORD=y', config)
-            self.assertIn('CONFIG_USE_CUSTOM_WAKE_WORD=n', config)
-            self.assertIn('CONFIG_WZH_OFFLINE_COMMANDS=y', config)
-            selected.append(data['builds'][0]['default_wake_word'])
-        self.assertEqual(len(set(selected)), 3)
+    def test_each_wzh_variant_keeps_ble_and_disables_wake_word(self):
+        configs = sorted((ROOT / 'main/boards').glob('wzh_*/config*.json'))
+        self.assertEqual(len(configs), 6)
+        for path in configs:
+            for variant in json.loads(path.read_text())['builds']:
+                with self.subTest(path=path, variant=variant['name']):
+                    config = set(variant['sdkconfig_append'])
+                    self.assertIn('CONFIG_BT_NIMBLE_ENABLED=y', config)
+                    self.assertIn('CONFIG_WAKE_WORD_DISABLED=y', config)
+                    self.assertIn('CONFIG_WZH_OFFLINE_COMMANDS=y', config)
+                    self.assertIn('CONFIG_SR_MN_CN_MULTINET7_QUANT=y', config)
+                    self.assertEqual(variant['default_wake_word'], 'disabled')
+                    if not {'CONFIG_VOICE_BARGE_IN_VADNET_EXPERIMENT=y',
+                            'CONFIG_WZH_DINO_OFFICIAL_ASR_PROBE=y'} & config:
+                        self.assertIn('CONFIG_WZH_DINO_KEYWORD_BARGE_IN=y', config)
 
     def test_text_font_metadata_uses_bundle_charset_size_and_bpp(self):
         with tempfile.TemporaryDirectory() as directory:

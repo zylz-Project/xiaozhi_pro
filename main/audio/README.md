@@ -28,27 +28,22 @@ that instance, so enabling both no longer creates two AFE pipelines. For custom
 MultiNet wake words, AFE fetch output is passed to `CustomWakeWord`; MultiNet is
 not created on the smaller targets.
 
-With `USE_AFE_WAKE_WORD` and `WZH_OFFLINE_COMMANDS`, WakeNet handles conversation
-wake-up while MultiNet handles only `local:*` commands from the same AFE fetch
-output. There is still one capture path and one AFE instance. Kconfig selects the
-primary detector; the presence of a MultiNet model no longer overrides WakeNet.
-A WakeNet detection takes priority over a local command in the same frame and
-clears partial MultiNet input. Local commands are dispatched through the existing
-board-local event path without opening a network session. `CustomWakeWord` filters
-out ordinary wake phrases in this mode, including those in older asset metadata.
+The WZH products use Chinese MultiNet7 for offline actions, product names and
+reply interruption. Each product accepts its name once or twice in standby and
+uses the reference firmware's wake-to-listening flow. During the offline guide,
+recognition drives the local demonstration. During a reply, the AFE supplies
+post-AEC audio for the confirmed interruption path. The WZH assets omit WakeNet.
 
 The default AFE configuration uses `AEC_MODE_VOIP_HIGH_PERF` with
-`AEC_NLP_LEVEL_VERYAGGR`; the voice-barge-in variant uses `AEC_MODE_FD_HIGH_PERF`.
-AFE-internal noise suppression is disabled. The optional neural uplink runs a
-separate NSNet2 stage after AEC and requires its model in the matching assets.
+`AEC_NLP_LEVEL_VERYAGGR`. `USE_VOICE_BARGE_IN` selects `AEC_MODE_FD_HIGH_PERF`.
+The optional neural uplink runs a separate NSNet2 stage after AEC and requires
+its model in the matching assets.
 
 When wake-word audio upload is enabled, the most recent two seconds of PCM are
 stored in a single 64 KB PSRAM ring buffer. WakeNet and MultiNet share the same
 cache implementation, and the encoder reads it one Opus frame at a time. This
 avoids the previous per-chunk internal-SRAM allocations and temporary PCM
 concatenation buffer.
-In combined WakeNet/local-command mode only the primary WakeNet detector uses
-this cache; the local recognizer does not allocate a second audio-upload cache.
 
 ## Input data flow
 
@@ -64,6 +59,12 @@ flowchart LR
     Opus --> SendQueue[audio_send_queue_]
     SendQueue --> App[Application / network]
 ```
+
+The tail red panda enables `WZH_DEDICATED_OPUS_ENCODER`. Its 32 KiB PSRAM
+encoder task services microphone frames independently of downlink decoding.
+If allocation fails, the codec task handles both queues. The capture queue
+still holds two 60 ms frames and drops the oldest when it overruns. The
+warning includes the latest Opus encode time, including any preemption.
 
 Wake-word detection and voice processing are independent runtime states on the
 same engine. On AFE targets, AEC stays active while wake-word detection is active
@@ -289,7 +290,22 @@ comparison, not a loudspeaker listening or distortion test. See
 `docs/wzh/archive/2026-11/wzh_tailredpanda_audio_quality_2026-11-04.md` for research, validation and
 physical acceptance. Voice interruption remains an unaccepted experiment.
 
-## Opt-in local voice interruption (2026-11-02)
+## WZH conversation interruption
+
+The WZH production variants use `USE_VOICE_BARGE_IN`. On the ES8311, one ADC
+slot captures the microphone and the other captures the playback reference. The
+AFE uses the reference to cancel speaker echo. During a reply, a MultiNet keyword
+such as 「等一下」 and a recent near-end speech candidate are both required to
+cancel playback and return the session to listening in the production variants.
+Between finalized recognition and the first reply, the device can play a short
+product-specific waiting sound. Session transitions cancel the sound and reject
+late packets from the previous reply. Wi-Fi and ML307 have separate downlink
+buffer targets. The voice interruption and buffering paths still need acoustic
+and network-drop testing on all three devices.
+
+### Interruption experiments from November 2026
+
+The entries below describe historical firmware with keyword detection.
 
 2026-11-07: `wzh-crawlpanda-barge-in` and `wzh-dinosaur-barge-in` now use the
 same reference capture and interruption route as the tail-red-panda trial.

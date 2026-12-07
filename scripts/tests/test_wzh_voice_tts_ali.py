@@ -4,12 +4,143 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import test_firmware_runtime_optimizations as runtime_tests
 from test_wzh_action_queue import queue_function
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class AliProviderTest(unittest.TestCase):
+    def test_duplex_sends_later_text_without_waiting_for_pcm_and_retains_fallback_prefix(self):
+        provider = ROOT / 'main/boards/common/wzh/voice_tts'
+        source = (provider / 'voice_session.cc').read_text()
+        methods = '\n'.join(queue_function(source, name) for name in (
+            'bool SendAliEvent(', 'std::string NewAliTaskId(', 'VoiceSession::DuplexResult VoiceSession::RunDuplex(',
+        ))
+        runtime_tests.FirmwareRuntimeOptimizationsTest.run_cpp(self, f'#include "{provider / "voice_text_batch.h"}"\n'
+            + f'#include "{provider / "ali_provider.h"}"\n' + r'''
+#include <atomic>
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include "cJSON.h"
+#define ESP_LOGI(...) ((void)0)
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) (ms)
+int64_t now = 1000000;
+int64_t esp_timer_get_time() { return now; }
+void esp_fill_random(void* out, size_t count) { std::memset(out, 0x55, count); }
+void* xTaskGetCurrentTaskHandle() { return nullptr; }
+void xTaskNotifyGive(void*) {}
+void ulTaskNotifyTake(int, int ms) { now += ms * 1000; }
+enum class Outcome { kNormal, kBeforeAudio, kPartial };
+Outcome outcome = Outcome::kNormal;
+std::vector<std::string> submitted;
+bool closed = false;
+struct WebSocket {
+    std::function<void(const char*, size_t, bool)> data;
+    std::string task;
+    void SetHeader(const char* key, const char* value) {
+        assert(std::string(key) == "Authorization" && std::string(value) == "Bearer fixture");
+    }
+    void OnData(decltype(data) callback) { data = std::move(callback); }
+    void OnDisconnected(std::function<void()> callback) { assert(callback); }
+    bool Connect(const char* url) { return std::string(url).find("wss://") == 0; }
+    bool IsConnected() const { return true; }
+    ~WebSocket() { closed = true; }
+    void Event(const char* name) {
+        const std::string event = R"({"header":{"task_id":")" + task + R"(","event":")"
+                                + name + "\"}}";
+        data(event.data(), event.size(), false);
+    }
+    bool Send(const void* message, size_t size) {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> json(
+            cJSON_ParseWithLength(static_cast<const char*>(message), size), cJSON_Delete);
+        auto item = cJSON_GetObjectItemCaseSensitive;
+        auto text = cJSON_GetStringValue;
+        const auto* header = item(json.get(), "header");
+        const auto* payload = item(json.get(), "payload");
+        const std::string action = text(item(header, "action"));
+        const auto* id = text(item(header, "task_id"));
+        if (action == "run-task") {
+            task = id;
+            assert(task.size() == 36 && std::string(text(item(payload, "model"))) == voice_tts::kAliModel);
+            assert(std::string(text(item(item(payload, "parameters"), "voice"))) == "cloned");
+            Event("task-started");
+        } else if (action == "continue-task") {
+            assert(task == id);
+            submitted.emplace_back(text(item(item(payload, "input"), "text")));
+            if (submitted.size() == 2) {
+                if (outcome != Outcome::kBeforeAudio)
+                    data("\x01\x02", 2, true);
+                if (outcome != Outcome::kNormal)
+                    Event("task-failed");
+            }
+        } else {
+            assert(action == "finish-task" && task == id);
+            data("\x03\x04", 2, true);
+            Event("task-finished");
+        }
+        return true;
+    }
+};
+struct Network {
+    std::unique_ptr<WebSocket> CreateWebSocket(int) { return std::make_unique<WebSocket>(); }
+};
+struct Board {
+    static Board& GetInstance() { static Board board; return board; }
+    Network* GetNetwork() { return &network; }
+    Network network;
+};
+namespace voice_tts {
+constexpr char kDuplexUrl[] = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+constexpr int64_t kDuplexIdleUs = 15000000;
+enum class StreamState { kStarting, kReady, kDone, kError };
+enum class StreamAction { kRun, kContinue, kFinish };
+struct VoiceSession {
+    enum class DuplexResult { kFallback, kDone, kFailed };
+    std::mutex mutex_;
+    std::deque<QueuedText> queue_{{"First.", 0}, {"Second.", 0}};
+    size_t queued_bytes_ = 13;
+    std::string api_key_ = "fixture", voice_id_ = "cloned";
+    bool finished_ = true;
+    DuplexResult RunDuplex(const std::function<bool()>&,
+                           const std::function<bool(const uint8_t*, size_t,
+                                                    const std::atomic<bool>*)>&);
+};
+''' + methods + r'''
+}
+int main() {
+    using Session = voice_tts::VoiceSession;
+    for (const auto test : {Outcome::kNormal, Outcome::kBeforeAudio, Outcome::kPartial}) {
+        outcome = test;
+        submitted.clear();
+        closed = false;
+        Session session;
+        std::vector<uint8_t> pcm;
+        auto result = session.RunDuplex([] { return false; },
+            [&](const uint8_t* data, size_t count, const std::atomic<bool>* closing) {
+                assert(!*closing);
+                pcm.insert(pcm.end(), data, data + count);
+                return true;
+            });
+        assert(closed && (submitted == std::vector<std::string>{"First.", "Second."}));
+        if (test == Outcome::kNormal) {
+            assert(result == Session::DuplexResult::kDone && session.queue_.empty());
+            assert((pcm == std::vector<uint8_t>{1, 2, 3, 4}));
+        } else if (test == Outcome::kBeforeAudio) {
+            assert(result == Session::DuplexResult::kFallback && pcm.empty());
+            assert(session.queued_bytes_ == 13 && session.queue_.size() == 2);
+        } else {
+            assert(result == Session::DuplexResult::kFailed && pcm.size() == 2);
+        }
+    }
+}
+''', use_json=True)
+
     def test_turn_snapshots_ali_credentials(self):
         if not shutil.which('g++'):
             self.skipTest('C++ compiler required')
@@ -26,6 +157,7 @@ class AliProviderTest(unittest.TestCase):
 #include <new>
 #include <string>
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
 constexpr int pdPASS=1;using TaskHandle_t=void*;
 void xTaskNotifyGive(void*){}
 static bool fail_create=false;
@@ -34,7 +166,6 @@ int xTaskCreate(void(*)(void*),const char*,int,void*,int,TaskHandle_t* h){
  *h=reinterpret_cast<void*>(1);return pdPASS;
 }
 namespace voice_tts {
-constexpr char kNativeVoiceId[]="xiaozhi-native";
 std::string ali="ali-key",voice="voice-A";
 std::string LoadAliKey(){return ali;}std::string LoadAliVoice(){return voice;}
 struct VoiceSession {
@@ -58,10 +189,6 @@ int main(){
  assert(!session.Begin(8,[](bool){}));
  VoiceSession preview;assert(preview.BeginWithVoice(9,"audition",[](bool){}));
  assert(preview.voice_id_=="audition"&&voice=="voice-B");
- VoiceSession native;voice=kNativeVoiceId;
- assert(!native.Begin(10,[](bool){}));
- assert(!native.BeginWithVoice(10,kNativeVoiceId,[](bool){}));
- voice="voice-B";
  VoiceSession failed;fail_create=true;assert(!failed.Begin(8,[](bool){}));assert(failed.api_key_.empty());
 }
 '''
@@ -130,7 +257,7 @@ int main(){
             self.assertEqual(result.returncode,0,result.stderr)
             subprocess.run([str(p/'test')],check=True,timeout=10)
 
-    def test_ogg_sse_requests_reuse_connection_and_reject_partial_responses(self):
+    def test_request_download_and_untrusted_urls(self):
         if not shutil.which('g++') or not shutil.which('gcc'):
             self.skipTest('C/C++ compilers required')
         http_h = r'''
@@ -152,51 +279,41 @@ int esp_http_client_fetch_headers(esp_http_client_handle_t);
 int esp_http_client_get_status_code(esp_http_client_handle_t);
 int esp_http_client_read(esp_http_client_handle_t,char*,int);
 bool esp_http_client_is_complete_data_received(esp_http_client_handle_t);
-bool esp_http_client_is_persistent_connection(esp_http_client_handle_t);
-int esp_http_client_close(esp_http_client_handle_t);
 '''
         source = r'''
 #include <algorithm>
 #include <cassert>
-#include <chrono>
 #include <cstring>
 #include <string>
-#include <thread>
 #include <vector>
 #include "esp_http_client.h"
 #include "ali_provider.h"
-static std::string post, auth;
+#include "ali_url.h"
+static std::string post, auth, destination;
 static std::string sse_override;
-static bool complete=true, sse_header=false, fail_open=false;
-static int inits=0, closed=0, opens=0;
+static bool download_has_auth=false, complete=true, evil=false, use_sse=false, sse_header=false;
 static bool reached_eof=false;
-static bool slow_read=false, slow_sink=false;
 struct esp_http_client {int method;std::string body;size_t pos=0;};
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* c) {
- assert(c->disable_auto_redirect && c->method==HTTP_METHOD_POST);++inits;
- return new esp_http_client{c->method,"",0};
+ assert(c->disable_auto_redirect); auto* h=new esp_http_client{c->method,"",0};
+ if(c->method==HTTP_METHOD_GET) {destination=c->url;h->body=std::string("RIFF1234WAVE",12);}
+ else if(use_sse){h->body="data: {\"output\":{\"audio\":{\"data\":\"AQI=\"}}}\r\n\r\n"
+ "data: {\"output\":{\"audio\":{\"data\":\"AwQ=\"},\"finish_reason\":\"stop\"}}\n\n";
+ if(!sse_override.empty())h->body=sse_override;}
+ else {h->body=evil?R"({"output":{"audio":{"url":"https://evil.example/a"}}})":
+ R"({"output":{"audio":{"url":"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/x.wav?signature=redacted"}}})";}
+ return h;
 }
 void esp_http_client_cleanup(esp_http_client_handle_t h){delete h;}
-int esp_http_client_set_header(esp_http_client_handle_t,const char* k,const char* v){
- if(std::string(k)=="Authorization")auth=v;
+int esp_http_client_set_header(esp_http_client_handle_t h,const char* k,const char* v){
+ if(std::string(k)=="Authorization"){if(h->method==HTTP_METHOD_GET)download_has_auth=true;else auth=v;}
  if(std::string(k)=="X-DashScope-SSE")sse_header=std::string(v)=="enable";
- return 0;
-}
-int esp_http_client_open(esp_http_client_handle_t h,int){
- ++opens;
- if(fail_open){fail_open=false;return -1;}
- h->body="data: {\"output\":{\"audio\":{\"data\":\"AQI=\"}}}\r\n\r\n"
- "data: {\"output\":{\"audio\":{\"data\":\"AwQ=\"},\"finish_reason\":\"stop\"}}\n\n";
- if(!sse_override.empty())h->body=sse_override;
- h->pos=0;reached_eof=false;return 0;
-}
-bool esp_http_client_is_persistent_connection(esp_http_client_handle_t){return true;}
-int esp_http_client_close(esp_http_client_handle_t){++closed;return 0;}
+ return 0;}
+int esp_http_client_open(esp_http_client_handle_t,int){return 0;}
 int esp_http_client_write(esp_http_client_handle_t,const char* p,int n){int count=std::min(n,7);post.append(p,count);return count;}
 int esp_http_client_fetch_headers(esp_http_client_handle_t){return 0;}
 int esp_http_client_get_status_code(esp_http_client_handle_t){return 200;}
 int esp_http_client_read(esp_http_client_handle_t h,char* out,int cap){
- if(slow_read){slow_read=false;std::this_thread::sleep_for(std::chrono::milliseconds(4));}
  size_t n=std::min({size_t(cap),size_t(5),h->body.size()-h->pos});
  if(n==0)reached_eof=true;
  std::memcpy(out,h->body.data()+h->pos,n);h->pos+=n;return static_cast<int>(n);}
@@ -208,41 +325,40 @@ int mbedtls_base64_decode(unsigned char* out,size_t cap,size_t* written,const un
  *written=2;return 0;
 }
 int main(){
+ std::string url;
+ assert(!voice_tts::AliAudioHttpsUrl("https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com.evil/a",url));
+ assert(!voice_tts::AliAudioHttpsUrl("https://evil@dashscope-result-bj.oss-cn-beijing.aliyuncs.com/a",url));
+ assert(!voice_tts::AliAudioHttpsUrl("https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:443/a",url));
  voice_tts::AliProvider provider;voice_tts::Request r;voice_tts::Response out;
  r.api_key="fake-test-key";r.voice_id="test-voice";r.text="hi";
- assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidInput);
- std::vector<uint8_t> pcm;
- slow_read=true;slow_sink=true;
- r.opus_sink=[&](const uint8_t* p,size_t n){assert(!reached_eof);
-  if(slow_sink){slow_sink=false;std::this_thread::sleep_for(std::chrono::milliseconds(4));}
-  pcm.insert(pcm.end(),p,p+n);return true;};
- assert(provider.Synthesize(r,out)==voice_tts::Result::kOk && sse_header);
- assert(std::string(out.stream_detail)=="ok" && out.stream_events==2 && out.stream_bytes>0);
- assert(out.stream_max_read_ms>=3 && out.stream_max_process_ms>=3);
- assert((pcm==std::vector<uint8_t>{1,2,3,4}));
- assert(post.find("\"format\":\"opus\"")!=std::string::npos);
+ assert(provider.Synthesize(r,out)==voice_tts::Result::kOk);
+ assert(auth=="Bearer fake-test-key" && !download_has_auth);
+ assert(destination.find("https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/")==0);
  assert(post.find("qwen-audio-3.1-tts-flash")!=std::string::npos);
  assert(post.find("test-voice")!=std::string::npos && post.find("24000")!=std::string::npos);
- assert(auth=="Bearer fake-test-key" && inits==1 && opens==1 && closed==0);
- fail_open=true;
- assert(provider.Synthesize(r,out)==voice_tts::Result::kOk);
- assert(inits==1 && opens==3 && closed==1);
+ assert(post.find("\"instruction\"")!=std::string::npos);
+ assert(out.wav.size()==12);
+ use_sse=true;post.clear();destination.clear();reached_eof=false;std::vector<uint8_t> pcm;
+ r.pcm_sink=[&](const uint8_t* p,size_t n){assert(!reached_eof);pcm.insert(pcm.end(),p,p+n);return true;};
+ assert(provider.Synthesize(r,out)==voice_tts::Result::kOk && out.streamed && sse_header);
+ assert((pcm==std::vector<uint8_t>{1,2,3,4}) && destination.empty());
+ assert(post.find("\"format\":\"pcm\"")!=std::string::npos);
+ r.pcm_sink={};std::vector<uint8_t> opus;post.clear();reached_eof=false;
+ r.opus_sink=[&](const uint8_t* p,size_t n){opus.insert(opus.end(),p,p+n);return true;};
+ assert(provider.Synthesize(r,out)==voice_tts::Result::kOk && out.streamed);
+ assert((opus==std::vector<uint8_t>{1,2,3,4}));
+ assert(post.find("\"format\":\"opus\"")!=std::string::npos);
+ r.opus_sink={};r.pcm_sink=[&](const uint8_t*,size_t){return true;};
  sse_override="data: {\"output\":{\"audio\":{\"data\":\"AQI=\"}}}\n\n";
  reached_eof=false;assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidResponse);
- assert(std::string(out.stream_detail)=="missing_end");
  sse_override="data: {\"code\":\"InvalidKey\",\"message\":\"redacted\"}\n\n";
  assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidResponse);
- assert(std::string(out.stream_detail)=="service_error");
- sse_override="data: invalid-json\n\n";
+ sse_override.clear();r.pcm_sink=[](const uint8_t*,size_t){return false;};
  assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidResponse);
- assert(std::string(out.stream_detail)=="event_json");
- sse_override.clear();r.opus_sink=[](const uint8_t*,size_t){return false;};
- assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidResponse);
- assert(std::string(out.stream_detail)=="sink_stopped");
- r.opus_sink=[](const uint8_t*,size_t){return true;};
- complete=false;
- assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidResponse);
- assert(std::string(out.stream_detail)=="http_incomplete");
+ r.pcm_sink={};use_sse=false;
+ evil=true;destination.clear();assert(provider.Synthesize(r,out)==voice_tts::Result::kInvalidResponse);
+ assert(destination.empty());evil=false;complete=false;
+ assert(provider.Synthesize(r,out)==voice_tts::Result::kNetworkError);
  complete=true;int checks=0;r.cancelled=[&checks] {return ++checks>4;};
  assert(provider.Synthesize(r,out)==voice_tts::Result::kCancelled);
  r.cancelled=[] {return true;};assert(provider.Synthesize(r,out)==voice_tts::Result::kCancelled);

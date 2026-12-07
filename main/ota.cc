@@ -1,4 +1,3 @@
-#include "http_result.h"
 #include "ota.h"
 #include "assets/lang_config.h"
 #include "settings.h"
@@ -14,6 +13,8 @@
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <nvs.h>
+#include <sys/time.h>
 #ifdef SOC_HMAC_SUPPORTED
 #include <esp_hmac.h>
 #endif
@@ -21,10 +22,120 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #define TAG "Ota"
+
+namespace {
+
+bool IsUsableProtocolAddress(std::string_view value, bool websocket) {
+    if (value.find_first_of(" \t\r\n") != std::string_view::npos)
+        return false;
+    if (websocket) {
+        const auto scheme_end = value.find("://");
+        if (scheme_end == std::string_view::npos || scheme_end == 0)
+            return false;
+        value.remove_prefix(scheme_end + 3);
+    } else if (value.find('/') != std::string_view::npos) {
+        return false;
+    }
+    return !value.empty() && value.front() != ':' && value.front() != '/';
+}
+
+bool StoreProtocolSettings(const char* name, const char* address_key, const cJSON* config) {
+    if (!cJSON_IsObject(config))
+        return false;
+
+    nvs_handle_t handle = 0;
+    esp_err_t result = nvs_open(name, NVS_READWRITE, &handle);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "Cannot open %s settings: %s", name, esp_err_to_name(result));
+        return false;
+    }
+
+    // NVS permits up to 4000 bytes per string, including the terminator.
+    constexpr size_t kNvsStringSize = 4000;
+    bool wrote_setting = false;
+    const bool websocket = std::string_view(address_key) == "url";
+    const cJSON* item = nullptr;
+    cJSON_ArrayForEach (item, config) {
+        if (!item->string || item->string[0] == '\0' ||
+            std::strlen(item->string) >= NVS_KEY_NAME_MAX_SIZE) {
+            continue;
+        }
+        const bool address = std::strcmp(item->string, address_key) == 0;
+        if (cJSON_IsString(item) && std::strlen(item->valuestring) < kNvsStringSize) {
+            if (address && !IsUsableProtocolAddress(item->valuestring, websocket))
+                continue;
+            result = nvs_set_str(handle, item->string, item->valuestring);
+        } else if (!address && cJSON_IsNumber(item) && item->valuedouble == item->valueint) {
+            result = nvs_set_i32(handle, item->string, item->valueint);
+        } else {
+            continue;
+        }
+        if (result != ESP_OK) {
+            ESP_LOGW(TAG, "Cannot write %s settings: %s", name, esp_err_to_name(result));
+            break;
+        }
+        wrote_setting = true;
+    }
+
+    bool usable = false;
+    if (wrote_setting) {
+        const auto commit = nvs_commit(handle);
+        if (commit != ESP_OK) {
+            ESP_LOGW(TAG, "Cannot commit %s settings: %s", name, esp_err_to_name(commit));
+        } else if (result == ESP_OK) {
+            // Partial responses can reuse an endpoint previously stored for
+            // this protocol. Empty sections must not select a protocol.
+            size_t length = 0;
+            if (nvs_get_str(handle, address_key, nullptr, &length) == ESP_OK && length > 1 &&
+                length <= kNvsStringSize) {
+                std::string address(length, '\0');
+                if (nvs_get_str(handle, address_key, address.data(), &length) == ESP_OK) {
+                    usable = IsUsableProtocolAddress(address.c_str(), websocket);
+                }
+            }
+        }
+    }
+    nvs_close(handle);
+    return usable;
+}
+
+bool ApplyServerTime(const cJSON* config) {
+    if (!cJSON_IsObject(config))
+        return false;
+
+    auto* timestamp = cJSON_GetObjectItem(config, "timestamp");
+    // Keep floating-point conversion and the offset calculation in range.
+    constexpr int64_t kMaxTimestampMs = 253402300799999LL;  // End of year 9999.
+    if (!cJSON_IsNumber(timestamp) ||
+        !(timestamp->valuedouble >= 0 && timestamp->valuedouble <= kMaxTimestampMs)) {
+        return false;
+    }
+
+    int64_t local_ms = static_cast<int64_t>(timestamp->valuedouble);
+    if (auto* offset = cJSON_GetObjectItem(config, "timezone_offset"); offset != nullptr) {
+        constexpr int kMinutesPerDay = 24 * 60;
+        if (!cJSON_IsNumber(offset) || offset->valuedouble != offset->valueint ||
+            offset->valueint < -kMinutesPerDay || offset->valueint > kMinutesPerDay) {
+            return false;
+        }
+        local_ms += static_cast<int64_t>(offset->valueint) * 60000;
+    }
+    if (local_ms < 0 || local_ms > kMaxTimestampMs ||
+        local_ms / 1000 > std::numeric_limits<time_t>::max()) {
+        return false;
+    }
+    const timeval time{.tv_sec = static_cast<time_t>(local_ms / 1000),
+                       .tv_usec = static_cast<suseconds_t>(local_ms % 1000) * 1000};
+    return settimeofday(&time, nullptr) == 0;
+}
+
+}  // namespace
 
 Ota::Ota() {
 #ifdef ESP_EFUSE_BLOCK_USR_DATA
@@ -56,9 +167,11 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     auto& board = Board::GetInstance();
     auto network = board.GetNetwork();
     auto http = network ? network->CreateHttp(0) : nullptr;
-    auto user_agent = SystemInfo::GetUserAgent();
-    if (!http)
+    if (!http) {
+        ESP_LOGE(TAG, "Failed to create OTA HTTP client");
         return nullptr;
+    }
+    auto user_agent = SystemInfo::GetUserAgent();
     http->SetHeader("Activation-Version", has_serial_number_ ? "2" : "1");
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     http->SetHeader("Client-Id", board.GetUuid());
@@ -72,6 +185,86 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     http->SetHeader("Content-Type", "application/json");
 
     return http;
+}
+
+esp_err_t Ota::FetchVersionResponse(const std::string& url, const std::string& payload,
+                                    cJSON*& response) {
+    constexpr size_t kMaxConfigResponseSize = 16 * 1024;
+    auto& board = Board::GetInstance();
+    // ML307 can report a ready PDP context before the first DNS request works.
+    // Retry transport failures briefly on the activation worker, before the
+    // application's longer backoff. An HTTP error status is definitive.
+    const int attempts = board.UsesCellularNetwork() ? 3 : 1;
+    const std::string method = payload.empty() ? "GET" : "POST";
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        if (attempt > 0 && !board.IsNetworkAvailable())
+            return ESP_FAIL;
+        auto http = SetupHttp();
+        if (!http)
+            return ESP_FAIL;
+        if (board.UsesCellularNetwork())
+            http->SetHeader("Connection", "close");
+        http->SetContent(std::string(payload));
+        esp_err_t error = ESP_FAIL;
+        if (auto opened = http->Open(method, url); !opened) {
+            ESP_LOGW(TAG, "Version check transport open failed: %s",
+                     opened.error().ToString().c_str());
+        } else {
+            auto status = http->GetStatusCode();
+            if (!status) {
+                ESP_LOGW(TAG, "Version check transport status failed: %s",
+                         status.error().ToString().c_str());
+            } else if (*status == 200) {
+                const size_t expected = http->GetBodyLength();
+                const size_t limit = expected == 0 ? kMaxConfigResponseSize : expected;
+                std::string data;
+                bool complete = false;
+                if (limit <= kMaxConfigResponseSize) {
+                    std::string buffer(512, '\0');
+                    while (true) {
+                        const size_t remaining = limit - data.size();
+                        const size_t requested = std::min(buffer.size(), remaining + 1);
+                        const auto count = http->Read(buffer.data(), requested);
+                        if (!count || *count < 0 || static_cast<size_t>(*count) > remaining ||
+                            static_cast<size_t>(*count) > requested) {
+                            break;
+                        }
+                        if (*count == 0) {
+                            complete = expected == 0 || data.size() == expected;
+                            break;
+                        }
+                        data.append(buffer.data(), static_cast<size_t>(*count));
+                    }
+                }
+                http->Close();
+                if (complete && !data.empty()) {
+                    const char* end = nullptr;
+                    auto* root = cJSON_ParseWithLengthOpts(data.c_str(), data.size() + 1, &end, 1);
+                    if (cJSON_IsObject(root) && end == data.c_str() + data.size()) {
+                        response = root;
+                        return ESP_OK;
+                    }
+                    cJSON_Delete(root);
+                }
+                // The response can include service credentials. Log lengths only.
+                ESP_LOGW(TAG, "Invalid service configuration response: received=%u expected=%u",
+                         static_cast<unsigned>(data.size()), static_cast<unsigned>(expected));
+                error = ESP_ERR_INVALID_RESPONSE;
+            } else {
+                ESP_LOGE(TAG, "Failed to check version, status code: %d", *status);
+                return static_cast<esp_err_t>(*status);
+            }
+        }
+        // Release the modem HTTP ID before opening another request.
+        http.reset();
+        if (attempt + 1 == attempts)
+            return error;
+        const int delay_ms = (attempt + 1) * 1500;
+        ESP_LOGI(TAG, "Retrying cellular version check in %d ms (%d/%d)", delay_ms, attempt + 1,
+                 attempts - 1);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+    return ESP_FAIL;
 }
 
 /*
@@ -91,44 +284,14 @@ esp_err_t Ota::CheckVersion() {
         return ESP_ERR_INVALID_ARG;
     }
 
-    auto http = SetupHttp();
-    if (!http)
-        return ESP_ERR_INVALID_STATE;
-
-    std::string data = board.GetSystemInfoJson();
-    std::string method = data.length() > 0 ? "POST" : "GET";
-    http->SetContent(std::move(data));
-
-    const auto opened = http->Open(method, url);
-    if (!opened) {
-#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return ESP_FAIL;
-#else
-        int last_error = http->GetLastError();
-        ESP_LOGE(TAG, "Failed to open HTTP connection, code=0x%x", last_error);
-        return last_error;
-#endif
-    }
-
-    auto status_code = HttpIntValue(http->GetStatusCode());
-    if (status_code != 200) {
-        ESP_LOGE(TAG, "Failed to check version, status code: %d", status_code);
-        return status_code;
-    }
-
-    data = http->ReadAll();
-    http->Close();
+    cJSON* root = nullptr;
+    const esp_err_t request_result = FetchVersionResponse(url, board.GetSystemInfoJson(), root);
+    if (request_result != ESP_OK)
+        return request_result;
 
     // Response: { "firmware": { "version": "1.0.0", "url": "http://" } }
     // Parse the JSON response and check if the version is newer
     // If it is, set has_new_version_ to true and store the new version and URL
-
-    cJSON* root = cJSON_Parse(data.c_str());
-    if (root == NULL) {
-        ESP_LOGE(TAG, "Failed to parse JSON response");
-        return ESP_ERR_INVALID_RESPONSE;
-    }
 
     has_activation_code_ = false;
     has_activation_challenge_ = false;
@@ -154,73 +317,15 @@ esp_err_t Ota::CheckVersion() {
         }
     }
 
-    has_mqtt_config_ = false;
-    cJSON* mqtt = cJSON_GetObjectItem(root, "mqtt");
-    if (cJSON_IsObject(mqtt)) {
-        Settings settings("mqtt", true);
-        cJSON* item = NULL;
-        cJSON_ArrayForEach (item, mqtt) {
-            if (cJSON_IsString(item)) {
-                if (settings.GetString(item->string) != item->valuestring) {
-                    settings.SetString(item->string, item->valuestring);
-                }
-            } else if (cJSON_IsNumber(item)) {
-                if (settings.GetInt(item->string) != item->valueint) {
-                    settings.SetInt(item->string, item->valueint);
-                }
-            }
-        }
-        has_mqtt_config_ = true;
-    } else {
-        ESP_LOGI(TAG, "No mqtt section found !");
-    }
+    has_mqtt_config_ = StoreProtocolSettings("mqtt", "endpoint", cJSON_GetObjectItem(root, "mqtt"));
+    has_websocket_config_ =
+        StoreProtocolSettings("websocket", "url", cJSON_GetObjectItem(root, "websocket"));
 
-    has_websocket_config_ = false;
-    cJSON* websocket = cJSON_GetObjectItem(root, "websocket");
-    if (cJSON_IsObject(websocket)) {
-        Settings settings("websocket", true);
-        cJSON* item = NULL;
-        cJSON_ArrayForEach (item, websocket) {
-            if (cJSON_IsString(item)) {
-                if (settings.GetString(item->string) != item->valuestring) {
-                    settings.SetString(item->string, item->valuestring);
-                }
-            } else if (cJSON_IsNumber(item)) {
-                if (settings.GetInt(item->string) != item->valueint) {
-                    settings.SetInt(item->string, item->valueint);
-                }
-            }
-        }
-        has_websocket_config_ = true;
-    } else {
-        ESP_LOGI(TAG, "No websocket section found!");
-    }
+    has_server_time_ = ApplyServerTime(cJSON_GetObjectItem(root, "server_time"));
+    if (!has_server_time_)
+        ESP_LOGW(TAG, "Server time unavailable");
 
-    has_server_time_ = false;
-    cJSON* server_time = cJSON_GetObjectItem(root, "server_time");
-    if (cJSON_IsObject(server_time)) {
-        cJSON* timestamp = cJSON_GetObjectItem(server_time, "timestamp");
-        cJSON* timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
-
-        if (cJSON_IsNumber(timestamp)) {
-            // 设置系统时间
-            struct timeval tv;
-            double ts = timestamp->valuedouble;
-
-            // 如果有时区偏移，计算本地时间
-            if (cJSON_IsNumber(timezone_offset)) {
-                ts += (timezone_offset->valueint * 60 * 1000);  // 转换分钟为毫秒
-            }
-
-            tv.tv_sec = (time_t)(ts / 1000);                          // 转换毫秒为秒
-            tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
-            settimeofday(&tv, NULL);
-            has_server_time_ = true;
-        }
-    } else {
-        ESP_LOGW(TAG, "No server_time section found!");
-    }
-
+#if CONFIG_ENABLE_ONLINE_UPDATES
     has_new_version_ = false;
     cJSON* firmware = cJSON_GetObjectItem(root, "firmware");
     if (cJSON_IsObject(firmware)) {
@@ -250,6 +355,7 @@ esp_err_t Ota::CheckVersion() {
     } else {
         ESP_LOGW(TAG, "No firmware section found!");
     }
+#endif
 
     cJSON_Delete(root);
     return ESP_OK;
@@ -287,30 +393,40 @@ bool Ota::Upgrade(const std::string& firmware_url,
 
     ESP_LOGI(TAG, "Writing to partition %s at offset 0x%lx", update_partition->label,
              update_partition->address);
-    bool image_header_checked = false;
-    std::string image_header;
-
     auto network = Board::GetInstance().GetNetwork();
-    auto http = network->CreateHttp(0);
-    if (!http->Open("GET", firmware_url)) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection");
+    auto http = network ? network->CreateHttp(0) : nullptr;
+    if (!http) {
+        ESP_LOGE(TAG, "Failed to create firmware HTTP client");
+        return false;
+    }
+    if (auto opened = http->Open("GET", firmware_url); !opened) {
+        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
         return false;
     }
 
-    if (HttpIntValue(http->GetStatusCode()) != 200) {
-        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", HttpIntValue(http->GetStatusCode()));
+    auto status_code = http->GetStatusCode();
+    if (!status_code) {
+        ESP_LOGE(TAG, "Failed to read firmware status: %s", status_code.error().ToString().c_str());
+        return false;
+    }
+    if (*status_code != 200) {
+        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", *status_code);
         return false;
     }
 
-    size_t content_length = http->GetBodyLength();
-    if (content_length == 0) {
-        ESP_LOGE(TAG, "Failed to get content length");
+    const size_t content_length = http->GetBodyLength();
+    constexpr size_t kImagePrefixSize =
+        sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+    if (content_length < kImagePrefixSize || content_length > update_partition->size) {
+        ESP_LOGE(TAG, "Invalid firmware Content-Length: %zu", content_length);
         return false;
     }
 
     constexpr size_t PAGE_SIZE = 4096;
-    char* buffer = (char*)heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL);
-    if (buffer == nullptr) {
+    static_assert(kImagePrefixSize <= PAGE_SIZE);
+    std::unique_ptr<char, decltype(&heap_caps_free)> buffer(
+        static_cast<char*>(heap_caps_malloc(PAGE_SIZE, MALLOC_CAP_INTERNAL)), &heap_caps_free);
+    if (!buffer) {
         ESP_LOGE(TAG, "Failed to allocate buffer");
         return false;
     }
@@ -318,20 +434,25 @@ bool Ota::Upgrade(const std::string& firmware_url,
     size_t buffer_offset = 0;  // Current data size in buffer
     size_t total_read = 0, recent_read = 0;
     auto last_calc_time = esp_timer_get_time();
-    while (true) {
-        int ret = HttpIntValue(http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset));
-        if (ret < 0) {
-            ESP_LOGE(TAG, "Failed to read HTTP data: %s", esp_err_to_name(ret));
-            heap_caps_free(buffer);
+    bool update_started = false;
+    while (total_read < content_length) {
+        const size_t requested = std::min(PAGE_SIZE - buffer_offset, content_length - total_read);
+        const auto ret = http->Read(buffer.get() + buffer_offset, requested);
+        if (!ret || *ret <= 0 || static_cast<size_t>(*ret) > requested) {
+            ESP_LOGE(TAG, "Firmware transfer ended early or failed at %zu/%zu bytes", total_read,
+                     content_length);
+            if (update_started)
+                esp_ota_abort(update_handle);
             return false;
         }
+        const size_t read_size = *ret;
 
         // Calculate speed and progress every second
-        recent_read += ret;
-        total_read += ret;
-        buffer_offset += ret;
-        if (esp_timer_get_time() - last_calc_time >= 1000000 || ret == 0) {
-            size_t progress = total_read * 100 / content_length;
+        recent_read += read_size;
+        total_read += read_size;
+        buffer_offset += read_size;
+        if (esp_timer_get_time() - last_calc_time >= 1000000 || total_read == content_length) {
+            const size_t progress = static_cast<uint64_t>(total_read) * 100 / content_length;
             ESP_LOGI(TAG, "Progress: %u%% (%u/%u), Speed: %uB/s", progress, total_read,
                      content_length, recent_read);
             if (callback) {
@@ -341,49 +462,32 @@ bool Ota::Upgrade(const std::string& firmware_url,
             recent_read = 0;
         }
 
-        if (!image_header_checked) {
-            image_header.append(buffer, buffer_offset);
-            if (image_header.size() >= sizeof(esp_image_header_t) +
-                                           sizeof(esp_image_segment_header_t) +
-                                           sizeof(esp_app_desc_t)) {
-                esp_app_desc_t new_app_info;
-                memcpy(&new_app_info,
-                       image_header.data() + sizeof(esp_image_header_t) +
-                           sizeof(esp_image_segment_header_t),
-                       sizeof(esp_app_desc_t));
-
-                if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
-                    esp_ota_abort(update_handle);
-                    ESP_LOGE(TAG, "Failed to begin OTA");
-                    heap_caps_free(buffer);
-                    return false;
-                }
-
-                image_header_checked = true;
-                std::string().swap(image_header);
+        if (!update_started && buffer_offset >= kImagePrefixSize) {
+            if (static_cast<uint8_t>(buffer.get()[0]) != ESP_IMAGE_HEADER_MAGIC) {
+                ESP_LOGE(TAG, "Invalid firmware image header");
+                return false;
             }
+            const auto err =
+                esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to begin OTA: %s", esp_err_to_name(err));
+                return false;
+            }
+            update_started = true;
         }
 
-        // Write to flash when buffer is full (4KB) or it's the last chunk
-        bool is_last_chunk = (ret == 0);
-        if (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0)) {
-            auto err = esp_ota_write(update_handle, buffer, buffer_offset);
+        if (buffer_offset == PAGE_SIZE || total_read == content_length) {
+            const auto err = esp_ota_write(update_handle, buffer.get(), buffer_offset);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to write OTA data: %s", esp_err_to_name(err));
                 esp_ota_abort(update_handle);
-                heap_caps_free(buffer);
                 return false;
             }
 
             buffer_offset = 0;
         }
-
-        if (is_last_chunk) {
-            break;
-        }
     }
     http->Close();
-    heap_caps_free(buffer);
 
     esp_err_t err = esp_ota_end(update_handle);
     if (err != ESP_OK) {
@@ -486,7 +590,6 @@ std::string Ota::GetActivationPayload() {
     cJSON_free(json_str);
     cJSON_Delete(payload);
 
-    ESP_LOGI(TAG, "Activation payload: %s", json.c_str());
     return json;
 }
 
@@ -497,6 +600,10 @@ esp_err_t Ota::Activate() {
     }
 
     std::string url = GetCheckVersionUrl();
+    if (url.empty()) {
+        ESP_LOGW(TAG, "Activation URL unavailable");
+        return ESP_ERR_INVALID_ARG;
+    }
     if (url.back() != '/') {
         url += "/activate";
     } else {
@@ -505,23 +612,27 @@ esp_err_t Ota::Activate() {
 
     auto http = SetupHttp();
     if (!http)
-        return ESP_ERR_INVALID_STATE;
+        return ESP_FAIL;
 
     std::string data = GetActivationPayload();
     http->SetContent(std::move(data));
 
-    if (!http->Open("POST", url)) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection");
+    if (auto opened = http->Open("POST", url); !opened) {
+        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
         return ESP_FAIL;
     }
 
-    auto status_code = HttpIntValue(http->GetStatusCode());
-    if (status_code == 202) {
+    auto status_code = http->GetStatusCode();
+    if (!status_code) {
+        ESP_LOGE(TAG, "Failed to read activation status: %s",
+                 status_code.error().ToString().c_str());
+        return ESP_FAIL;
+    }
+    if (*status_code == 202) {
         return ESP_ERR_TIMEOUT;
     }
-    if (status_code != 200) {
-        ESP_LOGE(TAG, "Failed to activate, code: %d, body: %s", status_code,
-                 http->ReadAll().c_str());
+    if (*status_code != 200) {
+        ESP_LOGE(TAG, "Failed to activate, code: %d", *status_code);
         return ESP_FAIL;
     }
 

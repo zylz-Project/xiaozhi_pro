@@ -47,9 +47,9 @@ std::function<void(bool)> resume_conversation;
 
 #if CONFIG_WZH_SYSTEM_PROMPTS
 const char* StepName(uint8_t step) {
-    static constexpr const char* kNames[] = {"intro", "touch", "motion", "command", "network_invite",
-                                             "wake", "bluetooth", "network", "connected", "ability",
-                                             "interrupt", "voice", "farewell"};
+    static constexpr const char* kNames[] = {
+        "intro",   "touch",     "motion",  "command",   "network_invite", "wake",    "bluetooth",
+        "network", "connected", "ability", "interrupt", "voice",          "farewell"};
     return step < OnboardingProgress::kStepCount ? kNames[step] : "unknown";
 }
 
@@ -93,46 +93,58 @@ bool Available(uint32_t request = 0) {
     if (request == 0)
         return app.GetDeviceState() == kDeviceStateIdle;
     return intro_request.load() == request && wifi_connected.load() && service_verified.load() &&
-           app.GetDeviceState() == kDeviceStateConnecting;
+           app.GetDeviceState() == kDeviceStateConnecting &&
+           Board::GetInstance().IsNetworkAvailable();
+}
+
+bool IsWifiInstruction(uint8_t step) { return step == 4 || step == 6 || step == 7; }
+
+bool SkipWifiInstruction(uint8_t step) {
+    auto& board = Board::GetInstance();
+    return IsWifiInstruction(step) && board.UsesCellularNetwork() && board.HasCellularModem();
 }
 
 bool Play(std::string_view sound, bool voice_motion, uint8_t step, uint32_t request = 0) {
     auto& audio = Application::GetInstance().GetAudioService();
+    auto& board = Board::GetInstance();
     std::unique_lock<std::mutex> reservation(PromptAudioGate(), std::defer_lock);
     const TickType_t wait_start = xTaskGetTickCount();
     uint32_t generation = 0;
-    while (!stopping.load()) {
+    while (!stopping.load() && !SkipWifiInstruction(step)) {
         const auto elapsed = xTaskGetTickCount() - wait_start;
         if (request != 0 && (!Available(request) || elapsed >= pdMS_TO_TICKS(8000)))
             return false;
         if (reservation.try_lock()) {
             generation = audio.GetPlaybackGeneration();
-            if (Available(request) && audio.IsPlaybackIdle() &&
-                !Board::GetInstance().IsLocalPlaybackPending() &&
-                (!Board::GetInstance().IsOnboardingFeedbackPending() ||
-                 elapsed >= pdMS_TO_TICKS(15000)) &&
+            if (Available(request) && (!IsWifiInstruction(step) || !board.IsNetworkProbing()) &&
+                audio.IsPlaybackIdle() && !board.IsLocalPlaybackPending() &&
+                (!board.IsOnboardingFeedbackPending() || elapsed >= pdMS_TO_TICKS(15000)) &&
                 !audio.IsAudioProcessorRunning())
                 break;
             reservation.unlock();
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
-    if (!reservation.owns_lock() || !Available(request))
+    if (!reservation.owns_lock() || !Available(request) || SkipWifiInstruction(step))
         return false;
     voice_motion_active.store(voice_motion);
     ESP_LOGI(kTag, "Voice request: tutorial=%s text=%s", StepName(step),
              OnboardingTranscript(step));
     audio.PlaySound(sound, generation);
-    while (Available(request) && audio.GetPlaybackGeneration() == generation &&
-           !audio.IsPlaybackIdle())
+    while (!SkipWifiInstruction(step) && Available(request) &&
+           audio.GetPlaybackGeneration() == generation && !audio.IsPlaybackIdle())
         vTaskDelay(pdMS_TO_TICKS(100));
     voice_motion_active.store(false);
+    if (SkipWifiInstruction(step)) {
+        if (!audio.IsPlaybackIdle())
+            audio.ResetDecoder(generation);
+        return false;
+    }
     return Available(request) && audio.GetPlaybackGeneration() == generation &&
            audio.IsPlaybackIdle();
 }
 
-bool WaitFor(std::atomic<uint32_t>* counter, uint32_t before, uint32_t timeout_ms,
-             uint8_t step) {
+bool WaitFor(std::atomic<uint32_t>* counter, uint32_t before, uint32_t timeout_ms, uint8_t step) {
     const bool demonstration = step == 1 || step == 2 || step == 3 || step == 5;
     bool feedback_sent = false;
     if (demonstration)
@@ -161,7 +173,9 @@ bool WaitFor(std::atomic<uint32_t>* counter, uint32_t before, uint32_t timeout_m
 }
 
 bool SaveInterrupted(OnboardingProgress& progress) {
-    progress.Interrupted();
+    // A physical demonstration or provisioning prompt must finish before
+    // advancing to the first conversation.
+    progress.attempts = (progress.attempts + 1) % OnboardingProgress::kMaxAttempts;
     // Factory reset stops the worker before clearing NVS. Other maintenance
     // delays the write until it releases the shared audio and storage paths.
     while (!stopping.load() && Board::GetInstance().IsAudioMaintenanceActive())
@@ -265,7 +279,8 @@ void Worker(void*) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        if (progress.step == 7) {
+        const bool skip_wifi = SkipWifiInstruction(progress.step);
+        if (!skip_wifi && progress.step == 7) {
             if (!ble_connected.load() && !wifi_connected.load()) {
                 ESP_LOGI(kTag, "Waiting for mini-program BLE connection");
                 wait_reason.store(WaitReason::kBle);
@@ -291,9 +306,13 @@ void Worker(void*) {
         ESP_LOGI(kTag, "step=%u/%u name=%s narration=start", unsigned(progress.step + 1),
                  unsigned(OnboardingProgress::kStepCount), StepName(progress.step));
         const bool already_narrated = progress.step == 7 && wifi_narrated.load();
-        if (!already_narrated && !Play(Sound(progress.step), online, progress.step, request)) {
+        const auto sound = Sound(progress.step);
+        const bool narrate = !skip_wifi && !already_narrated && !sound.empty();
+        if (narrate && !Play(sound, online, progress.step, request)) {
             if (stopping.load() || online)
                 break;
+            if (SkipWifiInstruction(progress.step))
+                continue;
             if (!SaveInterrupted(progress)) {
                 if (!stopping.load()) {
                     ESP_LOGE(kTag, "Cannot save interrupted tutorial; allowing normal use");
@@ -308,9 +327,9 @@ void Worker(void*) {
         }
         // Offline demonstrations need time for interaction; the online chapter
         // is an introduction and can flow more naturally between sentences.
-        if (!already_narrated && !online)
+        if (narrate && !online)
             WaitFor(counter, before, 6000, progress.step);
-        if (progress.step == 7 && !wifi_requested.load() && !wifi_connected.load()) {
+        if (!skip_wifi && progress.step == 7 && !wifi_requested.load() && !wifi_connected.load()) {
             wifi_narrated.store(true);
             wait_reason.store(WaitReason::kWifi);
             break;
@@ -439,13 +458,6 @@ void NotifyOnboarding(OnboardingEvent event) {
     }
     TryResumeOnboarding();
 }
-void PrepareOnboardingDoubleClick() {
-#if CONFIG_WZH_SYSTEM_PROMPTS
-    if (started.load() && current_step.load() == 5)
-        ++wake_events;
-#endif
-}
-
 bool IsOnboardingIntroPending() {
     const auto step = current_step.load();
     return started.load() && !stopping.load() && step >= kFirstConversationStep &&

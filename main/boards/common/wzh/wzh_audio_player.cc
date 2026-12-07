@@ -15,8 +15,9 @@
 #include <freertos/idf_additions.h>
 #endif
 
-#include "wzh_pet_behavior.h"
+#include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
+#include "wzh_pet_behavior.h"
 #include "wzh_prompt_audio_gate.h"
 
 #include "application.h"
@@ -65,7 +66,7 @@ bool AudioPlayer::Start(AudioStore* store) {
     }
 #endif
     if (play_queue_ != nullptr && !task_created)
-        task_created = xTaskCreate(TaskEntry, "wzh_audio", 14336, this, 2, nullptr) == pdPASS;
+        task_created = xTaskCreate(TaskEntry, "wzh_audio", 12288, this, 2, nullptr) == pdPASS;
     if (!task_created) {
         ESP_LOGE(TAG, "Failed to start offline audio task");
         if (play_queue_ != nullptr) {
@@ -101,9 +102,9 @@ void AudioPlayer::StopPlayback() {
     tts_updated_us_.store(0);
     tts_level_.store(0.0f);
     tts_attack_.store(0.0f);
-    if (decoder_generation_) {
-        Application::GetInstance().GetAudioService().ResetDecoder(decoder_generation_);
-        decoder_generation_.reset();
+    if (active_decoder_generation_) {
+        Application::GetInstance().GetAudioService().ResetDecoder(active_decoder_generation_);
+        active_decoder_generation_.reset();
     }
 }
 
@@ -121,20 +122,22 @@ std::string AudioPlayer::CurrentName() const {
     return current_name_.data();
 }
 
-bool AudioPlayer::PlayIndex(int index) {
+bool AudioPlayer::GetSoundInfo(int index, AudioFileInfo& file) const {
     if (const auto* pair = UserPairAtIndex(index)) {
-        AudioFileInfo file{};
+        file = {};
         std::snprintf(file.name, sizeof(file.name), "%s", pair->name);
         std::snprintf(file.category, sizeof(file.category), "animal");
         file.size = pair->audio_size;
         file.duration_ms = pair->audio_ms;
         file.sample_rate = 48000;
-        return QueueFile(index, file);
+        return true;
     }
+    return store_ && store_->GetFile(index, &file);
+}
+
+bool AudioPlayer::PlayIndex(int index) {
     AudioFileInfo file{};
-    if (store_ == nullptr || !store_->GetFile(index, &file))
-        return false;
-    return QueueFile(index, file);
+    return GetSoundInfo(index, file) && QueueFile(index, file);
 }
 
 int AudioPlayer::FindSoundIndex(const char* name) const {
@@ -186,81 +189,132 @@ bool AudioPlayer::QueueFile(int index, const AudioFileInfo& file) {
 }
 
 bool AudioPlayer::PlayInteractionSound(PetInteraction interaction) {
-    if (store_ == nullptr || interaction == PetInteraction::kNone || store_->IsWriting()) {
+    if (Playing() || store_ == nullptr || interaction == PetInteraction::kNone ||
+        store_->IsWriting()) {
         return false;
     }
     std::lock_guard<std::mutex> lock(reaction_mutex_);
-    const bool paired = user_pair_count > 0;
-    const auto files = paired ? PairedFiles() : store_->Snapshot();
-    const int index = interaction_sounds_.Select(files, interaction, esp_random());
-    if (index < 0) {
-        ESP_LOGD(TAG, "Interaction=%s: no external animal sound available",
-                 InteractionName(interaction));
-        return false;
+    const bool try_pairs_first = user_pair_count && esp_random() % 3 != 2;
+    for (bool paired : {try_pairs_first, !try_pairs_first}) {
+        if (paired && !user_pair_count)
+            continue;
+        const auto files = paired ? PairedFiles() : store_->Snapshot();
+        const int index = interaction_sounds_.Select(files, interaction, esp_random());
+        if (index < 0)
+            continue;
+        if (!QueueFile(paired ? kUserPairIndexBase + index : index, files[index]))
+            return false;
+        interaction_sounds_.Remember(files[index].name);
+        ESP_LOGI(TAG, "Interaction=%s sound=%s source=%s", InteractionName(interaction),
+                 files[index].name, paired ? "paired" : "external_flash");
+        return true;
     }
-    if (!QueueFile(paired ? kUserPairIndexBase + index : index, files[index])) {
-        return false;
-    }
-    interaction_sounds_.Remember(files[index].name);
-    ESP_LOGI(TAG, "Interaction=%s sound=%s source=%s", InteractionName(interaction),
-             files[index].name, paired ? "user-pair" : "external-flash");
-    return true;
+    return false;
 }
 
-bool AudioPlayer::PlayAutonomousSound(bool include_ambient, uint32_t ambient_percent) {
-    if (IsOnboardingActive())
+bool AudioPlayer::PlayAutonomousSound(bool include_ambient, uint32_t ambient_percent,
+                                      bool respect_idle_silence, bool full_pool) {
+    if (Playing() || IsOnboardingActive())
+        return false;
+    // Yield the audio lane while the idle reminder or shutdown is pending.
+    if (respect_idle_silence && IdleSoundSuppressed())
         return false;
     if (!store_ || store_->IsWriting())
         return false;
     std::lock_guard<std::mutex> lock(reaction_mutex_);
-    // Three accepted showcases use the exact user pair, then Flash coverage
-    // gets a turn. Busy/rejected enqueues consume no preference.
-    if (user_pair_count && (autonomous_turn_ % 4 != 3 || store_->file_count() == 0)) {
-        const auto pairs = PairedFiles();
-        const int selected = paired_coverage_.Select(pairs, esp_random(), false);
+    // Every accepted showcase draws from ONE merged pool of user-pair clips and
+    // Flash entries, weighted by pool size. The old fixed 3-of-4 preference for
+    // user pairs made the 20-something-pair pack replay within two minutes even
+    // when the Flash library was much larger. Busy/rejected enqueues consume
+    // no turn and no coverage slot.
+    const auto files = store_->Snapshot();
+    const auto pairs = user_pair_count ? PairedFiles() : std::vector<AudioFileInfo>{};
+    const uint32_t random = esp_random();
+    if (full_pool) {
+        // Draw uniformly over all usable entries, regardless of sound type.
+        // Keep independent coverage for Flash and paired sources and only
+        // commit a turn after the playback queue accepts it.
+        size_t flash_count = 0, pair_count = 0;
+        for (const auto& file : files)
+            if (file.name[0] && file.size &&
+                (include_ambient ||
+                 ClassifySoundKind(file.name, file.category) != SoundKind::kAmbient))
+                ++flash_count;
+        for (const auto& pair : pairs)
+            if (pair.name[0] && pair.size)
+                ++pair_count;
+        if (!flash_count && !pair_count)
+            return false;
+        const bool flash = random % (flash_count + pair_count) < flash_count;
+        const uint32_t choice = esp_random();
+        if (!flash) {
+            const int index = paired_coverage_.Select(pairs, choice, false);
+            if (index < 0 || !QueueFile(kUserPairIndexBase + index, pairs[index]))
+                return false;
+            paired_coverage_.Remember(pairs, pairs[index].name, false);
+        } else {
+            const int index = sound_coverage_.Select(files, choice, include_ambient);
+            if (index < 0)
+                return false;
+            auto selected = files[index];
+            if (!selected.duration_ms) {
+                if (const auto* score = FindSoundScore(selected.name))
+                    selected.duration_ms = score->duration_ms;
+            }
+            if (ClassifySoundKind(selected.name, selected.category) == SoundKind::kAmbient)
+                selected.duration_ms =
+                    selected.duration_ms ? std::min<uint32_t>(selected.duration_ms, 12000) : 12000;
+            if (!QueueFile(index, selected))
+                return false;
+            sound_coverage_.Remember(files, selected.name, include_ambient);
+        }
+        ++autonomous_turn_;
+        return true;
+    }
+    const bool prefer_flash = files.empty() ? false
+                              : pairs.empty()
+                                  ? true
+                                  : (random % (files.size() + pairs.size())) >= pairs.size();
+    if (prefer_flash) {
+        // Animal sounds dominate; ambient still gets a fair turn when weighted.
+        const bool ambient_only =
+            include_ambient && ambient_percent > 0 && (random % 100U) < ambient_percent;
+        const bool animal_only = !include_ambient || (include_ambient && !ambient_only);
+        const int index = ambient_only  ? sound_coverage_.Select(files, random, true, true)
+                          : animal_only ? sound_coverage_.Select(files, random, false, false)
+                                        : sound_coverage_.Select(files, random, true, false);
+        if (index >= 0) {
+            auto selected = files[index];
+            if (!selected.duration_ms) {
+                if (const auto* score = FindSoundScore(selected.name))
+                    selected.duration_ms = score->duration_ms;
+            }
+            // Exhibition cadence: every dinosaur ambience gets a turn, as a
+            // 12 s scene. Manual/MCP playback plays the complete recording.
+            if (ClassifySoundKind(selected.name, selected.category) == SoundKind::kAmbient)
+                selected.duration_ms =
+                    selected.duration_ms ? std::min<uint32_t>(selected.duration_ms, 12000) : 12000;
+            if (QueueFile(index, selected)) {
+                sound_coverage_.Remember(files, selected.name, include_ambient, ambient_only);
+                ++autonomous_turn_;
+                return true;
+            }
+            return false;
+        }
+        // Flash pool empty for this filter (e.g. ambient-only with no ambient
+        // entries): fall through to the paired pack if one exists.
+        if (pairs.empty())
+            return false;
+    }
+    {
+        const int selected = paired_coverage_.Select(pairs, random, false);
         if (selected >= 0 && QueueFile(kUserPairIndexBase + selected, pairs[selected])) {
             paired_coverage_.Remember(pairs, pairs[selected].name, false);
             ++autonomous_turn_;
             return true;
         }
-        return false;
     }
-    const auto files = store_->Snapshot();
-    const uint32_t random = esp_random();
-    // Animal sounds should dominate the dinosaur's exhibition. Ambient still
-    // gets a fair turn, but only when the weighted draw selects it.
-    const bool ambient_only =
-        include_ambient && ambient_percent > 0 && (random % 100U) < ambient_percent;
-    const bool animal_only = !include_ambient || (include_ambient && !ambient_only);
-    const int index = ambient_only  ? sound_coverage_.Select(files, random, true, true)
-                      : animal_only ? sound_coverage_.Select(files, random, false, false)
-                                    : sound_coverage_.Select(files, random, true, false);
-    if (index < 0) {
-        if (!user_pair_count)
-            return false;
-        const auto pairs = PairedFiles();
-        const int fallback = paired_coverage_.Select(pairs, random, false);
-        if (fallback < 0 || !QueueFile(kUserPairIndexBase + fallback, pairs[fallback]))
-            return false;
-        paired_coverage_.Remember(pairs, pairs[fallback].name, false);
-        ++autonomous_turn_;
-        return true;
-    }
-    auto selected = files[index];
-    if (!selected.duration_ms) {
-        if (const auto* score = FindSoundScore(selected.name))
-            selected.duration_ms = score->duration_ms;
-    }
-    // Exhibition cadence: every dinosaur ambience gets a turn, as a 12 s scene.
-    // Manual/MCP playback continues to play the complete recording.
-    if (ClassifySoundKind(selected.name, selected.category) == SoundKind::kAmbient)
-        selected.duration_ms =
-            selected.duration_ms ? std::min<uint32_t>(selected.duration_ms, 12000) : 12000;
-    if (!QueueFile(index, selected))
-        return false;
-    sound_coverage_.Remember(files, files[index].name, include_ambient, ambient_only);
-    ++autonomous_turn_;
-    return true;
+    return false;
 }
 
 MotionData AudioPlayer::GetMotionData() const {
@@ -294,12 +348,12 @@ bool AudioPlayer::LocalCommandEchoRisk() {
            !Application::GetInstance().GetAudioService().IsPlaybackIdle();
 }
 
-void AudioPlayer::FeedTtsLevel(float level, float attack) {
+void AudioPlayer::FeedTtsLevel(float level, float attack, bool at_write_start) {
     if (is_playing_.load()) {
         int64_t expected = 0;
+        const int64_t elapsed_us = at_write_start ? 0 : local_packet_ms_.load() * 1000LL;
         local_pcm_start_us_.compare_exchange_strong(
-            expected,
-            std::max<int64_t>(1, esp_timer_get_time() - local_packet_ms_.load() * 1000LL));
+            expected, std::max<int64_t>(1, esp_timer_get_time() - elapsed_us));
     }
     tts_level_.store(level);
     tts_attack_.store(attack);
@@ -319,15 +373,26 @@ MotionData AudioPlayer::GetTtsMotionData() const {
     return data;
 }
 
-void AudioPlayer::TaskEntry(void* arg) { static_cast<AudioPlayer*>(arg)->Task(); }
-
-void AudioPlayer::Task() {
+void AudioPlayer::TaskEntry(void* arg) {
+    auto* player = static_cast<AudioPlayer*>(arg);
 #if CONFIG_WZH_OFFLINE_AUDIO_PSRAM_EXPERIMENT
-    if (read_buffer_ == nullptr) {
-        InternalStackTask();
+    if (player->read_buffer_ == nullptr) {
+        player->InternalStackTask();
         return;
     }
 #endif
+    player->Task();
+}
+
+#if CONFIG_WZH_OFFLINE_AUDIO_PSRAM_EXPERIMENT
+void AudioPlayer::InternalStackTask() {
+    uint8_t buffer[kReadChunk];
+    read_buffer_ = buffer;
+    Task();
+}
+#endif
+
+void AudioPlayer::Task() {
     PlayRequest request = {};
     while (true) {
         if (xQueueReceive(play_queue_, &request, portMAX_DELAY) == pdTRUE) {
@@ -341,21 +406,13 @@ void AudioPlayer::Task() {
             std::lock_guard<std::mutex> lock(playback_mutex_);
             worker_active_.store(false);
             if (request.generation == playback_generation_.load()) {
-                decoder_generation_.reset();
                 playback_pending_ = false;
                 is_playing_.store(false);
+                active_decoder_generation_.reset();
             }
         }
     }
 }
-
-#if CONFIG_WZH_OFFLINE_AUDIO_PSRAM_EXPERIMENT
-void AudioPlayer::InternalStackTask() {
-    uint8_t buffer[kReadChunk];
-    read_buffer_ = buffer;
-    Task();
-}
-#endif
 
 bool AudioPlayer::PlayFile(const PlayRequest& request) {
     const auto generation = request.generation;
@@ -365,16 +422,21 @@ bool AudioPlayer::PlayFile(const PlayRequest& request) {
         return false;
     }
     auto& app = Application::GetInstance();
+    const auto decoder_generation = app.GetAudioService().GetPlaybackGeneration();
+    // QueueFile briefly holds the same gate. Wait on the producer task, then
+    // reject the request if a prompt replaced its decoder session meanwhile.
+    std::unique_lock<std::mutex> reservation(PromptAudioGate());
     const auto state = app.GetDeviceState();
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-        state == kDeviceStateSpeaking || !app.GetAudioService().IsPlaybackIdle()) {
+        state == kDeviceStateSpeaking ||
+        decoder_generation != app.GetAudioService().GetPlaybackGeneration() ||
+        !app.GetAudioService().IsPlaybackIdle()) {
         return false;
     }
     const auto* score = pair && pair->score ? pair->score : FindSoundScore(file.name);
     const uint32_t duration_ms = file.duration_ms ? file.duration_ms
                                  : score          ? score->duration_ms
                                                   : 0;
-    uint32_t decoder_generation = 0;
     {
         // Stop may have run after the initial idle check. Publish metadata and
         // reserve the decoder session atomically with respect to StopPlayback.
@@ -392,9 +454,9 @@ bool AudioPlayer::PlayFile(const PlayRequest& request) {
         motion_level_.store(0.0f);
         motion_attack_.store(0.0f);
         is_playing_.store(true);
-        decoder_generation = app.GetAudioService().GetPlaybackGeneration();
-        decoder_generation_ = decoder_generation;
+        active_decoder_generation_ = decoder_generation;
     }
+    reservation.unlock();
 
     // OggDemuxer 只拆出 Opus 包；真正的解码和 I2S 输出仍由 AudioService 完成。
     bool ok = true;
@@ -510,6 +572,7 @@ bool AudioPlayer::PlayFile(const PlayRequest& request) {
     // the last PCM buffer has actually drained. Never reset a newer generation.
     const int64_t drain_deadline = esp_timer_get_time() + 10000000;
     while (playback_generation_.load() == generation && !store_->IsWriting() &&
+           app.GetAudioService().GetPlaybackGeneration() == decoder_generation &&
            !app.GetAudioService().IsPlaybackIdle() && esp_timer_get_time() < drain_deadline) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -518,8 +581,6 @@ bool AudioPlayer::PlayFile(const PlayRequest& request) {
         motion_level_.store(0.0f);
         motion_attack_.store(0.0f);
     }
-    demuxer.OnOpusPacket({});
-    demuxer.OnDemuxerFinished({});
     return ok && playback_generation_.load() == generation && !store_->IsWriting();
 }
 

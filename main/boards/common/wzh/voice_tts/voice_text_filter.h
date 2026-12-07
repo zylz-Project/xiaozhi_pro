@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace voice_tts {
 // The upstream protocol has no documented song-end event. Recognize only
@@ -35,15 +36,15 @@ inline bool IsMusicStart(const std::string& text) {
 }
 // XiaoZhi can send a tool-status caption as a TTS sentence, for example
 // "% search_music...". Only suppress this narrowly defined status form.
-inline bool IsToolStatus(const std::string& text) {
+inline bool IsToolStatus(std::string_view text) {
     const auto begin = text.find_first_not_of(" \t\r\n");
-    if (begin == std::string::npos || text[begin] != '%')
+    if (begin == std::string_view::npos || text[begin] != '%')
         return false;
     auto pos = begin + 1;
     if (pos == text.size() || (text[pos] != ' ' && text[pos] != '\t'))
         return false;
     pos = text.find_first_not_of(" \t", pos);
-    if (pos == std::string::npos)
+    if (pos == std::string_view::npos)
         return false;
     const auto name_start = pos;
     while (pos < text.size()) {
@@ -59,6 +60,6 @@ inline bool IsToolStatus(const std::string& text) {
     }
     if (pos == name_start || text.compare(pos, 3, "...") != 0)
         return false;
-    return text.find_first_not_of(" \t\r\n", pos + 3) == std::string::npos;
+    return text.find_first_not_of(" \t\r\n", pos + 3) == std::string_view::npos;
 }
 }  // namespace voice_tts

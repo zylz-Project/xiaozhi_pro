@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
-#include <sstream>
+#include <string_view>
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -35,16 +36,6 @@ static constexpr bool kUseMultiNetWakeWord = false;
 static constexpr bool kUseLocalCommands = true;
 #else
 static constexpr bool kUseLocalCommands = false;
-#endif
-
-// WZH's product names are MultiNet commands. Do not initialize an older
-// WakeNet model whose baked-in name would still respond to a retired phrase.
-#if (CONFIG_BOARD_TYPE_WZH_CRAWLPANDA || CONFIG_BOARD_TYPE_WZH_DINOSAUR || \
-     CONFIG_BOARD_TYPE_WZH_TAILREDPANDA) &&                                \
-    CONFIG_USE_AFE_WAKE_WORD && CONFIG_WZH_OFFLINE_COMMANDS
-static constexpr bool kUseProductMultiNet = true;
-#else
-static constexpr bool kUseProductMultiNet = false;
 #endif
 
 AfeAudioEngine::AfeAudioEngine() { event_group_ = xEventGroupCreate(); }
@@ -129,15 +120,8 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         input_format.push_back('R');
     }
 
-#if CONFIG_SR_VADN_WEBRTC
-    // Resource partitions can outlive the application. Do not let a VADNet
-    // model left by an older image override the configured lightweight VAD.
-    char* vad_model_name = nullptr;
-    ESP_LOGI(TAG, "Configured VAD: WebRTC");
-#else
     char* vad_model_name =
         models_ == nullptr ? nullptr : esp_srmodel_filter(models_, ESP_VADN_PREFIX, nullptr);
-#endif
 #if CONFIG_VOICE_BARGE_IN_VADNET_EXPERIMENT
     vadnet_ready_ = vad_model_name != nullptr;
     if (!vadnet_ready_) {
@@ -172,24 +156,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->vad_delay_ms = 128;
 #endif
     afe_config->ns_init = false;
-#if CONFIG_SR_NSN_WEBRTC && !CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND
-    if (kUseProductMultiNet && kUseAfeForVoiceProcessing) {
-        // Selecting the model in Kconfig alone does not enable AFE noise
-        // suppression. Do not inherit a stale NSNet model from older assets.
-        afe_config->ns_model_name = nullptr;
-        afe_config->afe_ns_mode = AFE_NS_MODE_WEBRTC;
-        afe_config->ns_init = true;
-    }
-#endif
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
 #if CONFIG_USE_VOICE_BARGE_IN
     afe_config->vad_mode = VAD_MODE_2;
 #endif
     afe_config->vad_min_noise_ms = 100;
-    // afe_config_init may infer a model from the assets, so assigning nullptr
-    // is necessary as well: it selects WebRTC even with older VADNet assets.
-    afe_config->vad_model_name = vad_model_name;
+    if (vad_model_name != nullptr) {
+        afe_config->vad_model_name = vad_model_name;
+    }
 #if CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND
     // Keep the AFE's wake pipeline lightweight. Uplink VAD is run again after
     // the explicit NSNet2 stage, never inherited from this pre-NSNet result.
@@ -207,20 +182,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     if (afe_iface_ != nullptr) {
         afe_data_ = afe_iface_->create_from_config(afe_config);
-#if CONFIG_SR_NSN_WEBRTC && !CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND
-        if (afe_data_ == nullptr && afe_config->ns_init && kUseProductMultiNet) {
-            ESP_LOGE(TAG, "WebRTC noise suppression unavailable; retrying audio without it");
-            afe_config->ns_init = false;
-            afe_data_ = afe_iface_->create_from_config(afe_config);
-        }
-#endif
     }
-#if CONFIG_SR_NSN_WEBRTC && !CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND
-    if (kUseProductMultiNet) {
-        ESP_LOGI(TAG, "WebRTC noise suppression: %s",
-                 afe_data_ != nullptr && afe_config->ns_init ? "enabled" : "unavailable");
-    }
-#endif
     afe_config_free(afe_config);
 
     if (afe_iface_ == nullptr || afe_data_ == nullptr) {
@@ -298,34 +260,32 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
     ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
-    const auto internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    const auto dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
-    ESP_LOGI(TAG, "After AFE: internal=%u largest=%u dma=%u dma_largest=%u",
-             static_cast<unsigned>(heap_caps_get_free_size(internal_caps)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(internal_caps)),
-             static_cast<unsigned>(heap_caps_get_free_size(dma_caps)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(dma_caps)));
     return true;
 }
 
 bool AfeAudioEngine::InitializeWakeWordDetectors(char* wakenet_model_name,
                                                  char* multinet_model_name) {
+    constexpr bool local_commands_only = kUseLocalCommands && !kUseWakeNet && !kUseMultiNetWakeWord;
     // Select the primary detector from Kconfig, rather than whichever model is
     // found first. Local MultiNet commands may coexist with WakeNet assets.
-    if (kUseWakeNet && !kUseProductMultiNet) {
+    if (kUseWakeNet) {
         if (wakenet_model_name == nullptr) {
             ESP_LOGE(TAG, "Configured WakeNet model is missing from assets");
             return false;
         }
-        auto words = esp_srmodel_get_wake_words(models_, wakenet_model_name);
-        if (words != nullptr) {
-            std::stringstream stream(words);
-            std::string word;
-            while (std::getline(stream, word, ';')) {
-                if (!word.empty()) {
-                    wake_words_.push_back(word);
-                }
-            }
+        // ESP-SR allocates this metadata string. Split it directly so a
+        // delimiter scan does not link the iostream and locale machinery.
+        const std::unique_ptr<char, decltype(&std::free)> words(
+            esp_srmodel_get_wake_words(models_, wakenet_model_name), &std::free);
+        std::string_view remaining = words ? words.get() : "";
+        while (!remaining.empty()) {
+            const auto separator = remaining.find(';');
+            const auto word = remaining.substr(0, separator);
+            if (!word.empty())
+                wake_words_.emplace_back(word);
+            if (separator == std::string_view::npos)
+                break;
+            remaining.remove_prefix(separator + 1);
         }
         if (wake_words_.empty()) {
             ESP_LOGE(TAG, "WakeNet model has no wake words");
@@ -337,38 +297,42 @@ bool AfeAudioEngine::InitializeWakeWordDetectors(char* wakenet_model_name,
             ESP_LOGW(TAG, "Wake-word audio upload disabled: PSRAM cache allocation failed");
         }
 #endif
-    } else if (kUseMultiNetWakeWord || kUseProductMultiNet) {
+    } else if (kUseMultiNetWakeWord || kUseLocalCommands) {
         wake_detector_ = WakeDetector::kMultiNet;
     }
 
-    if (kUseMultiNetWakeWord || (kUseWakeNet && kUseLocalCommands)) {
+    if (kUseMultiNetWakeWord || kUseLocalCommands) {
         if (multinet_model_name == nullptr) {
             ESP_LOGE(TAG, "Configured MultiNet model is missing from assets");
 #if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-            if (wake_detector_ == WakeDetector::kWakeNet) {
+            if (kUseWakeNet) {
                 ESP_LOGW(TAG, "MultiNet keywords unavailable; keep WakeNet and conversation");
                 return true;
             }
 #endif
+            if (local_commands_only) {
+                wake_detector_ = WakeDetector::kNone;
+                return true;
+            }
             return false;
         }
         custom_wake_word_ = std::make_unique<CustomWakeWord>();
         custom_wake_word_->OnWakeWordDetected(
             [this](const std::string& wake_word) { HandleDetectedWakeWord(wake_word); });
-        if (!custom_wake_word_->Initialize(codec_, models_, kUseWakeNet)) {
+        if (!custom_wake_word_->Initialize(codec_, models_, !kUseMultiNetWakeWord)) {
             ESP_LOGE(TAG, "Failed to initialize MultiNet commands");
             custom_wake_word_.reset();
 #if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-            if (wake_detector_ == WakeDetector::kWakeNet) {
+            if (kUseWakeNet) {
                 ESP_LOGW(TAG, "MultiNet keywords unavailable; keep WakeNet and conversation");
                 return true;
             }
 #endif
             wake_detector_ = WakeDetector::kNone;
-            return false;
+            return local_commands_only;
         }
         ESP_LOGI(TAG, "MultiNet mode: %s",
-                 kUseWakeNet ? "local commands only" : "custom wake word");
+                 kUseMultiNetWakeWord ? "custom wake word" : "local commands only");
     }
     return true;
 }
@@ -496,10 +460,18 @@ void AfeAudioEngine::UpdateAecState() {
     afe_control_dirty_ = true;
 }
 
+bool AfeAudioEngine::IsLocalCommandCapture() const {
+#if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
+    return custom_wake_word_ != nullptr && IsVoiceProcessingEnabled();
+#else
+    return false;
+#endif
+}
+
 void AfeAudioEngine::ApplyAfeControls() {
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if (wake_detector_ == WakeDetector::kWakeNet) {
-        if (bits & kWakeWordEnabled) {
+        if ((bits & kWakeWordEnabled) && !IsLocalCommandCapture()) {
             afe_iface_->enable_wakenet(afe_data_);
         } else {
             afe_iface_->disable_wakenet(afe_data_);
@@ -555,19 +527,7 @@ void AfeAudioEngine::ProcessingTask() {
             continue;
         }
 
-        const EventBits_t bits = xEventGroupGetBits(event_group_);
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-        if (phrase_interruption_.load() && kUseAfeForVoiceProcessing &&
-            (bits & kVoiceProcessingEnabled)) {
-            // Publish near-end PCM before the optional phrase scan, which
-            // can finish recognition in this same AFE frame.
-            HandleVoiceResult(result, generation);
-            if (generation == control_generation_.load() && phrase_interruption_.load() &&
-                (xEventGroupGetBits(event_group_) & kWakeWordEnabled))
-                HandleWakeWordResult(result);
-            continue;
-        }
-#endif
+        EventBits_t bits = xEventGroupGetBits(event_group_);
         if (bits & kWakeWordEnabled) {
             HandleWakeWordResult(result);
         }
@@ -578,22 +538,38 @@ void AfeAudioEngine::ProcessingTask() {
 }
 
 void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-    if (phrase_interruption_.load() && custom_wake_word_ != nullptr) {
-        custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t), true);
+    using CommandMode = CustomWakeWord::CommandMode;
+    const bool has_pcm = result->data != nullptr && result->data_size > 0 &&
+                         result->data_size % sizeof(int16_t) == 0;
+    const size_t samples = has_pcm ? result->data_size / sizeof(int16_t) : 0;
+    const bool local_command_capture = IsLocalCommandCapture();
+    if (kUseLocalCommands && !kUseMultiNetWakeWord && wake_detector_ == WakeDetector::kMultiNet) {
+        if (has_pcm && (local_command_capture || !IsVoiceProcessingEnabled())) {
+            custom_wake_word_->FeedMono(
+                result->data, samples,
+                local_command_capture ? CommandMode::kInterruption : CommandMode::kStandby,
+                result->vad_state == VAD_SILENCE);
+        }
         return;
     }
-#endif
-    if (wake_detector_ == WakeDetector::kMultiNet) {
-        custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t));
+    if (wake_detector_ == WakeDetector::kMultiNet || local_command_capture) {
+        // While capturing a conversation, WakeNet must not interrupt a partial
+        // MultiNet command. Also handle a WakeNet result already queued by AFE.
+        if (has_pcm) {
+            custom_wake_word_->FeedMono(
+                result->data, samples,
+                local_command_capture ? CommandMode::kInterruption : CommandMode::kAll);
+        }
         return;
     }
 
 #if CONFIG_SEND_WAKE_WORD_DATA
-    wake_word_audio_cache_.Store(result->data, result->data_size / sizeof(int16_t));
+    if (has_pcm) {
+        wake_word_audio_cache_.Store(result->data, samples);
+    }
 #endif
     if (result->wakeup_state != WAKENET_DETECTED) {
-        if (custom_wake_word_ != nullptr) {
+        if (custom_wake_word_ != nullptr && has_pcm) {
 #if CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND || CONFIG_VOICE_BARGE_IN_VADNET_EXPERIMENT
             // The secondary recognizer serves offline commands. Running it
             // alongside full-duplex neural capture exhausted the S3 fetch task.
@@ -609,23 +585,26 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
                 local_commands_suspended_ = false;
             }
 #endif
-            custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t));
+            // A short reply-only keyword can be a prefix of the formal WakeNet phrase.
+            custom_wake_word_->FeedMono(
+                result->data, samples, CommandMode::kStandby,
+                kUseAfeForVoiceProcessing && result->vad_state == VAD_SILENCE);
         }
         return;
     }
 
-    int model_index = result->wakenet_model_index - 1;
-    if (model_index < 0 || model_index >= static_cast<int>(wake_words_.size())) {
-        ESP_LOGE(TAG, "Invalid WakeNet model index: %d", result->wakenet_model_index);
+    const int word_index = result->wake_word_index;
+    if (word_index < 1 || word_index > static_cast<int>(wake_words_.size())) {
+        ESP_LOGE(TAG, "Invalid WakeNet word index: %d", word_index);
         return;
     }
 
-    // A WakeNet event wins over a local command in the same frame. Clear any
+    // In standby WakeNet wins over a local command in the same frame. Clear any
     // partial MultiNet phrase before the application re-arms detection.
     if (custom_wake_word_ != nullptr) {
         custom_wake_word_->Stop();
     }
-    HandleDetectedWakeWord(wake_words_[model_index]);
+    HandleDetectedWakeWord(wake_words_[word_index - 1]);
 }
 
 void AfeAudioEngine::HandleDetectedWakeWord(const std::string& wake_word) {
@@ -646,7 +625,7 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result, uint32_
     }
     if (output_reset_pending_.exchange(false)) {
         output_buffer_.clear();
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
+#if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
         output_vad_samples_ = 0;
 #endif
 #if CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND || CONFIG_VOICE_BARGE_IN_VADNET_EXPERIMENT
@@ -702,29 +681,32 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result, uint32_
                     result->vad_state == VAD_SPEECH, generation);
     return;
 #endif
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-    // Publish VAD for the PCM being emitted. The final AFE fragment can be
-    // unvoiced even when most of the assembled 60 ms frame contained speech.
+#if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
     if (!output_callback_ || frame_samples_ <= 0)
         return;
     const auto* pcm = result->data;
-    size_t remaining = result->data_size / sizeof(int16_t);
+    size_t samples = result->data_size / sizeof(int16_t);
     const size_t frame = static_cast<size_t>(frame_samples_);
-    while (remaining > 0 && generation == control_generation_.load() &&
-           !output_reset_pending_.load()) {
-        const size_t count = std::min(remaining, frame - output_buffer_.size());
+    const bool speech = result->vad_state == VAD_SPEECH;
+    while (samples > 0) {
+        if (generation != control_generation_.load() || output_reset_pending_.load())
+            return;
+        const size_t count = std::min(samples, frame - output_buffer_.size());
         output_buffer_.insert(output_buffer_.end(), pcm, pcm + count);
-        if (result->vad_state == VAD_SPEECH)
+        if (speech)
             output_vad_samples_ += count;
-        remaining -= count;
         pcm += count;
+        samples -= count;
         if (output_buffer_.size() == frame) {
+            // The VAD bit must describe the PCM handed to the interruption
+            // guard. The last short AFE chunk may already be after a keyword.
             if (vad_state_change_callback_)
-                vad_state_change_callback_(output_vad_samples_ >= (frame + 1) / 2);
-            output_callback_(std::move(output_buffer_));
+                vad_state_change_callback_(output_vad_samples_ * 2 >= frame);
+            output_vad_samples_ = 0;
+            if (generation == control_generation_.load() && !output_reset_pending_.load())
+                output_callback_(std::move(output_buffer_));
             output_buffer_.clear();
             output_buffer_.reserve(frame);
-            output_vad_samples_ = 0;
         }
     }
 #else

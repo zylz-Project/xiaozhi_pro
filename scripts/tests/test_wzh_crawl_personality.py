@@ -18,6 +18,8 @@ class WzhCrawlPersonalityTest(unittest.TestCase):
     for(int id=0;id<C_COUNT+BODY_COUNT+int(std::size(kInteractionClips));++id){
         // Explicit single-joint commands have separate isolation/pose tests.
         if(id>=C_COUNT&&id<C_COUNT+BODY_COUNT)continue;
+        // Short audio cues have their own supporting-paw and timing checks.
+        if(id>=SHORT_PAW_LOOK&&id<C_COUNT)continue;
         const bool head_only=false;
         const bool interaction=id>=C_COUNT+BODY_COUNT;
         for(bool held:{false,true}){
@@ -82,6 +84,40 @@ class WzhCrawlPersonalityTest(unittest.TestCase):
     assert(pose.head-90>pose.right_arm-90+8);
 ''')
 
+    def test_short_audio_cues_show_authored_paw_and_head_movement_and_settle_quickly(self):
+        self.run_player(r'''
+    for(int id=SHORT_PAW_LOOK;id<C_COUNT;++id){
+        clock_ms=10000;PandaController controller;controller.StartClip(id,clock_ms);
+        std::array<float,3> expected_low={90,90,90},expected_high=expected_low;
+        for(unsigned frame=0;frame<controller.clip_->count;++frame){
+            const auto pose=Values(TargetPose(*controller.clip_,frame,false));
+            for(unsigned axis=0;axis<3;++axis){
+                expected_low[axis]=std::min(expected_low[axis],pose[axis]);
+                expected_high[axis]=std::max(expected_high[axis],pose[axis]);
+            }
+        }
+        auto low=std::array<float,3>{90,90,90},high=low;
+        float onset=0;unsigned elapsed=0;
+        do{
+            controller.UpdatePlayer(clock_ms);controller.OutputPose(controller.pose_);
+            const auto actual=Values(controller.last_output_pose_);
+            for(unsigned axis=0;axis<3;++axis){
+                low[axis]=std::min(low[axis],actual[axis]);
+                high[axis]=std::max(high[axis],actual[axis]);
+                if(elapsed<=300)onset=std::max(onset,std::abs(actual[axis]-90));
+            }
+            elapsed+=20;clock_ms+=20;
+            assert(elapsed<=2600);
+        }while(controller.clip_active_);
+        assert(onset>=8);
+        assert(std::max(high[1]-low[1],high[2]-low[2])>=22);
+        for(unsigned axis=0;axis<3;++axis){
+            assert(high[axis]-low[axis]>=(expected_high[axis]-expected_low[axis])*0.9f);
+            assert(std::abs(Values(controller.last_output_pose_)[axis]-90)<3);
+        }
+    }
+''')
+
     def test_explicit_left_right_paw_commands_preserve_requested_side(self):
         self.run_player(r'''
     for(int body:{BODY_LOOK_LEFT,BODY_LOOK_RIGHT,BODY_WAVE_LEFT,BODY_WAVE_RIGHT}){
@@ -93,7 +129,7 @@ class WzhCrawlPersonalityTest(unittest.TestCase):
     }
 ''')
 
-    def test_phase_continuity_and_instance_voice_follow_with_stale_state_reset(self):
+    def test_phase_continuity_and_instance_voice_follow_across_delayed_ticks(self):
         header = ROOT/'main/boards/wzh_crawlPanda/panda_motion_style.h'
         output.WzhMotionOutputTest().run_cpp('#include "'+str(header)+'"\n'+r'''
 #include <cassert>
@@ -116,19 +152,22 @@ int main(){
     VoiceGesture voice;
     for(unsigned t=0;t<1000;t+=20){auto p=voice.Update(true,0,0,t);assert(p.head==0&&p.left==0&&p.right==0);}
     voice.Update(false,0,0,1000);
-    std::array<float,3> low{},high{};
+    std::array<float,3> low{},high{},previous_pose{};
     for(unsigned t=0;t<15000;t+=20){
         auto p=voice.Update(true,.4f,t%600<60?.6f:0,2000+t);
         const std::array<float,3> values={p.head,p.left,p.right};
+        previous_pose=values;
         for(unsigned axis=0;axis<3;++axis){
             assert(std::isfinite(values[axis])&&std::abs(values[axis])<90);
             low[axis]=std::min(low[axis],values[axis]);high[axis]=std::max(high[axis],values[axis]);
         }
     }
     assert(high[0]-low[0]>60&&high[1]-low[1]>30&&high[2]-low[2]>30);
-    // Maintenance/stop gaps may bypass the voice updater. No old accent survives.
+    // A delayed tick continues smoothly from the last commanded offset.
     auto fresh=voice.Update(true,.4f,.6f,20000);
-    assert(std::abs(fresh.head)<3&&std::abs(fresh.left)<3&&std::abs(fresh.right)<3);
+    assert(std::abs(fresh.head-previous_pose[0])<=5.61f);
+    assert(std::abs(fresh.left-previous_pose[1])<=5.61f);
+    assert(std::abs(fresh.right-previous_pose[2])<=5.61f);
     auto end=voice.Update(false,0,0,20020);assert(end.head==0&&end.left==0&&end.right==0);
     VoiceGesture independent;auto still=independent.Update(true,0,0,UINT32_MAX-100);
     assert(still.head==0&&still.left==0&&still.right==0);

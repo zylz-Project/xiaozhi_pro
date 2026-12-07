@@ -22,81 +22,75 @@ class BleParityTests(unittest.TestCase):
                             str(path / 'test.cc'), '-o', str(path / 'test')], check=True)
             subprocess.run([str(path / 'test')], check=True, timeout=10)
 
-    def test_touch_is_bounded_and_never_replayed_after_stop_or_during_speech(self):
-        source = (ROOT / 'main/application.cc').read_text()
-        methods = '\n'.join(queue_function(source, 'void Application::' + name + '(')
-                            for name in ['QueueTouchConversationInput', 'SendPendingTouchConversationInput'])
+    def test_factory_discovery_keeps_the_existing_mini_program_name(self):
+        source = (ROOT / 'main/boards/common/wzh/wzh_ble_service.cc').read_text()
+        method = queue_function(source, 'void BleService::StartAdvertising(')
         self.run_cpp(r'''
 #include <atomic>
 #include <cassert>
-#include <mutex>
-#include <vector>
-#include "wzh_conversation_touch.h"
-int64_t now=10000000;
-int64_t esp_timer_get_time(){ return now; }
-enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking };
-struct Audio { bool voice=false, idle=true;
- bool IsVoiceDetected(){return voice;} bool IsPlaybackIdle(){return idle;} };
-struct Protocol { bool opened=true; std::vector<std::string> messages;
- bool IsAudioChannelOpened(){return opened;}
- void SendListenText(const std::string& text){messages.push_back(text);} };
-struct Board { static Board& GetInstance(){static Board b;return b;}
- bool IsAudioMaintenanceActive(){return false;} };
-struct Application {
- std::atomic<uint32_t> interaction_generation_{1},protocol_generation_{1};
- std::atomic<bool> interaction_stopped_{false},voice_enrollment_active_{false},
-   external_voice_preview_active_{false},tts_start_pending_{false},
-   barge_in_reconnecting_{false},voice_enrollment_reconnecting_{false};
- std::atomic<int64_t> last_listening_voice_edge_us_{0};
- bool pending_listening_start_=false,network_connected_=true;
- int64_t next_touch_input_us_=0;
- DeviceState state=kDeviceStateListening;
- DeviceState GetDeviceState(){return state;}
- struct TouchConversationInput{std::string text;uint32_t interaction_generation=0,
-   protocol_generation=0;int64_t received_us=0;};
- std::mutex touch_input_mutex_; TouchConversationInput pending_touch_input_;
- Audio audio_service_; Protocol transport; Protocol* protocol_=&transport;
- void QueueTouchConversationInput(std::string);
- void SendPendingTouchConversationInput();
+#include <cstdint>
+#include <string>
+#include <string_view>
+#define CONFIG_WZH_FACTORY_BLE 1
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+constexpr int BLE_HS_FOREVER = -1, BLE_HS_EALREADY = 2;
+constexpr int BLE_HS_ADV_F_DISC_GEN = 1, BLE_HS_ADV_F_BREDR_UNSUP = 2, BLE_HS_ADV_TX_PWR_LVL_AUTO = 0;
+constexpr int BLE_GAP_CONN_MODE_UND = 0, BLE_GAP_DISC_MODE_GEN = 0;
+struct ble_hs_adv_fields {
+    int flags, name_len, name_is_complete, tx_pwr_lvl_is_present, tx_pwr_lvl;
+    const uint8_t* name;
+    const int* uuids128;
+    int num_uuids128, uuids128_is_complete;
 };
-''' + methods + r'''
-int main(){
- using namespace wzh;
- const std::array<std::string_view,4> pads{"头","背","肚子","尾巴"};
- assert(ConversationTouchText({TouchResponse::kNone,8},pads).empty());
- PetBehavior dino(true);
- dino.Touch(4, 100); assert(dino.PollTouch(100) == TouchResponse::kNone);
- dino.Touch(0, 200); dino.Touch(8, 390);
- const auto forward = dino.PollTouchEvent(390);
- assert(forward.response == TouchResponse::kStrokeForward);
- assert(ConversationTouchText(forward, pads).find("顺摸") != std::string::npos);
- dino.Touch(0, 410); dino.Touch(8, 500); dino.Touch(12, 530);
- assert(dino.PollTouch(530) == TouchResponse::kStrokeReverse);
- dino.Touch(0, 540); dino.Touch(4, 600); dino.Touch(0, 650);
- assert(dino.PollTouch(881) == TouchResponse::kAffection);
- dino.Touch(0xff, 900); dino.Touch(8, 910);
- assert(dino.PollTouch(2000) == TouchResponse::kNone);
- dino.Touch(0, 2100); dino.Touch(1, 2200, false);
- assert(dino.PollTouch(2200) == TouchResponse::kNone);
- assert(ConversationTouchText({TouchResponse::kAffection,16},pads).empty());
- const auto phrase=ConversationTouchText({TouchResponse::kPlayful,9},pads);
- assert(phrase.find("头、尾巴")!=std::string::npos);
- Application app; auto& messages=app.transport.messages;
- app.QueueTouchConversationInput("first"); app.QueueTouchConversationInput(phrase);
- app.SendPendingTouchConversationInput(); assert(messages.empty());
- now+=400000; app.audio_service_.voice=true;
- app.SendPendingTouchConversationInput(); assert(messages.empty());
- app.audio_service_.voice=false; app.last_listening_voice_edge_us_.store(now);
- now+=1200000; app.SendPendingTouchConversationInput();
- assert(messages.size()==1 && messages[0]==phrase);
- app.QueueTouchConversationInput("too early"); now+=1000000;
- app.SendPendingTouchConversationInput(); assert(messages.size()==1);
- ++app.interaction_generation_; now+=4000000;
- app.SendPendingTouchConversationInput(); assert(messages.size()==1);
- app.QueueTouchConversationInput("old protocol"); ++app.protocol_generation_; now+=400000;
- app.SendPendingTouchConversationInput(); assert(messages.size()==1);
- app.QueueTouchConversationInput("expired"); now+=7000000;
- app.SendPendingTouchConversationInput(); assert(messages.size()==1);
+struct ble_gap_adv_params { int conn_mode, disc_mode; };
+std::string primary_name;
+bool factory_uuid = false;
+int duration = 0, result = 0;
+const int& FactoryBleUuid() { static const int uuid = 1; return uuid; }
+int ble_gap_adv_rsp_set_fields(const ble_hs_adv_fields* f) {
+    factory_uuid = f->num_uuids128 == 1 && f->uuids128 == &FactoryBleUuid();
+    return 0;
+}
+int ble_gap_adv_set_fields(const ble_hs_adv_fields* f) {
+    primary_name.assign(reinterpret_cast<const char*>(f->name), f->name_len);
+    assert(f->name_is_complete);
+    return 0;
+}
+int ble_gap_adv_start(int, void*, int timeout, ble_gap_adv_params*, void(*)(void*), void*) {
+    duration = timeout;
+    return result;
+}
+struct BleService {
+    std::atomic<bool> started_{true};
+    std::atomic<unsigned> conn_handle_{0xffff};
+    std::string adv_name_ = "RedPanda-1234";
+    std::string_view factory_adv_name_ = "WZH2-r-012345671234";
+    bool factory_adv_next_ = false;
+    int own_addr_type_ = 0;
+    static void GapEvent(void*) {}
+    void StartAdvertising();
+};
+''' + method + r'''
+int main() {
+    BleService ble;
+    ble.StartAdvertising();
+    assert(primary_name == "RedPanda-1234" && duration == 1500 && !factory_uuid);
+    result = BLE_HS_EALREADY;
+    ble.StartAdvertising();
+    assert(ble.factory_adv_next_);
+    result = 0;
+    ble.StartAdvertising();
+    assert(primary_name == "WZH2-r-012345671234" && duration == 1500 && factory_uuid);
+    ble.conn_handle_ = 1;
+    ble.StartAdvertising();
+    assert(primary_name == "WZH2-r-012345671234" && !ble.factory_adv_next_);
+    ble.conn_handle_ = 0xffff;
+    ble.StartAdvertising();
+    assert(primary_name == "RedPanda-1234" && !factory_uuid);
+    ble.factory_adv_name_ = {};
+    ble.StartAdvertising();
+    assert(primary_name == "RedPanda-1234" && duration == BLE_HS_FOREVER);
 }
 ''')
 
@@ -140,34 +134,6 @@ d.client = {request: async (op, data) => {
 '''
         subprocess.run(['node', '-e', code, str(ROOT / 'wzh-miniprogram/pages/device/device.js')],
                        check=True, timeout=10)
-
-    def test_idle_power_rearms_on_activity_and_maintenance_across_tick_wrap(self):
-        self.run_cpp(r'''
-#include <cassert>
-#include "wzh_idle_power.h"
-int main() {
-    wzh::IdlePower power;
-    uint32_t start = UINT32_MAX - 100;
-    power.Observe(start, 1, true);
-    assert(!power.ReminderDue(start + 299999));
-    assert(power.ReminderDue(start + 300000));
-    power.ReminderQueued();
-    assert(!power.ReminderDue(start + 300001));
-    assert(!power.ShutdownDue(start + 449999));
-    assert(power.ShutdownDue(start + 450000));
-    start += 450000;
-    power.Observe(start, 3, true);
-    assert(!power.ShutdownDue(start));
-    power.Observe(start + 300000, 3, false);
-    assert(!power.ReminderDue(start + 910000));
-    assert(!power.ShutdownDue(start + 910000));
-    start += 910000;
-    power.Observe(start, 3, true);
-    assert(power.ReminderDue(start + 359999));
-    assert(!power.ReminderDue(start + 360000));
-    assert(power.ShutdownDue(start + 450000));
-}
-''')
 
     def test_candidate_wifi_never_overwrites_working_password_before_dhcp(self):
         source = (ROOT / 'project_components/esp-wifi-connect/wifi_manager.cc').read_text()

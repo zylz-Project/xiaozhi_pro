@@ -1,10 +1,10 @@
 #include "wzh_web_console.h"
 
-#include "wzh_web_assets.h"
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include "wzh_user_web.h"
+#include "wzh_factory_reset.h"
 #include "wzh_voice_services.h"
+#include "wzh_web_assets.h"
 #include "wzh_web_peer.h"
 
 #include <algorithm>
@@ -19,6 +19,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_mac.h>
+#include <esp_ota_ops.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -29,11 +30,12 @@
 #include "application.h"
 #include "audio_codec.h"
 #include "board.h"
+#include "system_info.h"
+#include "voice_tts/voice_identity.h"
 #include "wifi_manager.h"
 #include "wzh_flash.h"
 
 #define TAG "WzhWebConsole"
-
 
 namespace wzh {
 namespace {
@@ -76,6 +78,8 @@ const char* LayoutName(AudioStore::Layout layout) {
             return "v3";
         case AudioStore::Layout::kLegacy:
             return "v1/v2";
+        case AudioStore::Layout::kUnreadable:
+            return "unreadable";
         default:
             return "empty";
     }
@@ -95,6 +99,8 @@ const char* HttpStatusText(int status) {
             return "405 Method Not Allowed";
         case 409:
             return "409 Conflict";
+        case 503:
+            return "503 Service Unavailable";
         default:
             return "500 Internal Server Error";
     }
@@ -143,7 +149,7 @@ void WebConsole::Configure(Options options) {
                 options_.maintenance(false);
         });
     };
-    user_portal_ = std::make_unique<UserWebPortal>(options_);
+    factory_reset_ = std::make_unique<FactoryReset>(options_);
 }
 
 bool WebConsole::Start() {
@@ -182,7 +188,6 @@ void WebConsole::Stop() {
     started_.store(false);
     StopHttpServer();
     developer_.Lock();
-    DestroyAp();
 }
 
 void WebConsole::StartTaskEntry(void* arg) {
@@ -201,12 +206,6 @@ void WebConsole::StartTask() {
         started_.store(false);
         return;
     }
-    // WZH products no longer own a SoftAP: provisioning moved to BLE and the
-    // :8080 console is a LAN-only developer surface. Keep the legacy
-    // persistent-portal SSID for older builds/tests, but never create an AP.
-    const bool persistent = WifiManager::GetInstance().IsPersistentPortalActive();
-    if (persistent)
-        ap_ssid_ = WifiManager::GetInstance().GetApSsid();
     if (options_.hub != nullptr) {
         // NVS/Wi-Fi are initialized by now; load server/token for the status page.
         options_.hub->EnsureInitialized();
@@ -218,89 +217,13 @@ void WebConsole::StartTask() {
     ESP_LOGI(TAG, "管理页服务已启动，端口=%d", kConsolePort);
 }
 
-bool WebConsole::EnsureAp() {
-    if (ap_netif_ != nullptr) {
-        return true;
-    }
-    ap_netif_ = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
-    if (ap_netif_ == nullptr) {
-        ap_netif_ = esp_netif_create_default_wifi_ap();
-    }
-    if (ap_netif_ == nullptr) {
-        ESP_LOGE(TAG, "无法创建 AP 网络接口");
-        return false;
-    }
-
-    esp_netif_ip_info_t ip = {};
-    IP4_ADDR(&ip.ip, 192, 168, 4, 1);
-    IP4_ADDR(&ip.gw, 192, 168, 4, 1);
-    IP4_ADDR(&ip.netmask, 255, 255, 255, 0);
-    esp_netif_dhcps_stop(ap_netif_);
-    if (esp_netif_set_ip_info(ap_netif_, &ip) != ESP_OK) {
-        ESP_LOGE(TAG, "设置管理热点 IP 失败");
-        DestroyAp();
-        return false;
-    }
-    esp_netif_dhcps_start(ap_netif_);
-
-    uint8_t mac[6] = {};
-    if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK) {
-        ESP_LOGW(TAG, "读取 SoftAP MAC 失败，使用默认后缀");
-    }
-    char suffix[5];
-    snprintf(suffix, sizeof(suffix), "%02X%02X", mac[4], mac[5]);
-    const std::string prefix = options_.ap_prefix.empty() ? "ZYLZ" : options_.ap_prefix;
-    ap_ssid_ = prefix + "-" + suffix;
-    // Test-version password, logged for the operator; replace with a per-device
-    // secret before shipping. 8 characters satisfies WPA2-PSK.
-    ap_password_ = std::string("zylz") + suffix;
-
-    wifi_config_t config = {};
-    snprintf(reinterpret_cast<char*>(config.ap.ssid), sizeof(config.ap.ssid), "%s",
-             ap_ssid_.c_str());
-    config.ap.ssid_len = static_cast<uint8_t>(ap_ssid_.size());
-    config.ap.channel = 0;
-    config.ap.max_connection = 4;
-    config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    snprintf(reinterpret_cast<char*>(config.ap.password), sizeof(config.ap.password), "%s",
-             ap_password_.c_str());
-
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
-    if (err == ESP_OK) {
-        err = esp_wifi_set_config(WIFI_IF_AP, &config);
-    }
-    if (err == ESP_OK) {
-        err = esp_wifi_start();
-        // The station is already running; some IDF versions report
-        // ESP_ERR_WIFI_STATE for a redundant start. The AP config is applied.
-        if (err == ESP_ERR_WIFI_STATE) {
-            err = ESP_OK;
-        }
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "启动管理热点失败: %s", esp_err_to_name(err));
-        DestroyAp();
-        return false;
-    }
-    return true;
-}
-
-void WebConsole::DestroyAp() {
-    if (ap_netif_ == nullptr) {
-        return;
-    }
-    esp_netif_dhcps_stop(ap_netif_);
-    esp_netif_destroy_default_wifi(ap_netif_);
-    ap_netif_ = nullptr;
-}
-
 esp_err_t WebConsole::GuardedDispatch(httpd_req_t* req) {
     auto* route = static_cast<RouteSlot*>(req->user_ctx);
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     // The developer console is a LAN maintenance surface. Keep it off the open
     // device hotspot even after the user portal is gone; BLE is the setup path.
     uint32_t ip = 0;
-    if (!WebPeerIpv4(httpd_req_to_sockfd(req), ip) || UserWebPolicy::IsApClient(ip))
+    if (!WebPeerIpv4(httpd_req_to_sockfd(req), ip) || (ip & 0xffffff00U) == 0xc0a80400U)
         return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
     req->user_ctx = route->owner;
     if (req->method == HTTP_POST) {
@@ -334,7 +257,7 @@ esp_err_t WebConsole::GuardedDispatch(httpd_req_t* req) {
     }
     if (req->method == HTTP_POST && !is_auth_uri &&
         (route->owner->maintenance_active() ||
-         (route->owner->user_portal_ && route->owner->user_portal_->ResetActive()))) {
+         (route->owner->factory_reset_ && route->owner->factory_reset_->ResetActive()))) {
         req->user_ctx = route;
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_send(req, "Maintenance active", HTTPD_RESP_USE_STRLEN);
@@ -346,7 +269,7 @@ esp_err_t WebConsole::GuardedDispatch(httpd_req_t* req) {
 
 esp_err_t WebConsole::GuardedError(httpd_req_t* req, httpd_err_code_t error) {
     uint32_t ip = 0;
-    if (!WebPeerIpv4(httpd_req_to_sockfd(req), ip) || UserWebPolicy::IsApClient(ip))
+    if (!WebPeerIpv4(httpd_req_to_sockfd(req), ip) || (ip & 0xffffff00U) == 0xc0a80400U)
         return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
     return httpd_resp_send_err(req, error, nullptr);
 }
@@ -393,31 +316,32 @@ bool WebConsole::StartHttpServer() {
         return httpd_register_uri_handler(server_, &entry) == ESP_OK;
     };
 
-    const bool ok = add("/", HTTP_GET, HandleRoot) && add("/api/status", HTTP_GET, HandleStatus) &&
-                    add("/api/audio", HTTP_GET, HandleAudio) &&
-                    add("/api/audio/play", HTTP_POST, HandlePlay) &&
-                    add("/api/audio/stop", HTTP_POST, HandleStop) &&
-                    add("/api/chat/toggle", HTTP_POST, HandleChat) &&
-                    add("/api/hub/status", HTTP_GET, HandleHubStatus) &&
-                    add("/api/hub/check", HTTP_POST, HandleHubCheck) &&
-                    add("/api/hub/diff", HTTP_GET, HandleHubDiff) &&
-                    add("/api/hub/update", HTTP_POST, HandleHubUpdate) &&
-                    add("/api/developer/login", HTTP_POST, HandleDeveloperLogin) &&
-                    add("/api/developer/logout", HTTP_POST, HandleDeveloperLogout) &&
-                    add("/api/developer/status", HTTP_GET, HandleDeveloperStatus) &&
-                    add("/api/developer/volume", HTTP_POST, HandleDeveloperVolume) &&
-                    add("/api/developer/ota", HTTP_GET, HandleDeveloperOta) &&
-                    add("/api/developer/ota", HTTP_POST, HandleDeveloperOta) &&
-                    add("/api/developer/factory-reset", HTTP_GET, HandleDeveloperFactoryReset) &&
-                    add("/api/developer/factory-reset", HTTP_POST, HandleDeveloperFactoryReset) &&
-                    add("/api/developer/voice-config", HTTP_POST, HandleDeveloperVoiceConfig) &&
-                    add("/api/developer/voice-preview/status", HTTP_GET, HandleDeveloperVoicePreviewStatus) &&
-                    add("/api/developer/voice-manage", HTTP_POST, HandleDeveloperVoiceManage) &&
-                    add("/api/developer/voice-upload", HTTP_POST, HandleDeveloperVoiceUpload) &&
-                    add("/api/developer/center", HTTP_POST, HandleDeveloperCenter) &&
-                    add("/api/developer/demo", HTTP_POST, HandleDeveloperDemo) &&
-                    add("/api/developer/flash/erase", HTTP_POST, HandleDeveloperErase) &&
-                    add("/*", HTTP_GET, HandleAsset);
+    const bool ok =
+        add("/", HTTP_GET, HandleRoot) && add("/api/status", HTTP_GET, HandleStatus) &&
+        add("/api/audio", HTTP_GET, HandleAudio) && add("/api/audio/play", HTTP_POST, HandlePlay) &&
+        add("/api/audio/stop", HTTP_POST, HandleStop) &&
+        add("/api/chat/toggle", HTTP_POST, HandleChat) &&
+        add("/api/hub/status", HTTP_GET, HandleHubStatus) &&
+        add("/api/hub/check", HTTP_POST, HandleHubCheck) &&
+        add("/api/hub/diff", HTTP_GET, HandleHubDiff) &&
+        add("/api/hub/update", HTTP_POST, HandleHubUpdate) &&
+        add("/api/developer/login", HTTP_POST, HandleDeveloperLogin) &&
+        add("/api/developer/logout", HTTP_POST, HandleDeveloperLogout) &&
+        add("/api/developer/status", HTTP_GET, HandleDeveloperStatus) &&
+        add("/api/developer/volume", HTTP_POST, HandleDeveloperVolume) &&
+        add("/api/developer/touch/sw4", HTTP_POST, HandleDeveloperTouchSw4) &&
+        add("/api/developer/ota", HTTP_GET, HandleDeveloperOta) &&
+        add("/api/developer/ota", HTTP_POST, HandleDeveloperOta) &&
+        add("/api/developer/factory-reset", HTTP_GET, HandleDeveloperFactoryReset) &&
+        add("/api/developer/factory-reset", HTTP_POST, HandleDeveloperFactoryReset) &&
+        add("/api/developer/voice-config", HTTP_POST, HandleDeveloperVoiceConfig) &&
+        add("/api/developer/voice-preview/status", HTTP_GET, HandleDeveloperVoicePreviewStatus) &&
+        add("/api/developer/voice-manage", HTTP_POST, HandleDeveloperVoiceManage) &&
+        add("/api/developer/voice-upload", HTTP_POST, HandleDeveloperVoiceUpload) &&
+        add("/api/developer/center", HTTP_POST, HandleDeveloperCenter) &&
+        add("/api/developer/demo", HTTP_POST, HandleDeveloperDemo) &&
+        add("/api/developer/flash/erase", HTTP_POST, HandleDeveloperErase) &&
+        add("/*", HTTP_GET, HandleAsset);
     if (!ok) {
         ESP_LOGE(TAG, "注册管理页路由失败");
         httpd_stop(server_);
@@ -489,13 +413,15 @@ esp_err_t WebConsole::SendError(httpd_req_t* req, int status, const char* code) 
 }
 
 void WebConsole::BuildStatus(cJSON* root, bool include_voice) {
-    AddStatus(root);
+    AddStatus(root, include_voice);
+    AddHubStatus(root);
     if (include_voice && options_.voice_status_extra)
         options_.voice_status_extra(root);
 }
 
-void WebConsole::AddStatus(cJSON* root) {
+void WebConsole::AddStatus(cJSON* root, bool diagnostics) {
     auto& app = Application::GetInstance();
+    auto& board = Board::GetInstance();
     cJSON_AddStringToObject(root, "product", options_.product_name.c_str());
     cJSON_AddStringToObject(root, "build", options_.build_name.c_str());
     cJSON_AddStringToObject(root, "version", esp_app_get_description()->version);
@@ -508,7 +434,7 @@ void WebConsole::AddStatus(cJSON* root) {
     bool discharging = false;
     cJSON* battery = cJSON_AddObjectToObject(root, "battery");
     if (battery != nullptr) {
-        const bool available = Board::GetInstance().GetBatteryLevel(level, charging, discharging);
+        const bool available = board.GetBatteryLevel(level, charging, discharging);
         cJSON_AddBoolToObject(battery, "available", available);
         if (available) {
             cJSON_AddNumberToObject(battery, "level", level);
@@ -517,20 +443,34 @@ void WebConsole::AddStatus(cJSON* root) {
         }
     }
     float temperature = 0.0f;
-    if (Board::GetInstance().GetTemperature(temperature)) {
+    if (board.GetTemperature(temperature)) {
         cJSON_AddNumberToObject(root, "temperature_c", temperature);
     }
 
     auto& wifi = WifiManager::GetInstance();
+    const bool wifi_connected = wifi.IsConnected();
+    if (diagnostics) {
+        const bool cellular = board.UsesCellularNetwork();
+        const char* transport = cellular ? "cellular" : "wifi";
+        cJSON_AddStringToObject(root, "transport",
+                                board.IsNetworkProbing() ? "probing" : transport);
+        cJSON_AddBoolToObject(root, "network_available", board.IsNetworkAvailable());
+#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
+        if (cellular)
+            cJSON_AddBoolToObject(root, "cellular_server_connected",
+                                  app.IsCellularServerConnected());
+#endif
+        if (options_.sensor_status)
+            options_.sensor_status(root);
+    }
     cJSON* wifi_json = cJSON_AddObjectToObject(root, "wifi");
     if (wifi_json != nullptr) {
-        cJSON_AddBoolToObject(wifi_json, "connected", wifi.IsConnected());
+        cJSON_AddBoolToObject(wifi_json, "connected", wifi_connected);
         cJSON_AddStringToObject(wifi_json, "ssid", wifi.GetSsid().c_str());
         cJSON_AddStringToObject(wifi_json, "ip", wifi.GetIpAddress().c_str());
         cJSON_AddNumberToObject(wifi_json, "rssi", wifi.GetRssi());
-        cJSON_AddStringToObject(wifi_json, "ap_ssid", ap_ssid_.c_str());
-        cJSON_AddStringToObject(wifi_json, "ap_ip", "192.168.4.1");
-        cJSON_AddNumberToObject(wifi_json, "ap_port", kConsolePort);
+        if (wifi_connected)
+            cJSON_AddNumberToObject(wifi_json, "channel", wifi.GetChannel());
     }
 
     if (options_.store != nullptr) {
@@ -538,8 +478,10 @@ void WebConsole::AddStatus(cJSON* root) {
         cJSON* flash = cJSON_AddObjectToObject(root, "flash");
         if (flash != nullptr) {
             cJSON_AddStringToObject(flash, "type", wzh_flash_type_name());
-            cJSON_AddStringToObject(flash, "layout", LayoutName(store->layout()));
-            cJSON_AddNumberToObject(flash, "files", store->file_count());
+            const auto directory = store->GetDirectoryStatus();
+            cJSON_AddStringToObject(flash, "layout", LayoutName(directory.layout));
+            if (directory.file_count >= 0)
+                cJSON_AddNumberToObject(flash, "files", directory.file_count);
             cJSON_AddNumberToObject(flash, "used", static_cast<double>(store->used_bytes()));
             cJSON_AddNumberToObject(flash, "free", static_cast<double>(store->free_bytes()));
             cJSON_AddNumberToObject(flash, "capacity", static_cast<double>(store->capacity()));
@@ -559,7 +501,7 @@ void WebConsole::AddStatus(cJSON* root) {
         cJSON_AddNumberToObject(audio, "attack", options_.player->GetTtsMotionData().attack);
     }
 
-    auto* codec = Board::GetInstance().GetAudioCodec();
+    auto* codec = board.GetAudioCodec();
     if (audio != nullptr && codec != nullptr) {
         cJSON_AddNumberToObject(audio, "volume", codec->output_volume());
         cJSON_AddBoolToObject(audio, "wake_running", app.GetAudioService().IsWakeWordRunning());
@@ -576,8 +518,6 @@ void WebConsole::AddStatus(cJSON* root) {
         cJSON_AddNumberToObject(audio, "queue_full_count", buffer.queue_full_count);
     }
     cJSON_AddBoolToObject(root, "maintenance", maintenance_active_.load());
-    AddHubStatus(root);
-
     if (options_.status_extra) {
         options_.status_extra(root);
     }
@@ -595,7 +535,7 @@ void WebConsole::AddHubStatus(cJSON* root) {
     }
     cJSON_AddBoolToObject(hub_json, "available", true);
     cJSON_AddStringToObject(hub_json, "status", AudioHub::StatusName(hub->status()));
-    cJSON_AddBoolToObject(hub_json, "manual", hub->manual());
+    cJSON_AddBoolToObject(hub_json, "manual", true);
     cJSON_AddBoolToObject(hub_json, "activated", hub->activated());
     cJSON_AddStringToObject(hub_json, "device_id", hub->device_id().c_str());
     cJSON_AddStringToObject(hub_json, "revision", hub->revision().c_str());
@@ -644,7 +584,7 @@ esp_err_t WebConsole::HandleAudio(httpd_req_t* req) {
         return httpd_resp_send_500(req);
     }
     cJSON_AddStringToObject(root, "flash_type", wzh_flash_type_name());
-    cJSON_AddStringToObject(root, "layout", LayoutName(store->layout()));
+    cJSON_AddStringToObject(root, "layout", LayoutName(store->GetDirectoryStatus().layout));
     cJSON_AddNumberToObject(root, "used", static_cast<double>(store->used_bytes()));
     cJSON_AddNumberToObject(root, "free", static_cast<double>(store->free_bytes()));
     cJSON_AddBoolToObject(root, "writing", store->IsWriting());
@@ -755,6 +695,8 @@ esp_err_t WebConsole::HandleChat(httpd_req_t* req) {
     auto* self = static_cast<WebConsole*>(req->user_ctx);
     if (self->maintenance_active())
         return SendError(req, 409, "maintenance_active");
+    if (Board::GetInstance().IsOnboardingBlockingConversation())
+        return SendError(req, 409, "tutorial_active");
     Application::GetInstance().ToggleConversation();
     cJSON* out = cJSON_CreateObject();
     if (out == nullptr) {
@@ -768,6 +710,8 @@ esp_err_t WebConsole::HandleChat(httpd_req_t* req) {
 
 esp_err_t WebConsole::HandleHubStatus(httpd_req_t* req) {
     auto* self = static_cast<WebConsole*>(req->user_ctx);
+    if (!self->RequireDeveloper(req))
+        return ESP_OK;
     cJSON* root = cJSON_CreateObject();
     if (root == nullptr) {
         return httpd_resp_send_500(req);
@@ -780,6 +724,8 @@ esp_err_t WebConsole::HandleHubStatus(httpd_req_t* req) {
 
 esp_err_t WebConsole::HandleHubCheck(httpd_req_t* req) {
     auto* self = static_cast<WebConsole*>(req->user_ctx);
+    if (!self->RequireDeveloper(req))
+        return ESP_OK;
     if (self->maintenance_active())
         return SendError(req, 409, "maintenance_active");
     if (self->options_.hub == nullptr || !self->options_.hub->RequestCheck()) {
@@ -797,6 +743,8 @@ esp_err_t WebConsole::HandleHubCheck(httpd_req_t* req) {
 
 esp_err_t WebConsole::HandleHubDiff(httpd_req_t* req) {
     auto* self = static_cast<WebConsole*>(req->user_ctx);
+    if (!self->RequireDeveloper(req))
+        return ESP_OK;
     cJSON* root = cJSON_CreateObject();
     if (root == nullptr) {
         return httpd_resp_send_500(req);
@@ -829,6 +777,8 @@ esp_err_t WebConsole::HandleHubDiff(httpd_req_t* req) {
 
 esp_err_t WebConsole::HandleHubUpdate(httpd_req_t* req) {
     auto* self = static_cast<WebConsole*>(req->user_ctx);
+    if (!self->RequireDeveloper(req))
+        return ESP_OK;
     if (self->maintenance_active())
         return SendError(req, 409, "maintenance_active");
     if (self->options_.hub == nullptr) {
@@ -957,10 +907,34 @@ esp_err_t WebConsole::HandleDeveloperStatus(httpd_req_t* req) {
     if (!out)
         return httpd_resp_send_500(req);
     self->BuildStatus(out);
+    const auto* app_desc = esp_app_get_description();
+    multi_heap_info_t internal_heap{};
+    multi_heap_info_t psram_heap{};
+    heap_caps_get_info(&internal_heap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    heap_caps_get_info(&psram_heap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     cJSON_AddNumberToObject(out, "heap_free", heap_caps_get_free_size(MALLOC_CAP_8BIT));
-    cJSON_AddNumberToObject(out, "heap_internal", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    cJSON_AddStringToObject(out, "compiled", esp_app_get_description()->date);
-    cJSON_AddStringToObject(out, "compiled_time", esp_app_get_description()->time);
+    cJSON_AddNumberToObject(out, "heap_internal", internal_heap.total_free_bytes);
+    cJSON_AddNumberToObject(out, "heap_internal_min", internal_heap.minimum_free_bytes);
+    cJSON_AddNumberToObject(out, "heap_internal_largest", internal_heap.largest_free_block);
+    cJSON_AddNumberToObject(out, "heap_psram", psram_heap.total_free_bytes);
+    cJSON_AddNumberToObject(out, "heap_psram_min", psram_heap.minimum_free_bytes);
+    cJSON_AddNumberToObject(out, "heap_psram_largest", psram_heap.largest_free_block);
+    cJSON_AddStringToObject(out, "compiled", app_desc->date);
+    cJSON_AddStringToObject(out, "compiled_time", app_desc->time);
+    cJSON_AddStringToObject(out, "idf_version", app_desc->idf_ver);
+    cJSON_AddStringToObject(out, "chip", SystemInfo::GetChipModelName().c_str());
+    cJSON_AddStringToObject(out, "sta_mac", SystemInfo::GetMacAddress().c_str());
+    cJSON_AddNumberToObject(out, "flash_bytes", SystemInfo::GetFlashSize());
+    cJSON_AddNumberToObject(out, "psram_bytes", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+    if (const auto* running = esp_ota_get_running_partition()) {
+        cJSON_AddStringToObject(out, "app_partition", running->label);
+        cJSON_AddNumberToObject(out, "app_partition_bytes", running->size);
+    }
+    nvs_stats_t nvs_stats{};
+    if (nvs_get_stats(nullptr, &nvs_stats) == ESP_OK) {
+        cJSON_AddNumberToObject(out, "nvs_used_entries", nvs_stats.used_entries);
+        cJSON_AddNumberToObject(out, "nvs_total_entries", nvs_stats.total_entries);
+    }
     if (self->options_.has_ali_key && self->options_.ali_voice) {
         cJSON_AddBoolToObject(out, "ali_key_configured", self->options_.has_ali_key());
         cJSON_AddStringToObject(out, "ali_voice_id", self->options_.ali_voice().c_str());
@@ -1032,17 +1006,19 @@ esp_err_t WebConsole::HandleDeveloperVoiceManage(httpd_req_t* req) {
                  cJSON_IsString(action) && action->valuestring &&
                  (!id || (cJSON_IsString(id) && id->valuestring)) &&
                  (!name || (cJSON_IsString(name) && name->valuestring));
-    const uint32_t request = valid ? self->options_.voice_command(
-        action->valuestring, id ? id->valuestring : "", name ? name->valuestring : "") : 0;
+    const uint32_t request =
+        valid ? self->options_.voice_command(action->valuestring, id ? id->valuestring : "",
+                                             name ? name->valuestring : "")
+              : 0;
     cJSON_Delete(body);
     if (!request)
-        return SendError(req, 400, "voice_management_unavailable");
+        return SendError(req, valid ? 409 : 400, "voice_management_unavailable");
     cJSON* out = cJSON_CreateObject();
     if (!out)
         return httpd_resp_send_500(req);
     cJSON_AddBoolToObject(out, "ok", true);
     cJSON_AddNumberToObject(out, "request", request);
-    const auto result = SendJson(req, out);
+    const auto result = SendJson(req, out, HttpStatusText(202));
     cJSON_Delete(out);
     return result;
 }
@@ -1071,12 +1047,17 @@ esp_err_t WebConsole::HandleDeveloperVoiceUpload(httpd_req_t* req) {
             break;
         offset += static_cast<size_t>(count);
     }
-    if (offset != size || !self->options_.voice_upload(data, size)) {
+    const uint32_t request = offset == size ? self->options_.voice_upload(data, size) : 0;
+    if (request == 0) {
         heap_caps_free(data);
         return SendError(req, 400, "voice_upload_rejected");
     }
+    char response[48];
+    std::snprintf(response, sizeof(response), "{\"ok\":true,\"request\":%lu}",
+                  static_cast<unsigned long>(request));
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_set_status(req, HttpStatusText(202));
+    return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
 }
 
 esp_err_t WebConsole::HandleDeveloperVoiceConfig(httpd_req_t* req) {
@@ -1099,6 +1080,20 @@ esp_err_t WebConsole::HandleDeveloperVoiceConfig(httpd_req_t* req) {
     bool valid = cJSON_IsObject(body) && fields == 2 && kinds == 1 && values == 1 &&
                  cJSON_IsString(kind) && cJSON_IsString(value) && kind->valuestring &&
                  value->valuestring && std::strlen(value->valuestring) <= 256;
+    if (valid && std::strcmp(kind->valuestring, "ali_preview") == 0 &&
+        value->valuestring[0] == '\0' && self->options_.preview_ali_voice) {
+        cJSON_Delete(body);
+        const auto voice = self->options_.ali_voice ? self->options_.ali_voice() : "";
+        if (voice.empty() || voice == voice_tts::kNativeVoiceId)
+            return SendError(req, 409, "voice_preview_native");
+        if (!self->options_.has_ali_key || !self->options_.has_ali_key())
+            return SendError(req, 409, "voice_preview_no_key");
+        if (!self->options_.preview_ali_voice())
+            return SendError(req, 409, "voice_preview_busy");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_status(req, HttpStatusText(202));
+        return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    }
     bool saved = false;
     if (valid && std::strcmp(kind->valuestring, "ali_key") == 0 && self->options_.save_ali_key)
         saved = self->options_.save_ali_key(value->valuestring);
@@ -1111,9 +1106,6 @@ esp_err_t WebConsole::HandleDeveloperVoiceConfig(httpd_req_t* req) {
     else if (valid && std::strcmp(kind->valuestring, "ali_restore") == 0 &&
              value->valuestring[0] == '\0' && self->options_.restore_ali_voice)
         saved = self->options_.restore_ali_voice();
-    else if (valid && std::strcmp(kind->valuestring, "ali_preview") == 0 &&
-             value->valuestring[0] == '\0' && self->options_.preview_ali_voice)
-        saved = self->options_.preview_ali_voice();
     else if (valid && std::strcmp(kind->valuestring, "voice_cancel") == 0 &&
              value->valuestring[0] == '\0' && self->options_.cancel_voice)
         saved = self->options_.cancel_voice();
@@ -1122,6 +1114,28 @@ esp_err_t WebConsole::HandleDeveloperVoiceConfig(httpd_req_t* req) {
         return SendError(req, 400, "voice_config_failed");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t WebConsole::HandleDeveloperTouchSw4(httpd_req_t* req) {
+    auto* self = static_cast<WebConsole*>(req->user_ctx);
+    if (!self->RequireDeveloper(req))
+        return ESP_OK;
+    if (!self->options_.set_touch_sw4_isolated)
+        return SendError(req, 404, "touch_isolation_unavailable");
+    cJSON* body = nullptr;
+    if (!ReadJsonBody(req, &body))
+        return SendError(req, 400, "invalid_json");
+    const auto* value = cJSON_GetObjectItemCaseSensitive(body, "isolated");
+    const bool valid = cJSON_IsBool(value) && value == body->child && !value->next;
+    const bool isolated = cJSON_IsTrue(value);
+    cJSON_Delete(body);
+    if (!valid)
+        return SendError(req, 400, "invalid_touch_isolation");
+    if (!self->options_.set_touch_sw4_isolated(isolated))
+        return SendError(req, 500, "touch_isolation_save_failed");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, isolated ? "{\"isolated\":true}" : "{\"isolated\":false}",
+                           HTTPD_RESP_USE_STRLEN);
 }
 
 esp_err_t WebConsole::HandleDeveloperVolume(httpd_req_t* req) {
@@ -1200,24 +1214,24 @@ esp_err_t WebConsole::HandleDeveloperOta(httpd_req_t* req) {
 }
 
 bool WebConsole::StartFactoryReset(std::string& code, std::string& message) {
-    if (!user_portal_) {
+    if (!factory_reset_) {
         code = "RESET_UNAVAILABLE";
         message = "恢复出厂服务不可用";
         return false;
     }
-    return user_portal_->StartFactoryReset(code, message);
+    return factory_reset_->StartFactoryReset(code, message);
 }
 
 void WebConsole::FactoryResetStatus(cJSON* out) {
-    if (user_portal_)
-        user_portal_->FactoryResetStatus(out);
+    if (factory_reset_)
+        factory_reset_->FactoryResetStatus(out);
 }
 
 esp_err_t WebConsole::HandleDeveloperFactoryReset(httpd_req_t* req) {
     auto* self = static_cast<WebConsole*>(req->user_ctx);
     if (!self->RequireDeveloper(req))
         return ESP_OK;
-    if (!self->user_portal_)
+    if (!self->factory_reset_)
         return SendError(req, 409, "reset_unavailable");
     if (req->method == HTTP_GET) {
         cJSON* out = cJSON_CreateObject();
@@ -1228,9 +1242,36 @@ esp_err_t WebConsole::HandleDeveloperFactoryReset(httpd_req_t* req) {
         cJSON_Delete(out);
         return result;
     }
-    // Keep the HTTP path on the portal handler: it validates the confirmation
-    // phrase and maps errors onto the documented status codes.
-    return self->user_portal_->StartFactoryReset(req);
+    cJSON* body = nullptr;
+    ReadJsonBody(req, &body);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> input(body, cJSON_Delete);
+    const auto* confirm = cJSON_GetObjectItem(input.get(), "confirm");
+    std::string phrase = cJSON_IsString(confirm) ? confirm->valuestring : "";
+    const auto first = phrase.find_first_not_of(" \t\r\n");
+    const auto last = phrase.find_last_not_of(" \t\r\n");
+    std::string code;
+    std::string message;
+    const char* status = "202 Accepted";
+    if (first == std::string::npos ||
+        phrase.substr(first, last - first + 1) != "确定恢复出厂设置") {
+        status = "400 Bad Request";
+        code = "INVALID_CONFIRMATION";
+        message = "请输入完整的确认文字";
+    } else if (!self->StartFactoryReset(code, message)) {
+        status = HttpStatusText(code == "RESET_UNAVAILABLE" ? 503 : 409);
+    }
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> out(cJSON_CreateObject(), cJSON_Delete);
+    if (!out)
+        return httpd_resp_send_500(req);
+    cJSON_AddBoolToObject(out.get(), "ok", code.empty());
+    if (!code.empty()) {
+        auto* error = cJSON_AddObjectToObject(out.get(), "error");
+        if (error) {
+            cJSON_AddStringToObject(error, "code", code.c_str());
+            cJSON_AddStringToObject(error, "message", message.c_str());
+        }
+    }
+    return SendJson(req, out.get(), status);
 }
 
 esp_err_t WebConsole::HandleDeveloperCenter(httpd_req_t* req) {
@@ -1298,8 +1339,11 @@ esp_err_t WebConsole::HandleDeveloperErase(httpd_req_t* req) {
         return SendError(req, 409, "busy_or_conversation");
     int battery = 0;
     bool charging = false, discharging = false;
-    if (Board::GetInstance().GetBatteryLevel(battery, charging, discharging) && battery <= 15 &&
-        !charging)
+    const bool battery_available =
+        self->options_.live_battery_level
+            ? self->options_.live_battery_level(battery)
+            : Board::GetInstance().GetBatteryLevel(battery, charging, discharging);
+    if (battery_available && battery <= 15 && !charging)
         return SendError(req, 409, "low_battery");
     if (self->maintenance_active_.exchange(true))
         return SendError(req, 409, "maintenance_active");

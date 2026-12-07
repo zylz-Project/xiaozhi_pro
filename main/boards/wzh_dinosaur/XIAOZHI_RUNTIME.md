@@ -1,3 +1,13 @@
+## 2026-12-03 小程序与运行逻辑合并
+
+恐龙使用微信小程序进行 BLE 配网和设备管理，支持 2.4 GHz Wi-Fi 与选装 ML307 4G。对话、音频等待音、动作与电源管理采用 `test_xiaozhi_Final` 的 `9cbd44db`。电源键或 BOOT 键双击后进入会话，再双击结束。待机时 MultiNet7 识别本地动作口令和名字「小威」。播放回复时，MultiNet 关键词必须与 AEC 后的近端人声证据同时满足。
+
+Audio Hub 工位使用同一 NimBLE 主机的加密服务读取状态、写入阿里 Key 和更新外闪音频。两种广播名轮流发送。阿里语音合成任务采用参考版的 PSRAM 栈。
+
+ML307 掉线后先尝试恢复。回退期限约 15 秒，在互动时也会检查。旧协议关闭前后均复查 4G 是否恢复。切换到已保存的 Wi-Fi 时由提示音任务播放原声。没有已保存的 Wi-Fi 时保留 4G 重试，配网通过小程序。使用已检测到的 4G 模块时跳过 Wi-Fi 配网指引。
+
+下方带日期的段落保留各版本的历史记录。当前构建与真机检查见[当前状态](CURRENT_STATUS.md)。
+
 2026-11-11 恐龙扬声器同步熊猫：限幅前补偿为 21 dB、音量 100 输出目标为 −0.5 dB；麦克风与关键词打断不变。尚待实机检查音质、供电和打断表现，见[音量对照](../../../docs/wzh/audio/pandas_loudness_2026-11-11.md)。
 
 2026-11-11 恐龙关键词打断测试：普通及 barge-in 构建使用 FD AEC 和 MultiNet，需近端候选及指定关键词共同满足才停止说话；暂停额外 NSNet2，固定词表之外的说话不触发。未完成实机声学和实时性验收。见[方案与验证](../../../docs/wzh/audio/dinosaur_keyword_barge_2026-11-11.md)。
@@ -315,29 +325,28 @@ stateDiagram-v2
 
 状态变化后，`HandleStateChangedEvent()` 会同步配置：
 
-- `idle`：停止语音上行处理，重新开启唤醒词检测。
+- `idle`：停止语音上行处理，等待唤醒词、按键、小程序或本地互动。
 - `listening`：发送开始监听消息，开启语音处理。
 - `speaking`：停止普通上行处理、清理解码器并播放 TTS；实时 AEC 模式除外。
-- `wifi_configuring`：关闭语音处理和唤醒词。
+- `wifi_configuring`：暂停语音输入，等待网络配置。
 
-## 7. Wi-Fi 与配网流程
+## 7. Wi-Fi、4G 与配网流程
 
-`WzhDinosaur` 继承 `WifiBoard`，使用 XiaoZhi 公共 Wi-Fi 管理，不保存硬编码 SSID。
+`WzhDinosaur` 使用共享 `NetworkBoard`，通过 `WifiManager` 连接 2.4 GHz Wi-Fi，通过 `DinosaurCellular` 管理 ML307。
 
 启动网络时：
 
-1. `WifiManager` 初始化。
-2. 设备从保存的 SSID 列表判断是否有可用凭据。
-3. 有凭据时启动 Station，并设置 60 秒连接超时。
-4. 没有凭据或连接超时时进入配网模式。
-5. 配网完成后重新尝试连接。
+1. 设备广播 `Dino-XXXX`，同时读取 Wi-Fi 凭据和 4G 偏好。
+2. 有已保存的 4G 偏好时尝试注册和激活 PDP。其他情况启动 Wi-Fi Station 并扫描保存的网络。
+3. 小程序可扫描 Wi-Fi 并试连，也可在确认模块后选择 4G。候选 Wi-Fi 取得 IP 或 4G 确认 PDP 后才保存设置。
+4. 4G 掉线后先等待恢复。约 15 秒后有已保存的 Wi-Fi 就切换过去，并重建对话通道。
 
 Wi-Fi 事件和设备状态事件共同决定运行行为：
 
 ```text
 WifiManager
    ↓
-WifiBoard::OnNetworkEvent
+WifiBoard / NetworkBoard
    ↓
 WzhDinosaur 包装回调
    ├── 断网或配网时强制恐龙回到 offline
@@ -353,7 +362,7 @@ WzhDinosaur 状态监听器
    └── 其他状态（包括 Wi-Fi 已连接的 idle）→ offline
 ```
 
-需要注意：恐龙的在线/离线表示“当前是否正在语音交互”，不是 Wi-Fi 的同义词。Wi-Fi 可以保持连接以等待唤醒，但只要设备处于 `idle`、没有说话，就继续运行离线自主动作和本地声音。
+`idle` 时网络可保持连接，设备按本地陪伴策略处理动作和声音。收到会话启动事件后进入 `connecting`。
 
 ## 8. 网络连接后：激活、资源、OTA 和协议
 
@@ -426,7 +435,7 @@ UDP 音频使用服务端下发的参数进行 AES-CTR 加解密，并通过时�
 | FreeRTOS 任务 | 工作内容 |
 | --- | --- |
 | `audio_input` | 从 ES8311 读取 PCM，重采样并送入音频引擎 |
-| AFE 内部任务 | S3 上执行 AFE、VAD、AEC 和可选唤醒词 |
+| AFE 内部任务 | S3 上进行 AEC、VAD 和降噪 |
 | `opus_codec` | 编码上行 PCM，解码下行 Opus |
 | `audio_output` | 把解码后的 PCM 写入 ES8311 |
 | `dino_audio` | 从 W25Q256 读取离线 OGG/Opus 并拆包 |
@@ -471,22 +480,11 @@ flowchart LR
 
 AudioService 记录最后一次输入和输出时间。音频长期无活动时，可以关闭 codec 输入或输出；再次需要采集/播放时重新开启。网络会话期间板子也会从低功耗切到性能模式，结束后恢复低功耗。
 
-## 11. 按键和唤醒词如何开始一轮对话
+## 11. 开始、打断和结束对话
 
-### 11.1 GPIO0 单击
+### 11.1 按键和小程序
 
-`wzh_dinosaur` 的 GPIO0 单击行为：
-
-- `starting` 或 `wifi_configuring`：进入/保持配网流程。
-- 其他正常状态：调用 `Application::ToggleChatState()`。
-
-`ToggleChatState()` 本身只设置事件位，真正处理发生在主循环：
-
-- `idle`：切到 `connecting`，打开语音通道，再进入 `listening`。
-- `speaking`：发送中断 TTS。
-- `listening`：关闭当前语音通道。
-
-GPIO0 双击直接向恐龙动作队列提交 `happy`：在线只做动作，离线还会尝试播放本地声音。
+电源键、BOOT 键双击和小程序都调用 `Application::ToggleConversation()`。主循环从 `idle` 连接会话，播放进入提示并开始监听。在 `connecting`、`listening` 或 `speaking` 再次触发时，清理当前回复和语音通道，回到 `idle`。
 
 ### 11.2 IO5 四路触摸
 
@@ -495,20 +493,9 @@ SW1～SW4 经 R-2R 网络汇入 IO5（ADC1_CH4）。`dino_power` 每 20 ms 连�
 单点触摸提交 `affection`，组合触摸提交 `happy`。回调只做非阻塞队列投递，舵机
 动作仍由 `dino_motion` 执行；在线期间不播放本地触摸声音。
 
-### 11.3 唤醒词
+### 11.3 等待音与人声打断
 
-如果当前构建启用了唤醒词模型：
-
-1. `idle` 状态开启唤醒词检测。
-2. AFE 检测成功后通知 AudioService。
-3. AudioService 设置 `MAIN_EVENT_WAKE_WORD_DETECTED`。
-4. 主循环进入 `connecting` 并打开语音通道。
-5. 根据配置决定是否把唤醒词前后的音频也编码上传。
-6. 设备进入 `listening`。
-
-说话或播放过程中再次检测到唤醒词，可以中断当前 TTS，并重新开始监听。
-
-是否实际启用唤醒词、使用哪个模型，由 Kconfig 和构建参数决定，不是 `wzh_dinosaur.cc` 中硬编码的。
+收到识别结果后，设备可短暂播放恐龙等待音。正式回复开始、退出或取消会话时停止等待音。播放回复期间，MultiNet 识别「等一下」等关键词并由 AEC 和 VAD 确认近端人声后，打断当前回复并恢复监听。
 
 ## 12. 服务端消息怎样影响设备
 

@@ -1,4 +1,3 @@
-#include "http_result.h"
 #include "assets.h"
 #include "application.h"
 #include "board.h"
@@ -488,24 +487,40 @@ bool Assets::EmoteStrategy::Apply(Assets* assets, bool refresh_display_theme) {
 bool Assets::Download(std::string url,
                       std::function<void(int progress, size_t speed)> progress_callback) {
     ESP_LOGI(TAG, "Downloading new version of assets from %s", url.c_str());
+    if (partition_ == nullptr)
+        return false;
 
     auto network = Board::GetInstance().GetNetwork();
+    if (network == nullptr) {
+        ESP_LOGE(TAG, "Network unavailable while downloading assets");
+        return false;
+    }
     auto http = network->CreateHttp(0);
-
-    if (!http->Open("GET", url)) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection");
+    if (!http) {
+        ESP_LOGE(TAG, "Failed to create assets HTTP client");
         return false;
     }
 
-    if (HttpIntValue(http->GetStatusCode()) != 200) {
-        ESP_LOGE(TAG, "Failed to get assets, status code: %d", HttpIntValue(http->GetStatusCode()));
+    if (auto opened = http->Open("GET", url); !opened) {
+        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
+        return false;
+    }
+
+    auto status_code = http->GetStatusCode();
+    if (!status_code) {
+        ESP_LOGE(TAG, "Failed to read assets status: %s", status_code.error().ToString().c_str());
+        return false;
+    }
+    if (*status_code != 200) {
+        ESP_LOGE(TAG, "Failed to get assets, status code: %d", *status_code);
         return false;
     }
 
     size_t content_length = http->GetBodyLength();
 
     if (content_length == 0) {
-        ESP_LOGE(TAG, "Failed to get content length");
+        ESP_LOGE(TAG,
+                 "Assets response has no Content-Length (chunked downloads are not supported)");
         return false;
     }
 
@@ -517,8 +532,8 @@ bool Assets::Download(std::string url,
 
     constexpr size_t HEADER_SIZE = 12;
 
-    if (content_length < HEADER_SIZE) {
-        ESP_LOGE(TAG, "Content length (%u) is smaller than header size (%u)", content_length,
+    if (content_length <= HEADER_SIZE) {
+        ESP_LOGE(TAG, "Content length (%u) has no payload after header (%u)", content_length,
                  HEADER_SIZE);
         return false;
     }
@@ -533,9 +548,6 @@ bool Assets::Download(std::string url,
         ESP_LOGE(TAG, "Failed to allocate buffer");
         return false;
     }
-
-    // Unapply the partition
-    UnApplyPartition();
 
     size_t sectors_to_erase = (content_length + SECTOR_SIZE - 1) / SECTOR_SIZE;
     size_t total_erase_size = sectors_to_erase * SECTOR_SIZE;
@@ -554,15 +566,21 @@ bool Assets::Download(std::string url,
     size_t header_collected = 0;
     bool success = false;
     while (true) {
-        int ret = HttpIntValue(http->Read(buffer.get(), SECTOR_SIZE));
-        if (ret < 0) {
-            ESP_LOGE(TAG, "Failed to read HTTP data: %s", esp_err_to_name(ret));
+        const size_t remaining = content_length - header_collected - total_written;
+        if (remaining == 0) {
+            success = true;
             break;
         }
+        const size_t requested = std::min(remaining, SECTOR_SIZE);
+        auto ret = http->Read(buffer.get(), requested);
+        if (!ret) {
+            ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
+            break;
+        }
+        int read_size = *ret;
 
-        if (ret == 0) {
-            // End of data
-            success = true;
+        if (read_size <= 0 || static_cast<size_t>(read_size) > requested) {
+            ESP_LOGE(TAG, "Assets transfer ended early or exceeded the requested length");
             break;
         }
 
@@ -571,15 +589,17 @@ bool Assets::Download(std::string url,
         // Collect header
         if (header_collected < HEADER_SIZE) {
             size_t need = HEADER_SIZE - header_collected;
-            size_t take = std::min(static_cast<size_t>(ret), need);
+            size_t take = std::min(static_cast<size_t>(read_size), need);
             memcpy(header_buf + header_collected, buffer.get(), take);
             header_collected += take;
             buf_pos += take;
         }
 
         // Write payload
-        if ((size_t)ret > buf_pos) {
-            size_t write_len = (size_t)ret - buf_pos;
+        if ((size_t)read_size > buf_pos) {
+            if (current_sector == 0)
+                UnApplyPartition();
+            size_t write_len = (size_t)read_size - buf_pos;
             size_t write_end_offset = HEADER_SIZE + total_written + write_len;
             size_t needed_sectors = (write_end_offset + SECTOR_SIZE - 1) / SECTOR_SIZE;
             // Erase sectors

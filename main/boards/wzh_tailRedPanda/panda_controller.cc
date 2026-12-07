@@ -1,5 +1,7 @@
 #include "panda_controller.h"
+#include "voice_tts/voice_text_filter.h"
 #include "wzh_body_commands.h"
+#include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
 #include "wzh_pet_feedback.h"
 #include "wzh_startup_greeting.h"
@@ -26,6 +28,8 @@
 
 namespace {
 constexpr uint32_t kTickMs = 20;
+// Keep the servo cadence above Opus and speaker output, below microphone input.
+constexpr UBaseType_t kMotionTaskPriority = 7;
 // 数组顺序必须与三路舵机顺序一致：头、尾左右、尾上下。
 constexpr gpio_num_t kServoPins[] = {SERVO_HEAD_GPIO, SERVO_TAIL_LR_GPIO, SERVO_TAIL_UD_GPIO};
 constexpr ledc_channel_t kServoChannels[] = {LEDC_CHANNEL_0, LEDC_CHANNEL_1, LEDC_CHANNEL_2};
@@ -58,14 +62,12 @@ Pose TargetPose(const Clip& clip, uint8_t frame, bool mirror, uint32_t seed = 0)
         pose.head = 180.0f - pose.head;
         pose.tail_lr = 180.0f - pose.tail_lr;
     }
-    // The tail panda reads happier with a higher carriage. Bias expressive
-    // clips upward, widen the lateral sweep, and let the head follow the tail
-    // so the two joints never look disconnected. The final return frame stays
-    // at the true rest pose and explicit body commands remain exact.
+    // Open up the arc above sitting while retaining each intermediate height.
     const bool expressive = std::strncmp(clip.name, "body_", 5) != 0;
     if (expressive && frame + 1 < clip.count) {
-        pose.tail_ud = std::max(10.0f, pose.tail_ud - 22.0f);
-        pose.tail_lr = std::clamp(90.0f + (pose.tail_lr - 90.0f) * 1.30f, 6.0f, 174.0f);
+        if (pose.tail_ud < 150.f)
+            pose.tail_ud = wzh::StoryAngle(pose.tail_ud, 150, 0, 180, 1.23f);
+        pose.tail_lr = wzh::StoryAngle(pose.tail_lr, 90, 6, 174, 1.23f);
     }
     if (clip.authored_dynamics) {
         pose.head = wzh::PandaHeadTarget(wzh::StoryAngle(pose.head, 90, 8, 172, 1.45f));
@@ -76,9 +78,10 @@ Pose TargetPose(const Clip& clip, uint8_t frame, bool mirror, uint32_t seed = 0)
         pose.tail_lr = wzh::ActionAngle(pose.tail_lr, 90.0f, 6.0f, 174.0f, 2.10f);
         pose.tail_ud = wzh::ActionAngle(pose.tail_ud, 150.0f, 0.0f, 180.0f, 2.10f);
     }
-    if (expressive)
-        pose.head = std::clamp(pose.head + (pose.tail_lr - 90.0f) * 0.30f, 30.0f, 150.0f);
     if (expressive) {
+        // Let the gaze accompany the plume without pinning it at either stop.
+        const float follow = (pose.tail_lr - 90.f) * .30f;
+        pose.head += follow * (1.f - std::abs(pose.head - 90.f) / 60.f);
         pose.head = wzh::MotionPhraseAngle(pose.head, 90, 30, 150, seed, 0);
         pose.tail_lr = wzh::MotionPhraseAngle(pose.tail_lr, 90, 6, 174, seed, 1);
         pose.tail_ud = wzh::MotionPhraseAngle(pose.tail_ud, 150, 0, 180, seed, 2);
@@ -336,6 +339,10 @@ enum ClipId {
     C_TAIL_WAG_FAST,
     C_TAIL_WAG_TICK_TOCK,
     C_TAIL_WAG_BURST,
+    STORY_TRACK_AND_LISTEN,
+    STORY_HIGH_TAIL_ACKNOWLEDGMENT,
+    STORY_BAMBOO_DOUBLE_CHECK,
+    STORY_INVITE_TAIL_CURL,
     C_COUNT,
 };
 
@@ -477,6 +484,14 @@ constexpr Clip kClips[C_COUNT] = {
     {"tail_wag_fast", kTailWagFast, std::size(kTailWagFast), true},
     {"tail_wag_tick_tock", kTailWagTickTock, std::size(kTailWagTickTock), true},
     {"tail_wag_burst", kTailWagBurst, std::size(kTailWagBurst), true},
+    {"story_track_and_listen", story_motion::kTrackAndListen,
+     std::size(story_motion::kTrackAndListen), true, true},
+    {"story_high_tail_acknowledgment", story_motion::kHighTailAcknowledgment,
+     std::size(story_motion::kHighTailAcknowledgment), true, true},
+    {"story_bamboo_double_check", story_motion::kBambooDoubleCheck,
+     std::size(story_motion::kBambooDoubleCheck), true, true},
+    {"story_invite_tail_curl", story_motion::kInviteTailCurl,
+     std::size(story_motion::kInviteTailCurl), true, true},
 };
 
 constexpr int8_t kFamily[kBehaviourCount][wzh_panda::kFamilyWidth] = {
@@ -489,23 +504,25 @@ constexpr int8_t kFamily[kBehaviourCount][wzh_panda::kFamilyWidth] = {
      STORY_TAIL_QUESTION, STORY_TAIL_PERISCOPE, STORY_PEEK_THEN_FLAG, STORY_TAIL_COMPASS,
      STORY_CURLED_LISTENING, STORY_QUESTION_ANSWER, -1},
     {C_EAT_SEARCH, C_EAT_CHEW, C_EAT_DELIGHT, REF_EAT_SEARCH, REF_EAT_CHEW, REF_EAT_LOOK_UP,
-     STORY_TASTE_AND_SHARE, STORY_BAMBOO_BALANCE, STORY_FOOD_PEEK, -1, -1, -1, -1, -1, -1, -1},
+     STORY_TASTE_AND_SHARE, STORY_BAMBOO_BALANCE, STORY_FOOD_PEEK, STORY_BAMBOO_DOUBLE_CHECK, -1,
+     -1, -1, -1, -1, -1},
     {C_BABY_SEEK, C_BABY_WIGGLE, C_BABY_COMFORT, REF_BABY_SEEK, REF_BABY_WIGGLE, REF_BABY_COMFORT,
      STORY_HIDE_AND_SEEK, STORY_TAIL_PEEK, STORY_PEEK_THEN_FLAG, STORY_HEAD_FIRST_GREETING,
      STORY_QUESTION_ANSWER, -1, -1, -1, -1, -1},
     {C_PROUD_DISPLAY, C_PROUD_PATROL, C_PROUD_CALL, REF_PROUD_DISPLAY, REF_PROUD_PATROL,
      REF_PROUD_CALL, STORY_TAIL_FAN, STORY_HIGH_TAIL_SALUTE, STORY_TAIL_COMPASS,
-     STORY_LEFT_RIGHT_INVITATION, -1, -1, -1, -1, -1, -1},
+     STORY_LEFT_RIGHT_INVITATION, STORY_HIGH_TAIL_ACKNOWLEDGMENT, -1, -1, -1, -1, -1},
     {C_NUZZLE, C_SHY_APPROACH, C_SOFT_CURL, C_AFFECTION_TAIL_WRAP, C_AFFECTION_PEEK,
      REF_AFFECTION_NUZZLE, REF_AFFECTION_SHY, REF_AFFECTION_CURL, STORY_CHEEK_TAIL_HUG,
-     STORY_TAIL_GIFT, STORY_CURLED_LISTENING, STORY_HEAD_FIRST_GREETING, STORY_PEEK_THEN_FLAG, -1,
-     -1, -1},
+     STORY_TAIL_GIFT, STORY_CURLED_LISTENING, STORY_HEAD_FIRST_GREETING, STORY_PEEK_THEN_FLAG,
+     STORY_INVITE_TAIL_CURL, -1, -1},
     {C_PLAY_WAG, C_PLAY_CHASE, C_PLAY_EIGHT, C_PLAYFUL_RIBBON, C_PLAYFUL_WELCOME, REF_PLAYFUL_WAG,
      REF_PLAYFUL_CHASE, REF_PLAYFUL_FIGURE8, REF_PLAYFUL_HIGH_SWEEP, STORY_RIBBON_EIGHT,
      STORY_TAIL_RAINBOW, STORY_RIBBON_BOW, STORY_LEFT_RIGHT_INVITATION, STORY_HEAD_FIRST_GREETING,
      STORY_QUESTION_ANSWER, -1},
     {C_AMBIENT_LISTEN, C_AMBIENT_RAIN, C_AMBIENT_SCENT, C_AMBIENT_STRETCH, REF_AMBIENT_LISTEN,
-     REF_AMBIENT_RAIN, REF_AMBIENT_SCENT, REF_AMBIENT_STRETCH, -1, -1, -1, -1, -1, -1, -1, -1},
+     REF_AMBIENT_RAIN, REF_AMBIENT_SCENT, REF_AMBIENT_STRETCH, STORY_TRACK_AND_LISTEN, -1, -1, -1,
+     -1, -1, -1, -1},
     {C_SETTLE, REF_SETTLE, STORY_CURL_GOODNIGHT, STORY_TAIL_NEST, -1, -1, -1, -1, -1, -1, -1, -1,
      -1, -1, -1, -1},
     {C_STARTLED, STORY_BRAVE_RETURN, STORY_TAIL_REASSURE, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
@@ -660,40 +677,62 @@ enum BodyClipId {
     BODY_COUNT,
 };
 constexpr Clip kBodyClips[BODY_COUNT] = {
-    {"body_shake_head", kBodyShakeHead, std::size(kBodyShakeHead), true},
-    {"body_look_left", kBodyLookLeft, std::size(kBodyLookLeft), false},
-    {"body_look_right", kBodyLookRight, std::size(kBodyLookRight), false},
-    {"body_wag_tail", kBodyWagTail, std::size(kBodyWagTail), true},
-    {"body_twist_neck", kBodyTwistNeck, std::size(kBodyTwistNeck), true},
-    {"body_head_center", kJointHeadCenterFrames, std::size(kJointHeadCenterFrames), false, true},
+    {"body_shake_head", kBodyShakeHead, std::size(kBodyShakeHead), true, false,
+     wzh_panda::kHeadAxis},
+    {"body_look_left", kBodyLookLeft, std::size(kBodyLookLeft), false, false, wzh_panda::kHeadAxis},
+    {"body_look_right", kBodyLookRight, std::size(kBodyLookRight), false, false,
+     wzh_panda::kHeadAxis},
+    {"body_wag_tail", kBodyWagTail, std::size(kBodyWagTail), true, false, wzh_panda::kTailAxes},
+    {"body_twist_neck", kBodyTwistNeck, std::size(kBodyTwistNeck), true, false,
+     wzh_panda::kHeadAxis},
+    {"body_head_center", kJointHeadCenterFrames, std::size(kJointHeadCenterFrames), false, true,
+     wzh_panda::kHeadAxis},
     {"body_head_sway_left", kJointHeadSwayLeftFrames, std::size(kJointHeadSwayLeftFrames), false,
-     true},
+     true, wzh_panda::kHeadAxis},
     {"body_head_sway_right", kJointHeadSwayRightFrames, std::size(kJointHeadSwayRightFrames), false,
-     true},
-    {"body_head_scan", kJointHeadScanFrames, std::size(kJointHeadScanFrames), false, true},
-    {"body_center", kJointCenterFrames, std::size(kJointCenterFrames), false, true},
-    {"body_tail_up", kJointTailUpFrames, std::size(kJointTailUpFrames), false, true},
-    {"body_tail_down", kJointTailDownFrames, std::size(kJointTailDownFrames), false, true},
-    {"body_tail_left", kJointTailLeftFrames, std::size(kJointTailLeftFrames), false, true},
-    {"body_tail_right", kJointTailRightFrames, std::size(kJointTailRightFrames), false, true},
-    {"body_tail_center", kJointTailCenterFrames, std::size(kJointTailCenterFrames), false, true},
-    {"body_tail_level", kJointTailLevelFrames, std::size(kJointTailLevelFrames), false, true},
+     true, wzh_panda::kHeadAxis},
+    {"body_head_scan", kJointHeadScanFrames, std::size(kJointHeadScanFrames), false, true,
+     wzh_panda::kHeadAxis},
+    {"body_center", kJointCenterFrames, std::size(kJointCenterFrames), false, true,
+     wzh_panda::kAllAxes},
+    {"body_tail_up", kJointTailUpFrames, std::size(kJointTailUpFrames), false, true,
+     wzh_panda::kTailHeightAxis},
+    {"body_tail_down", kJointTailDownFrames, std::size(kJointTailDownFrames), false, true,
+     wzh_panda::kTailHeightAxis},
+    {"body_tail_left", kJointTailLeftFrames, std::size(kJointTailLeftFrames), false, true,
+     wzh_panda::kTailSideAxis},
+    {"body_tail_right", kJointTailRightFrames, std::size(kJointTailRightFrames), false, true,
+     wzh_panda::kTailSideAxis},
+    {"body_tail_center", kJointTailCenterFrames, std::size(kJointTailCenterFrames), false, true,
+     wzh_panda::kTailAxes},
+    {"body_tail_level", kJointTailLevelFrames, std::size(kJointTailLevelFrames), false, true,
+     wzh_panda::kTailHeightAxis},
     {"body_tail_sway_left", kJointTailSwayLeftFrames, std::size(kJointTailSwayLeftFrames), false,
-     true},
+     true, wzh_panda::kTailSideAxis},
     {"body_tail_sway_right", kJointTailSwayRightFrames, std::size(kJointTailSwayRightFrames), false,
-     true},
-    {"body_tail_circle", kJointTailCircleFrames, std::size(kJointTailCircleFrames), false, true},
-    {"body_tail_eight", kJointTailEightFrames, std::size(kJointTailEightFrames), false, true},
-    {"body_tail_curl", kJointTailCurlFrames, std::size(kJointTailCurlFrames), false, true},
-    {"body_wag_tail_slow", kJointWagTailSlowFrames, std::size(kJointWagTailSlowFrames), false,
-     true},
-    {"body_tail_fan", kJointTailFanFrames, std::size(kJointTailFanFrames), false, true},
-    {"body_tail_bounce", kJointTailBounceFrames, std::size(kJointTailBounceFrames), false, true},
+     true, wzh_panda::kTailSideAxis},
+    {"body_tail_circle", kJointTailCircleFrames, std::size(kJointTailCircleFrames), false, true,
+     wzh_panda::kTailAxes},
+    {"body_tail_eight", kJointTailEightFrames, std::size(kJointTailEightFrames), false, true,
+     wzh_panda::kTailAxes},
+    {"body_tail_curl", kJointTailCurlFrames, std::size(kJointTailCurlFrames), false, true,
+     wzh_panda::kTailHeightAxis},
+    {"body_wag_tail_slow", kJointWagTailSlowFrames, std::size(kJointWagTailSlowFrames), false, true,
+     wzh_panda::kTailAxes},
+    {"body_tail_fan", kJointTailFanFrames, std::size(kJointTailFanFrames), false, true,
+     wzh_panda::kTailAxes},
+    {"body_tail_bounce", kJointTailBounceFrames, std::size(kJointTailBounceFrames), false, true,
+     wzh_panda::kTailHeightAxis},
 };
 
 // Dedicated short acknowledgements: fixed pad identity, no random mirroring.
 constexpr Keyframe kAck_touch1[] = {
-    {700, 158, 146, 96}, {420, 100, 64, 58}, {420, 42, 118, 128}, {900, 90, 90, 150}};
+    // Look toward the hand, lift the plume, then trace an arc while still looking.
+    {440, 135, 90, 147},
+    {680, 143, 48, 52},
+    {940, 138, 156, 18},
+    {680, 110, 136, 86},
+    {950, 90, 90, 150}};
 constexpr Keyframe kAck_touch2[] = {
     {700, 150, 162, 104}, {420, 74, 58, 56}, {420, 126, 126, 132}, {900, 90, 90, 150}};
 constexpr Keyframe kAck_touch3[] = {
@@ -853,8 +892,8 @@ bool PandaController::Initialize(PandaAudio* audio) {
     audio_ = audio;
     InitializeServos();
     action_queue_ = xQueueCreate(1, sizeof(ActionRequest));
-    if (action_queue_ == nullptr ||
-        xTaskCreate(TaskEntry, "panda_motion", 5120, this, 2, nullptr) != pdPASS) {
+    if (action_queue_ == nullptr || xTaskCreate(TaskEntry, "panda_motion", 5120, this,
+                                                kMotionTaskPriority, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start panda motion task");
         servo_output_.Release();
         return false;
@@ -908,17 +947,32 @@ void PandaController::OutputPose(const wzh_panda::Pose& requested) {
     const uint32_t now = esp_timer_get_time() / 1000;
     const auto state = pet_.Get(now);
     const float requested_gain = state.gentle || state.mode == wzh::PetMode::kQuiet ? .60f : 1.0f;
-    const float gain = quiet_center_.active() ? 1.f
-                       : clip_active_         ? std::min(clip_gain_, requested_gain)
-                                              : requested_gain;
+    const float gain = quiet_center_.active() ? 1.f : requested_gain;
+    const float entry =
+        gain < 1.f && clip_active_ && frame_ == 0
+            ? 1.f - wzh::SettlingProgress(float(now - frame_started_ms_) / frame_duration_ms_)
+            : 0.f;
     Pose target = requested;
-    target.head =
-        wzh::ExpressiveAngle(target.head, 90.0f, wzh::kPandaHeadMin, wzh::kPandaHeadMax, gain);
-    target.tail_lr = wzh::ExpressiveAngle(target.tail_lr, 90.0f, 6.0f, 174.0f, gain);
-    target.tail_ud = wzh::ExpressiveAngle(target.tail_ud, 150.0f, 0.0f, 180.0f, gain);
-    const float servo_ud = wzh::TailServoUd(target.tail_ud);
+    target.head = wzh::ExpressiveAngle(target.head, 90 + entry * (clip_origin_.head - 90),
+                                       wzh::kPandaHeadMin, wzh::kPandaHeadMax, gain);
+    target.tail_lr = wzh::ExpressiveAngle(target.tail_lr, 90 + entry * (clip_origin_.tail_lr - 90),
+                                          6, 174, gain);
+    target.tail_ud = wzh::ExpressiveAngle(target.tail_ud,
+                                          150 + entry * (clip_origin_.tail_ud - 150), 0, 180, gain);
+    const auto axes = clip_active_ && clip_ ? clip_->body_axes : 0;
+    if (axes) {
+        if (!(axes & wzh_panda::kHeadAxis))
+            target.head = last_output_pose_.head;
+        if (!(axes & wzh_panda::kTailSideAxis))
+            target.tail_lr = last_output_pose_.tail_lr;
+        if (!(axes & wzh_panda::kTailHeightAxis))
+            target.tail_ud = last_output_pose_.tail_ud;
+    }
     const float last_servo_ud =
         wzh::g_tail_ud_remap ? wzh::g_tail_servo_ud : last_output_pose_.tail_ud;
+    const float servo_ud = axes && !(axes & wzh_panda::kTailHeightAxis)
+                               ? last_servo_ud
+                               : wzh::TailServoUd(target.tail_ud);
     const uint32_t elapsed =
         last_output_ms_ == 0 ? kTickMs : std::min<uint32_t>(now - last_output_ms_, 50);
     const float allowed = wzh::kPetServoSpeed * elapsed / 1000.0f;
@@ -954,14 +1008,17 @@ uint32_t PandaController::FrameDuration(uint8_t frame) const {
         std::max({std::abs(to.head - from.head), std::abs(to.tail_lr - from.tail_lr),
                   std::abs(to.tail_ud - from.tail_ud)});
     uint32_t requested = static_cast<uint32_t>(clip_->frames[frame].duration_ms * tempo_);
-    if (std::strncmp(clip_->name, "body_", 5) != 0)
+    const bool expressive = std::strncmp(clip_->name, "body_", 5) != 0;
+    if (expressive)
         requested = wzh::MotionPhraseDuration(requested, motion_seed_, frame);
     if (travel > .1f && std::abs(to.head - 90) <= 2.f && std::abs(to.tail_lr - 90) <= 2.f &&
         std::abs(to.tail_ud - 150) <= 2.f)
         return std::max(requested, wzh::SettlingDuration(travel, 75.f));
+    // Reserve speed and acceleration for the plume's lead inside expressive beats.
+    const float paced_travel = expressive && frame + 1 < clip_->count ? 1.36f * travel : travel;
     return clip_->authored_dynamics
-               ? wzh::StoryFrameDuration(travel, requested, motion_seed_, frame)
-               : wzh::PetFrameDuration(travel, requested);
+               ? wzh::StoryFrameDuration(paced_travel, requested, motion_seed_, frame)
+               : wzh::PetFrameDuration(paced_travel, requested);
 }
 
 int PandaController::ChooseClip(Behaviour behaviour) {
@@ -1006,8 +1063,6 @@ void PandaController::StartClip(int clip_id, uint32_t now_ms) {
     pose_ = last_output_pose_;
     from_ = last_output_pose_;
     clip_origin_ = last_output_pose_;
-    const auto state = pet_.Get(now_ms);
-    clip_gain_ = state.gentle || state.mode == wzh::PetMode::kQuiet ? .60f : 1.0f;
     clip_ = clip;
     frame_ = 0;
     frame_started_ms_ = now_ms;
@@ -1028,6 +1083,7 @@ void PandaController::StartClip(int clip_id, uint32_t now_ms) {
         mirror_balance_ += mirror_ ? 1 : -1;
     }
     motion_seed_ = esp_random();
+    segment_.Reset();
     frame_duration_ms_ = FrameDuration(0);
     if (!request_active_.load()) {
         running_generation_ = intent_generation_.load();
@@ -1051,30 +1107,34 @@ void PandaController::UpdatePlayer(uint32_t now_ms) {
         }
         frame_duration_ms_ = FrameDuration(frame_);
     }
-    const Pose target = TargetPose(*clip_, frame_, mirror_, motion_seed_);
-    const Pose previous = frame_ == 0   ? from_
-                          : frame_ == 1 ? clip_origin_
-                                        : TargetPose(*clip_, frame_ - 2, mirror_, motion_seed_);
-    const Pose next =
-        frame_ + 1 < clip_->count ? TargetPose(*clip_, frame_ + 1, mirror_, motion_seed_) : target;
-    const uint32_t before = frame_ == 0 ? frame_duration_ms_ : FrameDuration(frame_ - 1);
-    const uint32_t after =
-        frame_ + 1 < clip_->count ? FrameDuration(frame_ + 1) : frame_duration_ms_;
+    segment_.Prepare(
+        frame_, clip_->count, from_, clip_origin_, frame_duration_ms_,
+        [this](uint8_t frame) { return TargetPose(*clip_, frame, mirror_, motion_seed_); },
+        [this](uint8_t frame) { return FrameDuration(frame); });
     const float t = static_cast<float>(now_ms - frame_started_ms_) / frame_duration_ms_;
-    pose_.head = wzh::MotionHermite(previous.head, from_.head, target.head, next.head, before,
-                                    frame_duration_ms_, after, t);
-    pose_.tail_lr = wzh::MotionHermite(previous.tail_lr, from_.tail_lr, target.tail_lr,
-                                       next.tail_lr, before, frame_duration_ms_, after, t);
-    pose_.tail_ud = wzh::MotionHermite(previous.tail_ud, from_.tail_ud, target.tail_ud,
-                                       next.tail_ud, before, frame_duration_ms_, after, t);
+    const float window = frame_ + 1 < clip_->count && std::strncmp(clip_->name, "body_", 5) != 0
+                             ? wzh::MotionPhaseWindow(t)
+                             : 0.f;
+    // A high plume unfolds lift-first. Another performance can turn to the
+    // hand first and let the plume follow. The return uses the common clock.
+    const bool lift_first = (wzh::MotionPhraseStyle(motion_seed_) & 1U) != 0;
+    const float head_t = t + (lift_first ? -.04f : .08f) * window;
+    const float side_t = t - .06f * window;
+    const float lift_t = t + (lift_first ? .08f : .015f) * window;
+    pose_.head = segment_.Sample(&Pose::head, head_t);
+    pose_.tail_lr = segment_.Sample(&Pose::tail_lr, side_t);
+    pose_.tail_ud = segment_.Sample(&Pose::tail_ud, lift_t);
 }
 
 wzh_panda::Behaviour PandaController::ClassifySound(int index) const {
     if (audio_ == nullptr) {
         return Behaviour::kCurious;
     }
-    const char* name = audio_->SoundName(index);
-    const int duration = audio_->SoundDurationMs(index);
+    wzh::AudioFileInfo file{};
+    if (!audio_->GetSoundInfo(index, file))
+        return Behaviour::kCurious;
+    const char* name = file.name;
+    const auto duration = file.duration_ms;
     switch (wzh::ClassifySoundKind(name, "animal")) {
         case wzh::SoundKind::kSleep:
             return Behaviour::kSettle;
@@ -1153,14 +1213,15 @@ wzh_panda::Pose PandaController::ApplyAudioMotion(const wzh_panda::Pose& pose,
     const auto offset =
         voice_motion_.Update(wzh::VoiceMechanism::kTail, audio.playing && !body_control,
                              audio.level, audio.attack, now_ms, speech_intent_.load());
-    const bool reserve = audio.playing && (!request_active_.load() ||
-                                           running_priority_.load() != wzh::PetPriority::kExplicit);
+    const bool reserve =
+        audio.playing && !body_control &&
+        (!request_active_.load() || running_priority_.load() != wzh::PetPriority::kExplicit);
     if (reserve) {
-        // Keep most of the clip's own large pose during speech; the voice
-        // offsets are layered on top instead of replacing the gesture.
-        base = {90 + (pose.head - 90) * .45f * std::max(0.f, 1 - std::abs(offset[0]) / 82),
-                90 + (pose.tail_lr - 90) * .35f * std::max(0.f, 1 - std::abs(offset[1]) / 84),
-                150 + (pose.tail_ud - 150) * .20f * std::max(0.f, 1 - std::abs(offset[2]) / 136)};
+        // Keep a small expression bias so the speaking tail can return to its
+        // sitting angle even when an emotion clip was already lifting it.
+        base = {90 + (pose.head - 90) * .25f * std::max(0.f, 1 - std::abs(offset[0]) / 60),
+                90 + (pose.tail_lr - 90) * .24f * std::max(0.f, 1 - std::abs(offset[1]) / 84),
+                150 + (pose.tail_ud - 150) * .08f * std::max(0.f, 1 - std::abs(offset[2]) / 136)};
     }
     if (reserve)
         return {std::clamp(base.head + offset[0], 9.f, 171.f),
@@ -1245,6 +1306,7 @@ void PandaController::Task() {
     TickType_t motion_tick = xTaskGetTickCount();
     wzh::StartupGreetingGate startup(now_ms);
     const uint32_t startup_origin_ms = now_ms;
+    uint32_t last_idle_interaction = wzh::IdleInteractionGeneration();
     bool startup_sound_pending = false;
     bool startup_sound_started = false;
     static constexpr const char* kStartupSounds[] = {"熊猫撒娇声音", "可爱的熊猫幼崽发声",
@@ -1252,15 +1314,19 @@ void PandaController::Task() {
     static constexpr int kStartupClips[] = {C_PLAYFUL_WELCOME, C_BABY_WIGGLE, C_PLAYFUL_RIBBON};
     const unsigned startup_variant = esp_random() % std::size(kStartupSounds);
     // Audio-first autonomous scores yield immediately to touch, voice and protection.
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-    uint32_t last_idle_interaction = wzh::IdleInteractionGeneration();
-#endif
     while (true) {
         if (shutdown_requested_.load()) {
             xQueueReset(action_queue_);
             ParkForShutdown();
         }
+        const auto previous_tick_ms = now_ms;
         now_ms = esp_log_timestamp();
+        const auto tick_gap_ms = now_ms - previous_tick_ms;
+        if (tick_gap_ms >= 250 && (speaking_.load() || servo_output_.powered())) {
+            ESP_LOGW(TAG, "Motion task tick gap: %lu ms (speaking=%d servo_powered=%d)",
+                     static_cast<unsigned long>(tick_gap_ms), speaking_.load(),
+                     servo_output_.powered());
+        }
         if (tutorial_feedback_pending_.load() &&
             now_ms - tutorial_feedback_requested_ms_.load() >= 250 &&
             uxQueueMessagesWaiting(action_queue_) == 0 && !request_active_.load() &&
@@ -1280,43 +1346,52 @@ void PandaController::Task() {
             running_speech_bound_ = false;
         }
         PollInteraction(now_ms);
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-        const auto activity = wzh::IdleInteractionGeneration();
-        if (activity != last_idle_interaction) {
-            last_idle_interaction = activity;
-            autoplay_.Engage(now_ms, esp_random(), false);
+        const uint32_t idle_interaction = wzh::IdleInteractionGeneration();
+        if (idle_interaction != last_idle_interaction) {
+            last_idle_interaction = idle_interaction;
+            autoplay_.Engage(now_ms, esp_random());
         }
-#endif
         const auto pet_state = pet_.Get(now_ms);
         autoplay_.SetPaused(now_ms, conversation_active_.load() || shutdown_requested_.load() ||
                                         servo_output_.blocked() || !pet_state.motion);
+        const bool startup_low_battery = (servo_output_.faults() & wzh::kLowBattery) != 0;
         if (startup_sound_pending &&
-            (conversation_active_.load() || shutdown_requested_.load() ||
+            (conversation_active_.load() || shutdown_requested_.load() || startup_low_battery ||
              last_request_us_.load() > 0 || pet_state.mode != wzh::PetMode::kNormal ||
              !pet_state.motion || now_ms - startup_origin_ms >= 30000 ||
              Application::GetInstance().IsVoiceEnrollmentActive() ||
              Application::GetInstance().IsExternalVoicePreviewActive())) {
             startup_sound_pending = false;
         }
-        if (startup_sound_started && (conversation_active_.load() || shutdown_requested_.load() ||
-                                      last_request_us_.load() > 0 || !pet_state.motion ||
-                                      Application::GetInstance().IsVoiceEnrollmentActive() ||
-                                      Application::GetInstance().IsExternalVoicePreviewActive())) {
+        if (startup_sound_started &&
+            (conversation_active_.load() || shutdown_requested_.load() || startup_low_battery ||
+             last_request_us_.load() > 0 || !pet_state.motion ||
+             Application::GetInstance().IsVoiceEnrollmentActive() ||
+             Application::GetInstance().IsExternalVoicePreviewActive())) {
             startup_sound_started = false;
         }
-        // Remember preemption even while battery protection blocks movement.
+        // Record why startup did not reach its one-shot motion.
+        const bool startup_was_pending = startup.Pending();
         startup.Due(now_ms, false,
                     conversation_active_.load() || shutdown_requested_.load() ||
-                        last_request_us_.load() > 0 || pet_state.mode != wzh::PetMode::kNormal ||
+                        startup_low_battery || pet_state.mode != wzh::PetMode::kNormal ||
                         Application::GetInstance().IsVoiceEnrollmentActive() ||
                         Application::GetInstance().IsExternalVoicePreviewActive());
+        if (startup_was_pending && !startup.Pending())
+            ESP_LOGW(TAG,
+                     "Startup gesture skipped: elapsed=%lums blocked=%d mode=%d conversation=%d "
+                     "shutdown=%d",
+                     static_cast<unsigned long>(now_ms - startup_origin_ms),
+                     servo_output_.blocked(), static_cast<int>(pet_state.mode),
+                     conversation_active_.load(), shutdown_requested_.load());
         if (MotionInterrupted()) {
             clip_active_ = false;
             request_active_.store(false);
             running_speech_bound_ = false;
         }
         const bool offline = !conversation_active_.load();
-        if (!startup.Pending() && !startup_sound_pending && !startup_sound_started)
+        if (!wzh::StartupGreetingFinished() && !startup.Pending() && !startup_sound_pending &&
+            !startup_sound_started && !clip_active_)
             wzh::MarkStartupGreetingComplete();
         if (servo_output_.blocked() || !pet_state.motion) {
             CancelSoundMotion();
@@ -1351,7 +1426,7 @@ void PandaController::Task() {
             CancelSoundMotion();
             autoplay_.Busy(now_ms, esp_random());
             bool sound_started = false;
-            tutorial_motion_active_ = request.tutorial_shake_head;
+            tutorial_motion_active_ = request.tutorial_step;
             running_generation_ = request.generation;
             running_priority_.store(request.priority);
             running_speech_bound_ = request.speech_bound;
@@ -1360,17 +1435,21 @@ void PandaController::Task() {
             // finishes. Stop/rest/conversation still cancel playback explicitly.
             if (request.interaction != wzh::PetInteraction::kNone && !conversation_active_.load() &&
                 audio_ != nullptr && pet_.CanPlayInteractionSound(now_ms)) {
-                if (audio_->PlayInteractionSound(request.interaction)) {
+                const bool touch =
+                    !request.tutorial_step && wzh::IsTouchInteraction(request.interaction);
+                if ((!touch || esp_random() % 3 == 0) &&
+                    audio_->PlayInteractionSound(request.interaction)) {
                     pet_.InteractionSoundStarted(now_ms);
                     sound_started = true;
+                } else if (touch) {
+                    wzh::RequestInteractionPrompt(wzh::TouchPromptFor(request.interaction, true));
                 }
             }
-            if (sound_started && !request.tutorial_shake_head) {
+            if (sound_started && !request.tutorial_step) {
                 clip_active_ = false;
             } else if (request.is_body) {
                 const int clip_id =
-                    request.interaction != wzh::PetInteraction::kNone &&
-                            !request.tutorial_shake_head
+                    request.interaction != wzh::PetInteraction::kNone && !request.tutorial_step
                         ? static_cast<int>(C_COUNT) + BODY_COUNT +
                               interaction_motion_.Select(request.interaction, esp_random())
                         : static_cast<int>(C_COUNT) +
@@ -1391,27 +1470,29 @@ void PandaController::Task() {
             }
         }
 
+        // Keep the tutorial demonstration while its selected audio plays.
         const bool local_motion = tutorial_motion_active_ ? false : UpdateSoundMotion(now_ms);
         autoplay_.ObservePlayback(
             now_ms, clip_active_ || local_motion || (audio_ != nullptr && audio_->Playing()),
             esp_random());
         if (!local_motion && (audio_ == nullptr || !audio_->Playing()))
             autonomous_playback_ = false;
-        // Motion starts as soon as the safety gate permits; setup audio never delays it.
-        const bool startup_interrupted = conversation_active_.load() ||
-                                         shutdown_requested_.load() || last_request_us_.load() > 0;
-        const bool startup_ready = !request_active_.load() && !clip_active_ && !local_motion &&
+        // Wait for the power-on prompt to drain before the startup gesture.
+        const bool startup_interrupted = conversation_active_.load() || shutdown_requested_.load();
+        const bool startup_ready = startup.Pending() && wzh::StartupGreetingAudioReady() &&
+                                   Application::GetInstance().GetAudioService().IsPlaybackIdle() &&
+                                   !request_active_.load() && !clip_active_ && !local_motion &&
                                    uxQueueMessagesWaiting(action_queue_) == 0;
         if (startup.Due(now_ms, startup_ready, startup_interrupted)) {
             startup.Accepted();
             running_generation_ = intent_generation_.load();
             running_speech_bound_ = false;
             StartClip(kStartupClips[startup_variant], now_ms);
-            startup_sound_pending = true;
+            startup_sound_pending = !wzh::StartupOnboardingPending();
             autoplay_.Busy(now_ms, esp_random());
             ESP_LOGI(TAG, "Startup gesture started");
         }
-        // Queue the matching sound once setup audio is ready; never hold up motion.
+        // Returning users may also hear the matching existing sound.
         if (startup_sound_pending && audio_ != nullptr && pet_state.local_sound &&
             wzh::StartupGreetingAudioReady() && !audio_->Playing() &&
             Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
@@ -1421,19 +1502,18 @@ void PandaController::Task() {
             startup_sound_started = true;
             autonomous_playback_ = true;
         }
-        if (!startup.Pending() && !startup_sound_pending &&
+        if (!startup.Pending() && !startup_sound_pending && !clip_active_ &&
             (!startup_sound_started ||
-             (!local_motion && !clip_active_ && audio_ != nullptr && !audio_->Playing() &&
+             (!local_motion && audio_ != nullptr && !audio_->Playing() &&
               Application::GetInstance().GetAudioService().IsPlaybackIdle()))) {
-            wzh::MarkStartupGreetingComplete();
+            startup_sound_started = false;
+            if (!wzh::StartupGreetingFinished())
+                wzh::MarkStartupGreetingComplete();
         }
         if (autoplay_.Due(now_ms,
-                          offline && pet_state.local_sound && !startup_sound_pending &&
-                              !wzh::IsOnboardingActive() &&
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-                              !wzh::IdleReminderBlocksAutoplay() &&
-#endif
-                              !servo_output_.powered() && !clip_active_ &&
+                          offline && pet_state.local_sound && !wzh::IsOnboardingActive() &&
+                              wzh::StartupGreetingAudioReady() && !startup.Pending() &&
+                              !startup_sound_pending && !servo_output_.powered() && !clip_active_ &&
                               !request_active_.load() && !local_motion &&
                               (audio_ == nullptr || !audio_->Playing()),
                           esp_random())) {
@@ -1459,11 +1539,9 @@ void PandaController::Task() {
 
         // 在线说话使用真实 TTS 包络，动作助手负责平滑和有限语句编排，
         // 避免把每个音节的 attack 尖峰直接变成头尾抖动。
-        bool prompt_voice = wzh::IsOnboardingVoiceMotionActive();
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-        prompt_voice = prompt_voice || wzh::IsIdleReminderVoiceActive();
-#endif
-        if ((!offline && (speaking_.load() || speech_tail_.load())) || prompt_voice) {
+        const bool tutorial_voice =
+            (wzh::IsOnboardingVoiceMotionActive() || wzh::IdleMissVoiceMotionActive());
+        if ((!offline && (speaking_.load() || speech_tail_.load())) || tutorial_voice) {
             PandaMotionData tts =
                 audio_ != nullptr ? audio_->GetTtsMotionData() : PandaMotionData{};
             if (tts.playing) {
@@ -1473,16 +1551,17 @@ void PandaController::Task() {
             }
         }
 
-        if (offline && !prompt_voice) {
+        if (offline && !tutorial_voice) {
             motion = {};  // Offline gestures own their finite choreography.
         }
-        // Idle life: when nothing else owns the output, start a small idle clip
-        // every few seconds so the tail never stays parked at neutral.
-        const bool idle_eligible = !conversation_active_.load() && pet_state.motion &&
-                                   !request_active_.load() && !clip_active_ && !motion.playing &&
-                                   !local_motion && !servo_output_.powered() &&
-                                   !wzh::IsOnboardingActive();
-        if (idle_life_.Due(now_ms, idle_eligible, esp_random())) {
+        // Standalone clips remain available in legacy silent mode.
+        const bool idle_eligible =
+            !conversation_active_.load() && pet_state.motion && !request_active_.load() &&
+            !clip_active_ && !motion.playing && !local_motion && !servo_output_.powered() &&
+            (audio_ == nullptr || !audio_->Playing()) && !startup.Pending() &&
+            !startup_sound_pending && !wzh::IsOnboardingActive();
+        if (idle_life_.Due(now_ms, idle_eligible && autoplay_.Legacy() && !pet_state.local_sound,
+                           esp_random())) {
             static constexpr Behaviour kIdleFamilies[] = {Behaviour::kIdle, Behaviour::kCurious,
                                                           Behaviour::kAmbient};
             StartClip(ChooseClip(kIdleFamilies[irnd(std::size(kIdleFamilies))]), now_ms);
@@ -1499,7 +1578,7 @@ void PandaController::Task() {
         if (clip_active_ && !motion.playing) {
             AddMicroMotion(expressive, now_ms, 1.0f);
         }
-        const wzh_panda::Pose out = ApplyAudioMotion(expressive, motion, now_ms);
+        const Pose out = ApplyAudioMotion(expressive, motion, now_ms);
         if (clip_active_ || motion.playing) {
             quiet_center_.Reset();
             last_motion_ms_ = now_ms;
@@ -1577,6 +1656,7 @@ bool PandaController::HandleBodyCommand(const std::string& name) {
         return false;
     const bool accepted = TriggerBodyAction(action);
     if (accepted) {
+        autoplay_.Engage(esp_timer_get_time() / 1000, esp_random());
         ESP_LOGI(TAG, "Local joint command=%s accepted", BodyActionName(action));
     } else {
         ESP_LOGW(TAG, "Local joint command=%s rejected", BodyActionName(action));
@@ -1758,6 +1838,7 @@ void PandaController::SetConversationActive(bool active) {
     if (!changed) {
         return;
     }
+    pet_.ResetTouch();
     ESP_LOGI(TAG, "Mode changed to %s",
              active ? "online/conversation" : "offline/interaction-wait");
     if (!active) {
@@ -2013,6 +2094,7 @@ bool PandaController::HandlePetControl(wzh::PetControl control, bool respond) {
     const bool paused = control == wzh::PetControl::kStop || control == wzh::PetControl::kRest;
     servo_output_.SetFault(wzh::kPetPaused, paused);
     if (control == wzh::PetControl::kWake) {
+        autoplay_.Engage(esp_timer_get_time() / 1000, esp_random());
         servo_output_.SetFault(wzh::kMotionTimeout, false);
         if (respond) {
             TriggerAction(PandaAction::kDiscover, !conversation_active_.load(),
@@ -2048,13 +2130,14 @@ bool PandaController::TriggerOnboardingFeedback(uint8_t step) {
                                          : wzh::PetInteraction::kTouch1;
     tutorial_feedback_requested_ms_.store(static_cast<uint32_t>(esp_timer_get_time() / 1000));
     tutorial_feedback_pending_.store(true);
-    if (QueueInteraction(interaction, step == 3))
+    if (QueueInteraction(interaction, (step == 2 || step == 3) ? step : 0))
         return true;
     tutorial_feedback_pending_.store(false);
     return false;
 }
 
-bool PandaController::QueueInteraction(wzh::PetInteraction interaction, bool tutorial_shake_head) {
+bool PandaController::QueueInteraction(wzh::PetInteraction interaction, uint8_t tutorial_step,
+                                       wzh::PetPriority priority) {
     PandaBodyAction body = PandaBodyAction::kShakeHead;
     switch (interaction) {
         case wzh::PetInteraction::kTouch1:
@@ -2085,10 +2168,12 @@ bool PandaController::QueueInteraction(wzh::PetInteraction interaction, bool tut
         default:
             return false;
     }
+    if (tutorial_step == 2)
+        body = PandaBodyAction::kWagTail;
     ActionRequest request{static_cast<PandaAction>(body), false, true};
     request.interaction = interaction;
-    request.tutorial_shake_head = tutorial_shake_head;
-    const bool accepted = QueueRequest(request, wzh::PetPriority::kExplicit);
+    request.tutorial_step = tutorial_step;
+    const bool accepted = QueueRequest(request, priority);
     if (accepted) {
         ESP_LOGD(TAG, "Interaction=%s accepted", wzh::InteractionName(interaction));
     } else {
@@ -2114,8 +2199,10 @@ bool PandaController::HandleSensorEvent(int event) {
             return false;
         const bool accepted =
             TriggerAction(PandaAction::kDiscover, false, wzh::PetPriority::kSensor);
-        if (accepted)
+        if (accepted) {
             pet_.SensorAccepted(now);
+            autoplay_.Engage(now, esp_random());
+        }
         return accepted;
     }
     if (!pet_.Get(now).motion)
@@ -2130,15 +2217,16 @@ bool PandaController::HandleSensorEvent(int event) {
                              : kind == wzh::Sensors::Event::kFlipped
                                  ? wzh::PetInteraction::kFlipped
                                  : wzh::PetInteraction::kPutDown;
-    const bool accepted = QueueInteraction(interaction);
+    const bool accepted = QueueInteraction(interaction, 0, wzh::PetPriority::kSensor);
     if (accepted) {
         pet_.Gentle(now, kind == wzh::Sensors::Event::kPutDown ? 1800 : 3500);
+        autoplay_.Engage(now, esp_random());
     }
     return accepted;
 }
 
 void PandaController::HandleAssistantSpeech(const char* text) {
-    if (text == nullptr || !conversation_active_.load()) {
+    if (text == nullptr || !conversation_active_.load() || voice_tts::IsToolStatus(text)) {
         return;
     }
     speech_intent_.store(wzh::SpeechIntentFromText(text));
@@ -2185,8 +2273,13 @@ bool PandaController::React(wzh::PetReaction reaction, wzh::PetPriority priority
 void PandaController::PollInteraction(uint32_t now) {
     const auto touch = pet_.PollTouchEvent(now);
     if (touch.response != wzh::TouchResponse::kNone) {
-        if (QueueInteraction(touch.interaction()))
-            autoplay_.Engage(now, esp_random(), false);
+        if (QueueInteraction(touch.interaction())) {
+            autoplay_.Engage(now, esp_random());
+        } else if (!conversation_active_.load() &&
+                   wzh::BatteryOnlyMotionBlock(servo_output_.faults()) &&
+                   pet_.CanPlayInteractionSound(now)) {
+            wzh::RequestInteractionPrompt(wzh::TouchPromptFor(touch.interaction(), true));
+        }
     }
     int expression = pending_expression_.load();
     if (expression >= 0 && now - expression_since_.load() >= 2500) {

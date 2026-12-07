@@ -29,17 +29,21 @@ bool IsVoiceEnrollmentActive()const{return false;}bool IsExternalVoicePreviewAct
 #include <string>
 #include <vector>
 void(*worker)(void*)=nullptr;void* worker_arg=nullptr;
-int xTaskCreate(void(*f)(void*),const char*,int,void* a,int,void**){worker=f;worker_arg=a;return 1;}
+bool create_fails=false;
+int xTaskCreate(void(*f)(void*),const char*,int,void* a,int,void**){
+ if(create_fails)return 0;
+ worker=f;worker_arg=a;return 1;}
 void vTaskDelete(void*){}
 namespace voice_tts {
 std::string recorded_name,current_voice;size_t recorded_samples=0;std::vector<std::string> actions;
+int list_calls=0;
 std::string LoadAliVoice(){return current_voice;}
 bool VoiceResetActive(){return false;}
 bool IsValidVoiceName(const std::string& n){return !n.empty()&&n.find('\0')==std::string::npos;}
 VoiceOperation EnrollManagedVoice(const int16_t* pcm,size_t n,const std::string& name,const std::function<bool()>& cancelled,std::string& id){
  if(cancelled())return VoiceOperation::kCancelled;
  assert(pcm[0]==1234);recorded_samples=n;recorded_name=name;id="id";return VoiceOperation::kOk;}
-VoiceOperation ListManagedVoices(std::vector<ManagedVoice>& v){v={{"id","name",false}};return VoiceOperation::kOk;}
+VoiceOperation ListManagedVoices(std::vector<ManagedVoice>& v){++list_calls;v={{"id","name",false}};return VoiceOperation::kOk;}
 VoiceOperation RenameManagedVoice(const std::string&,const std::string&){return VoiceOperation::kOk;}
 VoiceOperation DeleteManagedVoice(const std::string& id){actions.push_back("delete:"+id);return VoiceOperation::kOk;}
 VoiceOperation SelectManagedVoice(const std::string& id){actions.push_back("select:"+id);current_voice=id;return VoiceOperation::kOk;}
@@ -48,11 +52,16 @@ int main(){using namespace voice_tts;VoiceWeb web;
  uint8_t bad[2]={1,'x'};assert(!web.Upload(bad,sizeof(bad)));
  const size_t n=16000*6;auto* data=(uint8_t*)std::malloc(1+3+n*2);
  data[0]=3;std::memcpy(data+1,"abc",3);data[4]=0xd2;data[5]=0x04;
- assert(web.Upload(data,1+3+n*2));assert(!web.Command("list","",""));assert(worker);
+ create_fails=true;
+ assert(!web.Upload(data,1+3+n*2)&&!web.Busy()&&data[0]==3&&data[4]==0xd2);
+ create_fails=false;
+ const auto upload=web.Upload(data,1+3+n*2);
+ assert(upload&&!web.Command("list","","")&&worker);
  worker(worker_arg);assert(recorded_samples==n&&recorded_name=="abc");
  cJSON* root=cJSON_CreateObject();web.AddStatus(root);
  assert(!cJSON_IsTrue(cJSON_GetObjectItem(root,"voice_management_busy")));
  assert(!std::strcmp(cJSON_GetObjectItem(root,"voice_management_status")->valuestring,"ok"));
+ assert(cJSON_GetObjectItem(root,"voice_management_request")->valuedouble==upload);
  assert(cJSON_GetArraySize(cJSON_GetObjectItem(root,"voice_catalog"))==1);cJSON_Delete(root);
  assert(!web.Cancel());
  auto* cancelled_data=(uint8_t*)std::malloc(1+3+n*2);
@@ -70,9 +79,12 @@ int main(){using namespace voice_tts;VoiceWeb web;
  assert(request);
  const auto verify_result=[&](const char* expected){
   auto* status=cJSON_CreateObject();web.AddStatus(status);
-  auto* item=cJSON_GetArrayItem(cJSON_GetObjectItem(status,"voice_operations"),0);
-  assert(cJSON_GetObjectItem(item,"request")->valuedouble==request);
-  assert(!std::strcmp(cJSON_GetObjectItem(item,"status")->valuestring,expected));
+  const cJSON* item=nullptr;
+  const cJSON* candidate;
+  cJSON_ArrayForEach(candidate,cJSON_GetObjectItem(status,"voice_operations")){
+   if(cJSON_GetObjectItem(candidate,"request")->valuedouble==request)item=candidate;
+  }
+  assert(item&&!std::strcmp(cJSON_GetObjectItem(item,"status")->valuestring,expected));
   cJSON_Delete(status);
  };
  verify_result("busy");
@@ -85,6 +97,9 @@ int main(){using namespace voice_tts;VoiceWeb web;
  assert(!cJSON_GetObjectItem(root,"voice_operations")&&!cJSON_GetObjectItem(root,"voice_catalog"));
  cJSON_Delete(root);
  assert(actions.size()==2&&actions[0]=="select:longanhuan_v3.1"&&actions[1]=="delete:id");
+ const int before=list_calls;
+ assert(web.Command("select","xiaozhi-native",""));worker(worker_arg);
+ assert(list_calls==before&&current_voice=="xiaozhi-native");
 }
 ''')
             json=ROOT/'managed_components/espressif__cjson/cJSON';voice=ROOT/'main/boards/common/wzh/voice_tts'

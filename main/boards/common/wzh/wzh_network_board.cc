@@ -1,11 +1,12 @@
 #include "wzh_network_board.h"
 
 #if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
-#include "application.h"
 #include "../../wzh_dinosaur/dinosaur_cellular.h"
+#include "application.h"
+#include "ssid_manager.h"
 #include "wifi_manager.h"
+#include "wzh_system_prompts.h"
 
-#include <cstring>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -13,12 +14,14 @@
 #include <freertos/task.h>
 #include <material_symbols.h>
 #include <nvs.h>
+#include <cstring>
 #include <utility>
 
 namespace wzh {
 namespace {
 constexpr char TAG[] = "WzhNetwork";
-}
+constexpr int64_t kCellularRecoveryUs = 15'000'000;
+}  // namespace
 
 NetworkBoard::NetworkBoard() : cellular_(std::make_unique<DinosaurCellular>()) {}
 NetworkBoard::~NetworkBoard() = default;
@@ -26,10 +29,17 @@ NetworkBoard::~NetworkBoard() = default;
 void NetworkBoard::StartNetwork() {
     const bool saved = LoadCellularPreference();
     cellular_saved_.store(saved);
-    network_.store(saved ? NetworkChoice::kCellular : NetworkChoice::kWifi);
-    // Always detect the hardware. Only an explicitly saved choice allows
-    // the modem task to register and use the data connection.
-    cellular_->SetPaused(!saved);
+    // The reference 270-degree build probes 4G on a fresh device. Existing
+    // mini program Wi-Fi credentials retain their route until the user switches.
+#if CONFIG_WZH_DINOSAUR_270_SERVO
+    const bool start_cellular = saved || !SsidManager::GetInstance().HasSavedNetwork();
+#else
+    const bool start_cellular = saved;
+#endif
+    network_.store(start_cellular ? NetworkChoice::kCellular : NetworkChoice::kWifi);
+    if (start_cellular)
+        cellular_recovery_deadline_us_ = esp_timer_get_time() + kCellularRecoveryUs;
+    cellular_->SetPaused(!start_cellular);
     WifiBoard::StartNetwork();
     if (!cellular_->Start(
             [this](NetworkEvent event, const std::string& data) {
@@ -40,17 +50,25 @@ void NetworkBoard::StartNetwork() {
                         ForwardNetworkEvent(event, data);
                 });
             },
-            [this](bool detected) {
+            [this, saved](bool detected) {
                 if (!detected)
-                    Application::GetInstance().Schedule([this]() { FallbackToWifi(); });
+                    Application::GetInstance().Schedule([this, saved]() { FallbackToWifi(saved); });
             })) {
-        FallbackToWifi();
+        FallbackToWifi(saved);
     }
 }
 
 bool NetworkBoard::DeferWifiStationStart() const { return UsesCellularNetwork(); }
-bool NetworkBoard::UsesCellularNetwork() const { return network_.load() == NetworkChoice::kCellular; }
+bool NetworkBoard::UsesCellularNetwork() const {
+    return network_.load() == NetworkChoice::kCellular;
+}
 bool NetworkBoard::HasCellularModem() const { return !cellular_->Absent(); }
+bool NetworkBoard::IsNetworkProbing() const { return transport_trial_.load(); }
+const char* NetworkBoard::GetCellularOfflineHint() const { return cellular_->GetOfflineHint(); }
+void NetworkBoard::RequestNetworkRecheck() {
+    if (UsesCellularNetwork())
+        cellular_->RequestRecheck();
+}
 bool NetworkBoard::HasSavedCellularNetwork() const { return cellular_saved_.load(); }
 bool NetworkBoard::ClearNetworkPreference() { return SaveCellularPreference(false); }
 size_t NetworkBoard::GetProtocolPayloadLimit() const { return UsesCellularNetwork() ? 1024 : 0; }
@@ -87,15 +105,14 @@ const char* NetworkBoard::ConnectCellularNetwork() {
     CompleteTransportTrial(saved ? NetworkChoice::kCellular : network_.load());
     if (saved)
         return nullptr;
-    return ready ? "4G 已连接，保存设置失败" : "4G 连接超时，请检查 SIM 卡和信号";
+    return ready ? "4G 已连接，保存设置失败" : GetCellularOfflineHint();
 }
 
 bool NetworkBoard::BeginWifiNetworkTrial() {
-    if (!UsesCellularNetwork())
-        return true;
     if (!BeginTransportTrial())
         return false;
-    cellular_->SetPaused(true);
+    if (UsesCellularNetwork())
+        cellular_->SetPaused(true);
     return true;
 }
 
@@ -106,8 +123,8 @@ bool NetworkBoard::FinishWifiNetworkTrial(bool connected) {
             WifiManager::GetInstance().StopStation();
             cellular_->SetPaused(false);
         }
-        CompleteTransportTrial(saved ? NetworkChoice::kWifi : NetworkChoice::kCellular);
     }
+    CompleteTransportTrial(saved ? NetworkChoice::kWifi : network_.load());
     return !connected || saved;
 }
 
@@ -115,7 +132,7 @@ const char* NetworkBoard::GetNetworkStateIcon() {
     if (!UsesCellularNetwork())
         return WifiBoard::GetNetworkStateIcon();
     return cellular_->IsReady() ? MATERIAL_SYMBOLS_SIGNAL_CELLULAR_ALT
-                               : MATERIAL_SYMBOLS_ANDROID_CELL_4_BAR_OFF;
+                                : MATERIAL_SYMBOLS_ANDROID_CELL_4_BAR_OFF;
 }
 
 bool NetworkBoard::LoadCellularPreference() {
@@ -149,14 +166,17 @@ bool NetworkBoard::SaveCellularPreference(bool cellular) {
 }
 
 bool NetworkBoard::BeginTransportTrial() {
+    if (transport_trial_.exchange(true))
+        return false;
     StaticSemaphore_t completion_storage;
     auto done = xSemaphoreCreateBinaryStatic(&completion_storage);
     bool prepared = false;
     Application::GetInstance().PrepareNetworkTransportSwitch([this, done, &prepared](bool ok) {
         if (ok && !IsNetworkShuttingDown()) {
-            transport_trial_.store(true);
             ForwardNetworkEvent(NetworkEvent::Disconnected);
             prepared = true;
+        } else {
+            transport_trial_.store(false);
         }
         xSemaphoreGive(done);
     });
@@ -166,13 +186,16 @@ bool NetworkBoard::BeginTransportTrial() {
 }
 
 void NetworkBoard::CompleteTransportTrial(NetworkChoice choice) {
-    network_.store(choice);
-    transport_trial_.store(false);
     Application::GetInstance().Schedule([this, choice]() {
-        if (network_.load() != choice || !IsNetworkAvailable())
+        network_.store(choice);
+        transport_trial_.store(false);
+        if (!IsNetworkAvailable()) {
+            if (choice == NetworkChoice::kCellular)
+                cellular_recovery_deadline_us_ = esp_timer_get_time() + kCellularRecoveryUs;
             return;
-        const auto name = choice == NetworkChoice::kCellular ? "4G"
-                                                            : WifiManager::GetInstance().GetSsid();
+        }
+        const auto name =
+            choice == NetworkChoice::kCellular ? "4G" : WifiManager::GetInstance().GetSsid();
         ForwardNetworkEvent(NetworkEvent::Connected, name);
     });
 }
@@ -181,8 +204,11 @@ void NetworkBoard::ForwardNetworkEvent(NetworkEvent event, const std::string& da
     if (UsesCellularNetwork() && event == NetworkEvent::Connected) {
         if (!cellular_->IsReady() || std::exchange(cellular_connected_reported_, true))
             return;
+        cellular_recovery_deadline_us_ = 0;
     } else if (event == NetworkEvent::Disconnected) {
         cellular_connected_reported_ = false;
+        if (UsesCellularNetwork() && cellular_recovery_deadline_us_ == 0)
+            cellular_recovery_deadline_us_ = esp_timer_get_time() + kCellularRecoveryUs;
     }
     if (cloud_network_callback_)
         cloud_network_callback_(event, data);
@@ -198,12 +224,67 @@ void NetworkBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
     });
 }
 
-void NetworkBoard::FallbackToWifi() {
-    if (IsNetworkShuttingDown() || !UsesCellularNetwork() || transport_trial_.load())
+void NetworkBoard::FallbackToWifi(bool announce) {
+    if (IsNetworkShuttingDown() || !UsesCellularNetwork() || cellular_->IsReady() ||
+        transport_trial_.exchange(true))
         return;
-    network_.store(NetworkChoice::kWifi);
-    cellular_->SetPaused(true);
-    WifiManager::GetInstance().StartStation();
+    Application::GetInstance().PrepareNetworkTransportSwitch(
+        [this, announce](bool prepared) {
+            if (IsNetworkShuttingDown()) {
+                transport_trial_.store(false);
+                return;
+            }
+            if (cellular_->IsReady()) {
+                // A PDP session may recover while the old protocol closes.
+                if (prepared)
+                    cellular_connected_reported_ = false;
+                transport_trial_.store(false);
+                ForwardNetworkEvent(NetworkEvent::Connected, "4G");
+                return;
+            }
+            if (!prepared) {
+                transport_trial_.store(false);
+                cellular_recovery_deadline_us_ = esp_timer_get_time() + kCellularRecoveryUs;
+                return;
+            }
+            const bool saved_wifi = SsidManager::GetInstance().HasSavedNetwork();
+            if (!saved_wifi && !cellular_->Absent()) {
+                // Credentials can be cleared while the previous protocol closes.
+                transport_trial_.store(false);
+                cellular_recovery_deadline_us_ = 0;
+                AnnounceCellularFailure(false);
+                return;
+            }
+            cellular_->SetPaused(true);
+            cellular_connected_reported_ = false;
+            cellular_recovery_deadline_us_ = 0;
+            network_.store(NetworkChoice::kWifi);
+            transport_trial_.store(false);
+            ESP_LOGI(TAG, "4G unavailable; selecting Wi-Fi (saved network=%d)", saved_wifi);
+            if (announce)
+                AnnounceCellularFailure(saved_wifi);
+            WifiManager::GetInstance().StartStation();
+        },
+        [this] { return !cellular_->IsReady(); });
+}
+
+void NetworkBoard::AnnounceCellularFailure(bool falling_back) {
+    Application::GetInstance().Alert(
+        "4G 暂不可用", falling_back ? "正在切换到 Wi-Fi" : "请用小程序配置 Wi-Fi", "warning", {});
+    RequestInteractionPrompt(falling_back ? InteractionPrompt::kCellularToWifi
+                                          : InteractionPrompt::kOfflineChat);
+}
+
+void NetworkBoard::OnNetworkTick() {
+    if (!UsesCellularNetwork() || cellular_->IsReady() || transport_trial_.load() ||
+        IsNetworkShuttingDown() || cellular_recovery_deadline_us_ == 0 ||
+        esp_timer_get_time() < cellular_recovery_deadline_us_)
+        return;
+    cellular_recovery_deadline_us_ = 0;
+    if (cellular_->Absent() || SsidManager::GetInstance().HasSavedNetwork())
+        FallbackToWifi(HasSavedCellularNetwork() || !cellular_->Absent());
+    else
+        AnnounceCellularFailure(false);
 }
 
 }  // namespace wzh

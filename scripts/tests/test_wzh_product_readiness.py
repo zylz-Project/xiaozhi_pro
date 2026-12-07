@@ -51,12 +51,13 @@ int main(){
         PetBehavior pet;pet.Touch(1,100);pet.PollTouch(100);
         assert(pet.PollTouch(1300)==TouchResponse::kNone);
         pet.Control(control,1400);pet.Control(PetControl::kWake,5000);
-        assert(pet.PollTouch(8000)==TouchResponse::kNone&&!pet.Get(8000).gentle);
+        pet.Touch(1,8000);pet.Touch(3,8050); // A mode change does not create a press.
+        assert(pet.PollTouch(8050)==TouchResponse::kNone&&!pet.Get(8050).gentle);
         pet.Touch(0,8100);assert(pet.PollTouch(8100)==TouchResponse::kNone);
         pet.Touch(1,8200);assert(pet.PollTouch(8200)==TouchResponse::kAffection);
     }
     PetBehavior pet;pet.Touch(1,100);pet.PollTouch(100);
-    pet.SetMaintenance(true);pet.Touch(1,1000);pet.SetMaintenance(false);
+    pet.SetMaintenance(true);pet.Touch(1,1000);pet.SetMaintenance(false);pet.Touch(1,9999);
     assert(pet.PollTouch(10000)==TouchResponse::kNone);
     pet.Touch(0,10020);pet.Touch(2,10040);
     assert(pet.PollTouch(10040)==TouchResponse::kAffection);
@@ -97,14 +98,18 @@ int main(){
 #include "wzh_pet_behavior.h"
 #include "wzh_speech_intent.h"
 #include "wzh_protection.h"
+#include "wzh_sound_choreography.h"
 #define ESP_LOGI(...) ((void)0)
 int64_t esp_timer_get_time(){return 10000000;}
+unsigned esp_random(){return 0;}
 struct Application{int stops=0;static Application& GetInstance(){static Application a;return a;}void StopInteraction(){++stops;}};
 enum class Action{kDiscover};using PandaAction=Action;using DinoAction=Action;
 struct Output{uint32_t faults=wzh::kLowBattery;void SetFault(wzh::MotionFault f,bool on){if(on)faults|=f;else faults&=~f;}};
 struct Controller{
     wzh::PetBehavior pet_;std::atomic<uint32_t>intent_generation_{0};std::atomic<int>pending_expression_{-1};
     std::atomic<bool>stop_audio_requested_{false},conversation_active_{false};Output servo_output_;int shows=0;
+    wzh::AutoplayCadence autoplay_;
+    void ClearSpeechHints(){pending_expression_.store(-1);}
     bool TriggerAction(Action,bool,wzh::PetPriority){++shows;return true;}
     bool HandlePetControl(wzh::PetControl,bool respond=true);
 };
@@ -193,25 +198,35 @@ int main(){
 #include <cassert>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 template<class... T>void log_stub(const T&...){}
 #define ESP_LOGI(...) log_stub(__VA_ARGS__)
 #define ESP_LOGW(...) log_stub(__VA_ARGS__)
-const char* TAG="test";constexpr int ESP_OK=0;constexpr size_t kReadChunk=4096;
+const char* TAG="test";constexpr int ESP_OK=0;constexpr size_t kOpusHeaderSize=64;
 std::array<uint8_t,65536> flash;
+bool allocation_fails=false;int allocations=0, erases=0;
+uint8_t* verify_buffer=nullptr;
+std::unique_ptr<uint8_t[]> AllocateReadback(){
+    ++allocations;
+    auto storage=allocation_fails?nullptr:std::make_unique<uint8_t[]>(4096);
+    verify_buffer=storage.get();return storage;
+}
 int wzh_flash_unit_ok(uint32_t,bool* ok){*ok=true;return ESP_OK;}
-int wzh_flash_erase_unit(uint32_t address){assert(address>=512);std::fill_n(flash.data()+address,256,0xFF);return ESP_OK;}
+int wzh_flash_erase_unit(uint32_t address){++erases;assert(address>=512);std::fill_n(flash.data()+address,256,0xFF);return ESP_OK;}
 struct AudioFileInfo{char name[64]={};uint32_t offset=0,size=0,sample_rate=0,duration_ms=0;char category[16]={};};
 struct WritingGuard{std::atomic<bool>&flag;~WritingGuard(){flag=false;}};
 struct AudioStore{
+    enum class Layout { kTocV3, kUnreadable };
     static constexpr int kMaxFiles=32;std::atomic<bool>writing_{false};std::mutex mutex_;
+    Layout layout_=Layout::kTocV3;
     std::vector<AudioFileInfo>files_;uint32_t erase_size_=256,program_size_=16,data_start_=256;
     uint64_t capacity_=65536;bool commit_fail=false;
     uint64_t UsedBytesLocked(){uint64_t n=0;for(auto& f:files_)n=std::max(n,uint64_t(f.offset)+f.size);return n;}
-    bool ProgramWithVerify(uint32_t address,const uint8_t* bytes,size_t count){assert(address>=512);std::memcpy(flash.data()+address,bytes,count);return true;}
-    bool CommitToc(const std::vector<AudioFileInfo>& entries){if(commit_fail)return false;files_=entries;return true;}
+    bool ProgramWithVerify(uint32_t address,const uint8_t* bytes,size_t count,uint8_t* verify){assert(address>=512);assert(verify&&verify==verify_buffer);std::memcpy(flash.data()+address,bytes,count);return true;}
+    bool CommitToc(const std::vector<AudioFileInfo>& entries,uint8_t* verify){assert(verify&&verify==verify_buffer);if(commit_fail)return false;files_=entries;return true;}
     std::vector<AudioFileInfo> Snapshot(){std::lock_guard<std::mutex>lock(mutex_);return files_;}
     bool WriteFile(const std::string&,uint32_t,uint32_t,uint32_t,const std::string&,
                    const std::function<size_t(uint8_t*,size_t)>&,std::string*);
@@ -226,22 +241,65 @@ int main(){
         auto snapshot=store.Snapshot();assert(snapshot[0].offset==0); // Must not wait on the network's catalogue lock.
         if(oversized)return size+1;
         if(fail&&read>0)return SIZE_MAX;
-        size_t n=std::min(size,audio.size()-read);if(fail)n=std::min(n,size_t(24));
+        size_t n=std::min({size,audio.size()-read,size_t(3)}); // Header markers span several reads.
         std::memcpy(out,audio.data()+read,n);read+=n;return n;
     };
-    for(int failure=0;failure<3;++failure){
+    store.layout_=AudioStore::Layout::kUnreadable;
+    assert(!store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+    assert(read==0&&erases==0&&!store.writing_&&store.files_[0].offset==0);
+    store.layout_=AudioStore::Layout::kTocV3;
+    for(int failure=0;failure<4;++failure){
         read=0;fail=failure==0;store.commit_fail=failure==1;oversized=failure==2;
+        allocation_fails=failure==3;int previous_erases=erases;
         assert(!store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+        if(allocation_fails)assert(erases==previous_erases);
         assert(!store.writing_&&store.files_.size()==1&&store.files_[0].offset==0);
         for(int i=256;i<320;++i)assert(flash[i]==0x5A);
     }
     // A full directory still permits replacing an existing item, without a delete first.
-    store.files_.resize(32);read=0;fail=false;oversized=false;store.commit_fail=false;
+    store.files_.resize(32);read=0;fail=false;oversized=false;store.commit_fail=false;allocation_fails=false;
+    int previous_allocations=allocations;
     assert(store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+    assert(allocations==previous_allocations+1);
     assert(store.files_.size()==32&&store.files_[0].offset==256);
     for(int i=256;i<320;++i)assert(flash[i]==0x5A);
     assert(std::memcmp(flash.data()+512,audio.data(),64)==0);
     assert(!store.WriteFile("new",64,48000,1000,"animal",reader,nullptr));
+    store.program_size_=0;
+    assert(!store.WriteFile("call",64,48000,1000,"animal",reader,nullptr));
+}
+''')
+
+    def test_flash_unit_check_maps_nand_bad_block_marker_to_usable(self):
+        source=(COMMON/'wzh_flash.c').read_text()
+        method=queue_function(source, 'esp_err_t wzh_flash_unit_ok(')
+        self.run_cpp(r'''
+#include <cassert>
+#include <cstdint>
+using esp_err_t=int;
+constexpr esp_err_t ESP_OK=0,ESP_ERR_INVALID_ARG=-1,ESP_ERR_FLASH_READ=-2;
+constexpr uint32_t W25N01GV_BLOCK_SIZE=128*1024;
+enum FlashType{WZH_FLASH_NAND_W25N01GV,WZH_FLASH_NOR_W25Q256};
+FlashType s_type=WZH_FLASH_NAND_W25N01GV;
+bool bad_block=false;
+esp_err_t read_result=ESP_OK;
+esp_err_t w25n01gv_is_bad_block(uint32_t block,bool* bad){
+    assert(block==3);
+    if(read_result==ESP_OK)*bad=bad_block;
+    return read_result;
+}
+'''+method+r'''
+int main(){
+    bool usable=false;
+    const auto address=3*W25N01GV_BLOCK_SIZE+256;
+    assert(wzh_flash_unit_ok(address,&usable)==ESP_OK&&usable);
+    bad_block=true;
+    assert(wzh_flash_unit_ok(address,&usable)==ESP_OK&&!usable);
+    read_result=ESP_ERR_FLASH_READ;usable=true;
+    assert(wzh_flash_unit_ok(address,&usable)==ESP_ERR_FLASH_READ&&!usable);
+    s_type=WZH_FLASH_NOR_W25Q256;
+    assert(wzh_flash_unit_ok(0,&usable)==ESP_OK&&usable);
+    assert(wzh_flash_unit_ok(0,nullptr)==ESP_ERR_INVALID_ARG);
 }
 ''')
 
@@ -258,6 +316,8 @@ int main(){
 #include <cJSON.h>
 #define ESP_LOGE(...) ((void)0)
 constexpr size_t kMaxManifestResponse=65536;
+struct ProductInfo{const char* hub_product_id="dinosaur";};
+ProductInfo Product(){return {};}
 struct AudioFileInfo{char name[64];};
 struct Store{uint64_t capacity(){return 128ULL*1024*1024;}};
 struct AudioHub{
@@ -269,11 +329,16 @@ struct AudioHub{
 '''+method+r'''
 int main(){
     AudioHub hub;std::vector<AudioHub::RemoteFile> files;std::string revision="old";
-    auto manifest=[](std::string items){return "{\"revision\":\"v1\",\"files\":["+items+"]}";};
+    auto manifest=[](std::string items, const char* product="dinosaur"){
+        return "{\"product\":\""+std::string(product)+"\",\"revision\":\"v1\",\"files\":["+items+"]}";
+    };
     auto file=[](std::string name,std::string size){return "{\"name\":\""+name+"\",\"size\":"+size+",\"category\":\"animal\"}";};
     auto valid=file("call.opus","64");
     assert(hub.ParseManifest(manifest(valid),&files,&revision));assert(files.size()==1&&files[0].size==64);
     revision="unchanged";
+    assert(!hub.ParseManifest(manifest(valid,"wzh-crawlpanda"),&files,&revision));
+    assert(!hub.ParseManifest("{\"revision\":\"v1\",\"files\":["+valid+"]}",&files,&revision));
+    assert(revision=="unchanged"&&files.size()==1&&files[0].size==64);
     for(auto bad:{"0","-1","1.5","4294967296","33554433","null","1e300"}){
         assert(!hub.ParseManifest(manifest(file("call.opus",bad)),&files,&revision));
         assert(revision=="unchanged"&&files.size()==1&&files[0].size==64);
@@ -320,106 +385,279 @@ int main(){
 }
 ''')
 
-    def test_sync_repairs_same_revision_and_preserves_old_file_and_revision_on_failure(self):
-        source=(COMMON/'wzh_audio_hub.cc').read_text()
-        method=queue_function(source,'bool AudioHub::SyncOnce(')
+    def test_factory_update_writes_only_selected_audio_and_can_retry(self):
+        source = (COMMON/'wzh_audio_hub.cc').read_text()
+        methods = '\n'.join(queue_function(source, signature) for signature in (
+            'bool FactoryNetworkAvailable(', 'void AudioHub::DoUpdate(',
+        ))
         self.run_cpp(r'''
 #include <atomic>
 #include <cassert>
-#include <cstring>
 #include <string>
 #include <vector>
-#define ESP_LOGI(...) ((void)0)
-constexpr int kDeviceStateIdle=0;
-int revision_writes=0,state=0;
-struct Settings{Settings(const char*,bool){}void SetString(const char*,const std::string&){++revision_writes;}};
-struct Application{static Application& GetInstance(){static Application a;return a;}int GetDeviceState(){return state;}};
-struct AudioFileInfo{char name[64];uint32_t size;};
-struct Store{
-    std::vector<AudioFileInfo>files={{"call",32}};int deletions=0;bool deletion_fails=false;
-    int FindByName(const std::string& name){for(size_t i=0;i<files.size();++i)if(name==files[i].name)return i;return -1;}
-    bool GetFile(int index,AudioFileInfo* out){*out=files[index];return true;}
-    auto Snapshot(){return files;}
-    bool DeleteFile(const std::string&,std::string*){++deletions;return !deletion_fails;}
+
+bool FactoryNetworkAvailable();
+struct Board {
+    bool wifi = true;
+    bool cellular = false;
+    static Board& GetInstance() { static Board board; return board; }
+    bool HasSystemNetwork() const { return wifi; }
+    bool UsesCellularNetwork() const { return cellular; }
 };
-struct AudioHub{
-    mutable std::mutex metadata_mutex_;
-    enum class Status{kSyncing,kActive,kError};
-    std::atomic<bool>syncing_{false};std::atomic<Status>status_{Status::kActive};
-    Store store;Store*store_=&store;std::string revision_="v1",remote_revision="v1";
-    std::string refresh_revision_;uint32_t refreshed_files_=0;
-    bool download_fails=true;int downloads=0;
-    std::function<bool()>interaction_busy_=[](){return false;};
-    struct RemoteFile{std::string name,base_name;uint32_t size;};
-    bool FetchManifest(std::string*){return true;}
-    bool ParseManifest(const std::string&,std::vector<RemoteFile>*files,std::string*revision){
-        *files={{"call.opus","call",64}};*revision=remote_revision;return true;
-    }
-    bool DownloadFile(int,const RemoteFile&){
-        ++downloads;if(download_fails)return false;
-        int index=store.FindByName("call");
-        if(index>=0)store.files[index].size=64;else store.files.push_back({"call",64});
+std::string stored_revision = "v1";
+struct Settings {
+    Settings(const char*, bool) {}
+    void SetString(const char*, const std::string& value) { stored_revision = value; }
+};
+struct AudioHub {
+    enum class Status { kWaitingNetwork, kSyncing, kActive, kError };
+    struct RemoteFile { std::string base_name; };
+    std::mutex job_mutex_, metadata_mutex_;
+    std::vector<std::string> update_names_{"call"};
+    std::vector<RemoteFile> remote_files_{{"call"}, {"other"}};
+    std::vector<int> diff_{1};
+    std::string checked_revision_ = "v2", revision_ = "v1", message;
+    std::atomic<Status> status_{Status::kActive};
+    std::atomic<bool> job_ok_{false};
+    bool busy = false, interrupted = true;
+    int downloads = 0, local_call_size = 32, local_only_size = 16;
+    void SetJobMessage(const std::string& value) { message = value; }
+    bool CanDownload() const { return !busy && FactoryNetworkAvailable(); }
+    bool DownloadFile(int index, const RemoteFile& file) {
+        assert(index == 0 && file.base_name == "call");
+        ++downloads;
+        if (interrupted) return false;
+        local_call_size = 64;
         return true;
     }
-    bool SyncOnce();
+    void DoUpdate();
 };
-'''.replace('#include <atomic>','#include <atomic>\n#include <functional>')+method+r'''
-int main(){
+
+''' + methods + r'''
+int main() {
     AudioHub hub;
-    assert(!hub.SyncOnce());assert(hub.downloads==1&&hub.store.deletions==0);
-    assert(hub.store.files[0].size==32&&hub.revision_=="v1"&&revision_writes==0);
-    hub.store.files.clear();hub.download_fails=false;
-    assert(hub.SyncOnce());assert(hub.downloads==2&&hub.store.files[0].size==64&&revision_writes==1);
-    hub.remote_revision="v2";hub.store.files.push_back({"old",16});hub.store.deletion_fails=true;
-    assert(!hub.SyncOnce());assert(hub.revision_=="v1"&&revision_writes==1);
-    assert(hub.downloads==3); // Changed content of the same size is refreshed.
-    assert(!hub.SyncOnce());assert(hub.downloads==3); // Completed download survives retry.
-    hub.store.files={{"call",32}};state=1;
-    assert(!hub.SyncOnce());assert(hub.store.files[0].size==32&&hub.store.deletions==2);
+    auto& board = Board::GetInstance();
+    board.wifi = false;
+    hub.DoUpdate();
+    assert(hub.status_ == AudioHub::Status::kWaitingNetwork && hub.downloads == 0);
+    board.wifi = true;
+    board.cellular = true;
+    hub.DoUpdate();
+    assert(hub.downloads == 0);
+    board.cellular = false;
+    hub.busy = true;
+    hub.DoUpdate();
+    assert(hub.downloads == 0);
+    hub.busy = false;
+    hub.DoUpdate();
+    assert(hub.downloads == 1 && !hub.job_ok_ && hub.local_call_size == 32);
+    assert(hub.revision_ == "v1" && stored_revision == "v1");
+    hub.interrupted = false;
+    hub.DoUpdate();
+    assert(hub.downloads == 2 && hub.job_ok_ && hub.local_call_size == 64);
+    assert(hub.local_only_size == 16 && hub.revision_ == "v2" && stored_revision == "v2");
+    assert(hub.diff_.empty());
 }
 ''')
 
-    def test_manual_sync_survives_conversation_motion_and_retries_after_failure(self):
-        source=(COMMON/'wzh_audio_hub.cc').read_text()
-        method=queue_function(source,'void AudioHub::Task(')
+    def test_factory_hub_uses_saved_server_and_preserves_credentials(self):
+        kconfig = (ROOT/'main/Kconfig.projbuild').read_text()
+        factory_config = kconfig.split('config WZH_AUDIO_SYNC_SERVER\n', 1)[1].split('\n\n', 1)[0]
+        self.assertTrue(factory_config.strip().startswith('string'))
+        self.assertIn('default "http://192.168.1.111:9091"', factory_config)
+        source = (COMMON/'wzh_audio_hub.cc').read_text()
+        methods = '\n'.join(queue_function(source, signature) for signature in (
+            'bool AudioHub::InitializeClient(', 'std::string AudioHub::ServerUrl(',
+        ))
         self.run_cpp(r'''
 #include <atomic>
 #include <cassert>
 #include <cstdint>
-#include <functional>
+#include <cstdio>
+#include <cstring>
+#include <map>
 #include <string>
-uint32_t now=0;int syncs=0;
-struct Done{};
-int64_t esp_timer_get_time(){return int64_t(now)*1000;}
-void vTaskDelay(uint32_t ms){now+=ms;if(now>=10000)throw Done{};}
-#define pdMS_TO_TICKS(ms) (ms)
-constexpr uint32_t kCheckinIntervalMs=60000,kSyncIntervalMs=3600000;
-constexpr int kDeviceStateIdle=0;
-struct WifiManager{static WifiManager& GetInstance(){static WifiManager a;return a;}bool IsConnected(){return true;}};
-struct Application{static Application& GetInstance(){static Application a;return a;}int GetDeviceState(){return now<2000?1:0;}};
-struct Settings{Settings(const char*,bool){}void EraseKey(const char*){}};
-struct AudioHub{
-    mutable std::mutex metadata_mutex_;
-    enum class Status{kWaitingNetwork,kError,kActive,kWaitingActivation};
-    std::atomic<Status>status_{Status::kActive};std::atomic<bool>activated_{true},sync_now_{true};
-    std::string claim_token_;
-    std::function<bool()>interaction_busy_=[](){return now<4000;};
-    bool Register(){assert(false);return false;}bool TryActivate(int*){assert(false);return false;}
-    void CheckIn(){}
-    bool SyncOnce(){
-        assert(now>=4000);++syncs;
-        status_.store(syncs==1?Status::kError:Status::kActive);return syncs>1;
-    }
-    void SleepBackoff(int*){vTaskDelay(2000);}
-    bool manual_mode_=false;void ManualTask(){}
-    void Task();
+
+constexpr char CONFIG_WZH_AUDIO_SYNC_SERVER[] = "http://192.168.1.111:9091";
+constexpr int ESP_MAC_WIFI_STA = 0, ESP_OK = 0;
+int esp_read_mac(uint8_t* result, int type) {
+    assert(type == ESP_MAC_WIFI_STA);
+    const uint8_t mac[] = {0xA0, 0x01, 0xB2, 0x03, 0xC4, 0x05};
+    std::memcpy(result, mac, sizeof(mac));
+    return ESP_OK;
+}
+std::map<std::string, std::map<std::string, std::string>> nvs{
+    {"audio_hub", {{"api_token", "bearer"}, {"claim_token", "claim"}, {"act_code", "2468"}}},
+    {"audio_sync", {{"revision", "product-r9"}}},
+    {"voice", {{"ali_key", "custom-key"}}},
 };
-'''+method+r'''
-int main(){
-    AudioHub hub;try{hub.Task();}catch(Done&){}
-    assert(syncs==2&&!hub.sync_now_); // Busy and failed attempts never silently consume the request.
+struct Settings {
+    std::string scope;
+    Settings(const char* ns, bool writable = false) : scope(ns) { assert(!writable); }
+    std::string GetString(const char* key, const std::string& fallback = {}) {
+        const auto& keys = nvs.at(scope);
+        const auto found = keys.find(key);
+        return found == keys.end() ? fallback : found->second;
+    }
+};
+struct AudioHub {
+    std::string device_id_, api_token_, claim_token_, activation_code_, revision_;
+    std::mutex metadata_mutex_;
+    std::atomic<bool> activated_{false};
+    bool InitializeClient();
+    std::string ServerUrl() const;
+};
+''' + methods + r'''
+int main() {
+    auto verify = [] {
+        const auto stored = nvs;
+        AudioHub hub;
+        assert(hub.InitializeClient());
+        const auto& settings = stored.at("audio_hub");
+        const auto server = settings.find("server");
+        assert(hub.ServerUrl() == (server != settings.end() && !server->second.empty()
+                                  ? server->second : CONFIG_WZH_AUDIO_SYNC_SERVER));
+        assert(hub.device_id_ == "ZYLZ-A001B203C405" && hub.activated_);
+        assert(hub.api_token_ == "bearer" && hub.claim_token_ == "claim");
+        assert(hub.activation_code_ == "2468" && hub.revision_ == "product-r9");
+        assert(nvs == stored);
+    };
+    auto& hub_settings = nvs.at("audio_hub");
+    verify();
+    for (const auto* saved : {"http://192.168.1.7:5000", "http://192.168.1.7:5000/",
+                              "", "https://example.test/hub/"}) {
+        hub_settings["server"] = saved;
+        verify();
+    }
 }
 ''')
+
+    def test_factory_hub_serializes_manual_work_and_automatic_presence(self):
+        source = (COMMON/'wzh_audio_hub.cc').read_text()
+        methods = '\n'.join(queue_function(source, signature) for signature in (
+            'void AudioHub::Configure(', 'void AudioHub::TaskEntry(',
+            'bool AudioHub::RequestCheck(', 'bool AudioHub::RequestUpdate(',
+            'bool AudioHub::RequestJob(', 'bool AudioHub::BeginLocalMaintenance(',
+        ))
+        self.run_cpp(r'''
+#include <atomic>
+#include <cassert>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+constexpr char CONFIG_WZH_AUDIO_SYNC_SERVER[] = "http://192.168.1.111:9091";
+constexpr int pdPASS = 1;
+constexpr int64_t kPresenceRetryUs = 10000000;
+int64_t clock_us = 1;
+int64_t esp_timer_get_time() { return clock_us; }
+using TaskEntryPoint = void (*)(void*);
+TaskEntryPoint queued = nullptr;
+void* queued_arg = nullptr;
+int created = 0, released = 0;
+bool allocation_fails = false;
+int xTaskCreate(TaskEntryPoint fn, const char*, int, void* arg, int, void*) {
+    if (allocation_fails) return 0;
+    assert(!queued);
+    queued = fn;
+    queued_arg = arg;
+    ++created;
+    return pdPASS;
+}
+void vTaskDelete(void* current) { assert(current == nullptr); ++released; }
+void run_pending_task() {
+    assert(queued);
+    std::exchange(queued, nullptr)(queued_arg);
+}
+
+struct AudioStore {};
+AudioStore* ble_store = nullptr;
+std::function<bool()> ble_interaction_busy;
+void StartFactoryBle(AudioStore& store, const std::function<bool()>& interaction_busy) {
+    ble_store = &store;
+    ble_interaction_busy = interaction_busy;
+}
+struct AudioHub {
+    enum class Job { kCheck, kUpdate, kPresence };
+    enum class Status { kIdle, kError };
+    AudioStore* store_ = nullptr;
+    std::function<bool()> interaction_busy_;
+    std::mutex job_mutex_;
+    Job pending_job_ = Job::kCheck;
+    std::string offered_server_;
+    int64_t next_presence_us_ = 0;
+    std::vector<std::string> update_names_;
+    std::string job_message_;
+    std::atomic<Status> status_{Status::kIdle};
+    std::atomic<bool> job_ok_{false}, job_running_{false};
+    bool local_maintenance_ = false;
+    int checks = 0, updates = 0, announcements = 0;
+    void Configure(AudioStore*, std::function<bool()>);
+    static void TaskEntry(void*);
+    bool RequestCheck();
+    bool RequestUpdate(const std::vector<std::string>&);
+    bool RequestJob(Job, const std::vector<std::string>&, const std::string& = {});
+    bool BeginLocalMaintenance();
+    void DoCheck() { assert(job_running_); ++checks; }
+    void DoUpdate() { assert(job_running_ && update_names_ == std::vector<std::string>{"call"}); ++updates; }
+    void DoPresence(const std::string& server) {
+        assert(job_running_ && server == CONFIG_WZH_AUDIO_SYNC_SERVER);
+        ++announcements;
+    }
+};
+
+''' + methods + r'''
+int main() {
+    AudioStore store;
+    AudioHub hub;
+    bool interaction_busy = true;
+    hub.Configure(&store, [&] { return interaction_busy; });
+    assert(hub.store_ == &store && hub.interaction_busy_());
+    interaction_busy = false;
+    assert(!hub.interaction_busy_());
+    assert(created == 0 && !hub.job_running_ && hub.checks == 0);
+    assert(!hub.RequestUpdate({}));
+    assert(hub.RequestCheck());
+    assert(created == 1 && hub.job_running_);
+    assert(!hub.RequestCheck() && !hub.RequestUpdate({"call"}) && !hub.BeginLocalMaintenance());
+    run_pending_task();
+    assert(hub.checks == 1 && hub.updates == 0 && !hub.job_running_ && released == 1);
+    allocation_fails = true;
+    assert(!hub.RequestUpdate({"call"}) && !hub.job_running_ && !queued);
+    allocation_fails = false;
+    assert(hub.RequestUpdate({"call"}));
+    run_pending_task();
+    assert(hub.checks == 1 && hub.updates == 1 && !hub.job_running_ && released == created);
+    const auto before_offers = created;
+    for (const auto* other_server : {"", "http://192.168.1.7:5000", "http://192.168.1.112:9091",
+                                     "http://192.168.1.111:5000"}) {
+        assert(!hub.RequestJob(AudioHub::Job::kPresence, {}, other_server));
+    }
+    assert(created == before_offers && hub.offered_server_.empty() && hub.next_presence_us_ == 0);
+    const std::string server = CONFIG_WZH_AUDIO_SYNC_SERVER;
+    assert(hub.RequestJob(AudioHub::Job::kPresence, {}, server));
+    assert(!hub.RequestCheck());
+    run_pending_task();
+    assert(hub.announcements == 1 && hub.updates == 1);
+    assert(!hub.RequestJob(AudioHub::Job::kPresence, {}, server));
+    clock_us += kPresenceRetryUs;
+    assert(hub.RequestJob(AudioHub::Job::kPresence, {}, server));
+    run_pending_task();
+    assert(hub.announcements == 2);
+    assert(hub.BeginLocalMaintenance());
+    assert(!hub.RequestCheck() && !hub.RequestUpdate({"call"}));
+    assert(!hub.RequestJob(AudioHub::Job::kPresence, {}, server));
+}
+''')
+        for board, _, _ in BOARDS:
+            board_source = (ROOT/'main/boards'/board/f'{board}.cc').read_text()
+            self.assertIn('audio_hub_.Configure(', board_source)
+            self.assertIn('RegisterHubMcpTools', board_source)
+        console = (COMMON/'wzh_web_console.cc').read_text()
+        for handler, method in [('HandleHubCheck', 'RequestCheck'), ('HandleHubUpdate', 'RequestUpdate')]:
+            body = queue_function(console, f'esp_err_t WebConsole::{handler}(')
+            self.assertLess(body.index('RequireDeveloper(req)'), body.index('->'+method+'('))
 
     def test_registration_accepts_created_response_and_validates_direct_token(self):
         source=(COMMON/'wzh_audio_hub.cc').read_text()
@@ -481,8 +719,15 @@ int main(){
     def test_all_three_power_key_adc_fault_requires_a_new_verified_release(self):
         harness=r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <functional>
+namespace wzh {
+bool OnboardingBlocksConversation(){return false;}
+void PrepareOnboardingDoubleClick(){}
+void NotifyIdleInteraction(){}
+}
 template<class... T>void log_stub(const T&...){}
 #define ESP_LOGI(...) log_stub(__VA_ARGS__)
 #define ESP_LOGW(...) log_stub(__VA_ARGS__)
@@ -494,10 +739,10 @@ using esp_err_t=int;
 const char* esp_err_to_name(int){return "error";}
 constexpr int kDeviceStateIdle=0;
 namespace Lang{namespace Sounds{constexpr int OGG_SUCCESS=1,OGG_POPUP=2;}}
-namespace wzh{bool OnboardingBlocksConversation(){return false;} void PrepareOnboardingDoubleClick(){}}
 using TickType_t=uint32_t;
 uint32_t clock_ms=0;int voltage=3300;bool valid=true;
 uint32_t esp_log_timestamp(){return clock_ms;}uint32_t xTaskGetTickCount(){return clock_ms;}
+int64_t esp_timer_get_time(){return int64_t(clock_ms)*1000;}
 #define pdMS_TO_TICKS(ms) (ms)
 int adc_oneshot_read(int,int,int*raw){*raw=voltage;return valid?ESP_OK:-1;}
 int AdcToMv(int,int raw){return raw;}
@@ -512,10 +757,12 @@ struct Power{
     enum class BtnState{kIdle,kDebouncePress,kPressed,kDebounceRelease};
     BtnState state=BtnState::kIdle;int adc_=0,power_adc_cali_=0;
     uint32_t state_since_ms=0,press_start_ms=0;int hold_tip=0;
-    uint32_t last_sample_ms=0,previous_work_ms=0,sleep_ms=0,iteration_start_ms=0;
-    uint32_t previous_key_ms=0,previous_touch_ms=0,previous_telemetry_ms=0;
+    uint32_t last_sample_ms=0;
     bool armed=false,boot_hold_logged=false,power_adc_fault=false,previous_gray_sample=false;
     TickType_t last_click_tick=0;int click_count=0,shutdowns=0;
+    int feedbacks=0;
+    std::atomic<bool> hold_feedback_ready_{true};
+    std::function<void()> hold_feedback_hook_=[this](){++feedbacks;};
     void Shutdown(){++shutdowns;}
     void Step(){__KEY__}
 };
@@ -523,6 +770,13 @@ int main(){
     auto sample=[&](Power& target,int mv,bool success,int count){
         voltage=mv;valid=success;for(int i=0;i<count;++i){clock_ms+=20;target.Step();}
     };
+    Power boot_held;
+    sample(boot_held,100,true,10);
+    sample(boot_held,3300,true,1); // One noisy release sample must not arm shutdown.
+    sample(boot_held,100,true,85);
+    assert(!boot_held.armed&&boot_held.shutdowns==0&&boot_held.feedbacks==0);
+    sample(boot_held,3300,true,3);
+    assert(boot_held.armed);
     Power p;
     sample(p,3300,true,10);sample(p,100,true,20); // A real press starts, then ADC becomes invalid.
     sample(p,0,false,100);sample(p,100,true,100); // Restored held-high input is not another press.
@@ -538,6 +792,12 @@ int main(){
     sample(p,100,true,5);sample(p,3300,true,5);
     assert(Application::GetInstance().toggles==1&&p.shutdowns==0);
     sample(p,100,true,85);assert(p.shutdowns>=1); // Valid long press still works.
+    // A held key gives feedback once and releasing it is not a double click.
+    Power held;
+    sample(held,3300,true,10);sample(held,100,true,58);
+    assert(held.feedbacks==1&&held.shutdowns==0);
+    sample(held,3300,true,8);
+    assert(Application::GetInstance().toggles==1);
     // A sampler stall must not join the two sides of one long press.
     Power q;
     sample(q,3300,true,10);sample(q,100,true,30); // 600 ms on the pressed band
@@ -545,30 +805,24 @@ int main(){
     assert(q.shutdowns==0);
     sample(q,3300,true,10);                       // Stable release re-arms shutdown
     sample(q,100,true,85);assert(q.shutdowns>=1);
-    // Confirm the reference window across the original 400 ms boundary and
-    // tolerate exactly one successful ADC sample in the middle band.
-    auto& app=Application::GetInstance();const auto toggles=app.toggles;
-    Power r;
-    sample(r,3300,true,5);sample(r,100,true,5);sample(r,3300,true,5);
-    sample(r,3300,true,20);sample(r,100,true,5);sample(r,1100,true,1);sample(r,3300,true,5);
-    assert(app.toggles==toggles+1 && r.shutdowns==0);
-    Power late;
-    sample(late,3300,true,5);sample(late,100,true,5);sample(late,3300,true,5);
-    sample(late,3300,true,24);sample(late,100,true,5);sample(late,3300,true,5);
-    assert(app.toggles==toggles+1 && late.shutdowns==0);
+    // Two short taps with a pause longer than the old 400 ms, and one gray
+    // ADC sample on each transition, still make just one double-click.
+    Power spaced;
+    sample(spaced,3300,true,5);sample(spaced,100,true,3);sample(spaced,1100,true,1);
+    sample(spaced,3300,true,24);sample(spaced,1100,true,1);sample(spaced,100,true,4);
+    sample(spaced,1100,true,1);sample(spaced,3300,true,4);
+    assert(Application::GetInstance().toggles==2&&spaced.shutdowns==0);
+    Power separate;
+    sample(separate,3300,true,5);sample(separate,100,true,3);sample(separate,3300,true,38);
+    sample(separate,100,true,3);sample(separate,3300,true,4);
+    assert(Application::GetInstance().toggles==2&&separate.shutdowns==0);
 }
 '''
         for board,stem,_ in BOARDS:
             source=(ROOT/'main/boards'/board/(stem+'_power.cc')).read_text()
-            config=(ROOT/'main/boards'/board/'config.h').read_text()
-            self.assertIn('#define POWER_DEBOUNCE_MS 30',config)
-            self.assertIn('#define WZH_DOUBLE_CLICK_MS 650',config)
-            start=source.index('        const uint32_t adc_start_ms = esp_log_timestamp();',source.index('::Task()'))
+            start=source.index('        int raw = 4095;',source.index('::Task()'))
             end=source.index('        // IO5 上',start)
-            key_loop = source[start:end].replace('const uint32_t touch_started_ms',
-                                                  '[[maybe_unused]] const uint32_t touch_started_ms')
-            with self.subTest(board=board):
-                self.run_cpp(harness.replace('__KEY__', key_loop))
+            with self.subTest(board=board):self.run_cpp(harness.replace('__KEY__',source[start:end]))
 
     def test_conversation_close_cancels_pending_motion_on_all_three_products(self):
         harness=r'''
@@ -583,26 +837,31 @@ struct Controller{
     std::atomic<bool>conversation_active_{false},speaking_{false},speech_tail_{false};
     std::atomic<wzh::SpeechIntent>speech_intent_{wzh::SpeechIntent::kNeutral};
     std::atomic<int>pending_expression_{-1};std::atomic<uint32_t>intent_generation_{0};
+    wzh::PetBehavior pet_;
     Audio audio;Audio* audio_=&audio;int listens=0;
+    void ClearSpeechHints(){pending_expression_.store(-1);}
     void TriggerAction(Action,bool,wzh::PetPriority){++listens;}
     void SetConversationActive(bool);
 };
 __METHOD__
 int main(){
-    Controller c;c.SetConversationActive(true);c.SetConversationActive(true);
+    Controller c;c.pet_.Touch(1,200);c.SetConversationActive(true);c.SetConversationActive(true);
+    c.pet_.Touch(3,300);
+    assert(c.pet_.PollTouch(300)==wzh::TouchResponse::kNone);
     assert(c.listens==0&&c.audio.stops==1);
+    const auto entered=c.intent_generation_.load();assert(entered==__ENTERED__);
     c.pending_expression_=2;c.speaking_=true;c.SetConversationActive(false);
-    assert(!c.speaking_&&c.pending_expression_==-1&&c.intent_generation_==1);
-    c.SetConversationActive(false);assert(c.intent_generation_==1&&c.listens==0);
+    assert(!c.speaking_&&c.pending_expression_==-1&&c.intent_generation_==entered+1);
+    c.SetConversationActive(false);assert(c.intent_generation_==entered+1&&c.listens==0);
     c.SetConversationActive(true);assert(c.listens==0&&c.audio.stops==2);
 }
 '''
         for board,stem,cls in BOARDS:
             source=(ROOT/'main/boards'/board/(stem+'_controller.cc')).read_text()
             method=queue_function(source,'void '+cls+'::SetConversationActive(').replace(cls+'::','Controller::')
-            with self.subTest(board=board):self.run_cpp(harness.replace('__METHOD__',method))
+            with self.subTest(board=board):self.run_cpp(harness.replace('__METHOD__',method).replace('__ENTERED__','1' if board=='wzh_dinosaur' else '0'))
 
-    def test_background_sync_waits_for_thirty_seconds_of_quiet_on_all_three_products(self):
+    def test_factory_audio_write_waits_for_thirty_seconds_of_quiet_on_all_three_products(self):
         harness=r'''
 #include <atomic>
 #include <cassert>

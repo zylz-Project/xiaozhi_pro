@@ -221,6 +221,7 @@ config USE_MULTILINE_CHAT_MESSAGE
 
 choice WAKE_WORD_TYPE
     prompt "Wake Word Implementation Type"
+    default WAKE_WORD_DISABLED if WZH_PRODUCT
     default USE_AFE_WAKE_WORD if (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
     default WAKE_WORD_DISABLED
     help
@@ -233,50 +234,52 @@ choice WAKE_WORD_TYPE
 
     config USE_ESP_WAKE_WORD
         bool "Wakenet model without AFE"
+        depends on !WZH_PRODUCT
         depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || (IDF_TARGET_ESP32 && SPIRAM)
         help
             Support ESP32 C3、ESP32 C5 与 ESP32 C6, and (ESP32 with PSRAM)
 
     config USE_AFE_WAKE_WORD
         bool "Wakenet model with AFE"
+        depends on !WZH_PRODUCT
         depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
         help
             Support AEC if available, requires ESP32-S3, ESP32-P4, or ESP32-S31 and PSRAM
 
     config USE_CUSTOM_WAKE_WORD
         bool "Multinet model (Custom Wake Word)"
+        depends on !WZH_PRODUCT
         depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
         help
             Requires ESP32-S3, ESP32-P4, or ESP32-S31 and PSRAM
 
 endchoice
 
-config WZH_ALLOW_CROSS_PRODUCT_WAKE_MODEL
-    bool "Allow another WZH product's wake phrase"
-    depends on USE_AFE_WAKE_WORD && (BOARD_TYPE_WZH_DINOSAUR || BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA)
-    default n
-    help
-        Allow an intentionally selected wake model normally used by another
-        WZH product. Keep disabled to catch stale menuconfig settings when
-        switching products in the IDE. Other custom models are unaffected.
+config WZH_PRODUCT
+    bool
+    default y if BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA || BOARD_TYPE_WZH_DINOSAUR
 
-config WZH_OFFLINE_COMMANDS
-    bool "WZH local motion keywords"
-    depends on (BOARD_TYPE_WZH_DINOSAUR || BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA) && (USE_CUSTOM_WAKE_WORD || USE_AFE_WAKE_WORD)
+config WZH_FACTORY_BLE
+    bool "Enable Audio Hub BLE configuration"
+    depends on WZH_PRODUCT && BT_NIMBLE_ENABLED && SPIRAM && FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    select BT_NIMBLE_SECURITY_ENABLE
+    select BT_NIMBLE_SM_SC
+    select BT_NIMBLE_NVS_PERSIST
     default y
     help
-        Package local motion commands with the Chinese MultiNet model.
-        Commands share the AFE output with WakeNet or a custom wake phrase.
-        The board handles them locally, without opening a network session.
+        Register the encrypted factory status, key and audio service on the
+        same NimBLE host as the mini program.
+
+config WZH_OFFLINE_COMMANDS
+    bool "WZH offline action keywords"
+    depends on WZH_PRODUCT && USE_AUDIO_PROCESSOR
+    default y
 
 config WZH_OFFLINE_COMMAND_THRESHOLD
     int "WZH local keyword threshold (%)"
     depends on WZH_OFFLINE_COMMANDS
     default 50
     range 1 99
-    help
-        Recognition threshold for local commands when WakeNet handles wake-up.
-        A higher value reduces false triggers; it does not change WakeNet sensitivity.
 
 config CUSTOM_WAKE_WORD
     string "Custom Wake Word"
@@ -341,15 +344,38 @@ config USE_SERVER_AEC
         To work perperly, server-side AEC requires server support
 
 config USE_VOICE_BARGE_IN
-    bool "Experimental local voice interruption with playback reference"
-    default n
-    depends on USE_AUDIO_PROCESSOR && USE_AFE_WAKE_WORD && !USE_SERVER_AEC
+    bool "Local voice interruption with playback reference"
+    default y if WZH_PRODUCT
+    depends on USE_AUDIO_PROCESSOR && !USE_SERVER_AEC
     help
-        Detect sustained post-AEC speech during a reply and interrupt locally.
+        Detect post-AEC speech during a reply. WZH products also require a confirmed keyword.
         Requires a codec providing microphone plus playback-reference channels.
         Uses auto listening and the server's standard STT-before-TTS ordering.
-        Enabled by the dedicated WZH crawl-panda, dinosaur and tail-red-panda
-        barge-in test variants. Ordinary variants keep it disabled.
+
+config WZH_DINO_KEYWORD_BARGE_IN
+    bool "WZH keyword-confirmed voice interruption"
+    depends on WZH_PRODUCT && USE_VOICE_BARGE_IN && WZH_OFFLINE_COMMANDS
+    depends on !VOICE_BARGE_IN_NEURAL_FRONTEND && !VOICE_BARGE_IN_VADNET_EXPERIMENT
+    depends on !WZH_DINO_OFFICIAL_ASR_PROBE
+    default y
+    help
+        Require a MultiNet keyword and recent near-end speech before interrupting a reply.
+
+config WZH_CONVERSATION_WAIT_SOUND
+    bool "Play short animal calls while waiting for a conversation reply"
+    depends on WZH_PRODUCT && USE_VOICE_BARGE_IN
+    default y
+    help
+        Rotate short calls after a transcript confirms completed local speech.
+        Regular playback immediately takes priority.
+
+config WZH_DEDICATED_OPUS_ENCODER
+    bool "Run WZH microphone Opus encoding in a dedicated task"
+    depends on WZH_PRODUCT && IDF_TARGET_ESP32S3 && SPIRAM && FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    default y if BOARD_TYPE_WZH_TAILREDPANDA
+    help
+        Run the encoder independently of playback decoding with a 32 KiB PSRAM
+        stack. Keep the shared codec task if the encoder task cannot be created.
 
 config AUDIO_PRODUCT_QUALITY
     bool "Product audio quality: capture, container timing and smooth endings"
@@ -391,23 +417,13 @@ config VOICE_BARGE_IN_NEURAL_FRONTEND
         detection. Requires NSNet2 in the assets. Extra latency, CPU and
         memory must be measured on the device. Does not change speaker volume.
 
-config WZH_DINO_KEYWORD_BARGE_IN
-    bool "WZH keyword-confirmed voice interruption"
-    depends on (BOARD_TYPE_WZH_DINOSAUR || BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_TAILREDPANDA) && USE_VOICE_BARGE_IN && WZH_OFFLINE_COMMANDS
-    depends on !VOICE_BARGE_IN_NEURAL_FRONTEND && !VOICE_BARGE_IN_VADNET_EXPERIMENT
-    default n
-    help
-        Require a locally recognized interruption command as well as a recent
-        near-end voice candidate before interrupting playback. This is a
-        fixed-vocabulary test; ordinary speech alone will not interrupt.
-
 config WZH_DIALOGUE_PARITY
     bool "Use the shared WZH conversation audio pipeline"
     depends on (BOARD_TYPE_WZH_CRAWLPANDA || BOARD_TYPE_WZH_DINOSAUR) && AUDIO_PRODUCT_QUALITY
     default y
     help
         Enable PCM-based playout buffering, private Opus encoder task, and
-        the shared phrase-in-speech detector in production WZH variants.
+        the shared conversation audio path in production WZH variants.
         Existing diagnostic variants may disable this to compare AFE modes.
 
 config WZH_DINOSAUR_AT_DIAGNOSTIC
@@ -492,11 +508,13 @@ menu "WiFi Configuration Method"
         WiFi Configuration Method Selection
     config USE_HOTSPOT_WIFI_PROVISIONING
         bool "Hotspot"
+        depends on !WZH_PRODUCT
         default y
         help
             Use WiFi Hotspot to transmit WiFi configuration data
     config USE_ESP_BLUFI_WIFI_PROVISIONING
         bool "ESP-BluFi"
+        depends on !WZH_PRODUCT
         select BT_ENABLED
         select BT_BLE_42_FEATURES_SUPPORTED
         select BT_BLE_BLUFI_ENABLE
@@ -640,6 +658,14 @@ menu "WZH Product Configuration"
             shutdown from the power task. Onboarding, conversation and audio
             maintenance reset the inactivity window.
 
+    config WZH_IDLE_AUTO_OFF
+        bool
+        default y if WZH_IDLE_POWER_ENABLE
+
+    config WZH_IDLE_MISS_PROMPT
+        bool
+        default y if WZH_IDLE_POWER_ENABLE
+
     config WZH_SYSTEM_PROMPT_ROOT
         string "Prepared system-voice pack root (relative to project or absolute)"
         depends on WZH_SYSTEM_PROMPTS
@@ -663,7 +689,7 @@ menu "WZH Product Configuration"
 
     config WZH_AUDIO_SYNC_SERVER
         string "Audio Hub server base URL"
-        default "http://192.168.1.7:5000"
+        default "http://192.168.1.111:9091"
         help
             Audio Hub 服务地址（老工程硬编码 192.168.1.7:5000）。
             可通过 NVS（audio_hub 命名空间，server 键）覆盖，无需重烧固件。

@@ -27,8 +27,6 @@ void StartOnboarding();
 // Retries only when a suspended step's required event has arrived.
 void TryResumeOnboarding();
 void NotifyOnboarding(OnboardingEvent event);
-// During the offline chapter, the double-click can acknowledge the wake demo.
-void PrepareOnboardingDoubleClick();
 // Consume the matching physical interaction while a tutorial window owns it.
 bool CaptureOnboardingInteraction(OnboardingEvent event);
 bool IsOnboardingActive();

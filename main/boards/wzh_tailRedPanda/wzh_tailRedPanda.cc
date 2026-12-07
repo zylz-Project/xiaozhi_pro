@@ -17,12 +17,14 @@
 #include "panda_audio.h"
 #include "panda_controller.h"
 #include "panda_power.h"
-#include "wzh_network_board.h"
 #include "wifi_manager.h"
 #include "wzh_audio_hub.h"
+#include "wzh_battery_voltage.h"
 #include "wzh_ble_service.h"
 #include "wzh_conversation_sounds.h"
+#include "wzh_idle_power.h"
 #include "wzh_mcp_tools.h"
+#include "wzh_network_board.h"
 #include "wzh_onboarding.h"
 #include "wzh_power_telemetry.h"
 #include "wzh_product.h"
@@ -67,8 +69,9 @@ public:
         return tail_audio_calibration::Find(data, size);
     }
 #endif
-    WzhTailRedPanda() : boot_button_(BOOT_BUTTON_GPIO), display_(controller_) {
-        // 配网热点和 DHCP 主机名使用产品前缀（"Panda-XXXX"），
+    WzhTailRedPanda()
+        : boot_button_(BOOT_BUTTON_GPIO, false, 0, WZH_DOUBLE_CLICK_MS), display_(controller_) {
+        // BLE 广播和 DHCP 主机名使用产品前缀（"Panda-XXXX"），
         // 必须在 StartNetwork 之前设置。
         wifi_ssid_prefix_ = PANDA_AP_PREFIX;
         // 初始化顺序有依赖：ES8311 需要 I2C；动作控制器需要先拿到本地
@@ -80,10 +83,23 @@ public:
             while (true)
                 vTaskDelay(pdMS_TO_TICKS(1000));
         }
+        Application::GetInstance().GetAudioService().SetOutputAudioLevelListener(
+            [this](float level, float attack) { local_audio_.FeedTtsLevel(level, attack, true); },
+            true);
+    }
+
+    void OnAudioServiceReady() override {
+        if (product_initialized_ || power_.IsShuttingDown())
+            return;
+        product_initialized_ = true;
+        wzh::StartProductAudio();
+        // Continue slower product initialization while the startup sound plays.
         wzh::RegisterUserPairs(wzh_user_assets::kPairs, std::size(wzh_user_assets::kPairs));
         local_audio_.Initialize();
         controller_.Initialize(&local_audio_);
         power_.RegisterServoOutput(&controller_.servo_output());
+        power_.RegisterHoldFeedbackHook(
+            [this]() { controller_.TriggerBodyAction(PandaBodyAction::kLookLeft); });
         InitializeTouch();
         InitializeSensors();
         // 关机序列：断电前把舵机放回默认安全姿态。
@@ -92,14 +108,11 @@ public:
             local_audio_.StopPlayback();
             controller_.SetDefaultPose();
         });
-        // 在线 TTS 的真实响度 → 本地音频模块 → 动作引擎，让说话随音频舞动。
-        Application::GetInstance().GetAudioService().SetOutputAudioLevelListener(
-            [this](float level, float attack) { local_audio_.FeedTtsLevel(level, attack); });
         controller_.RegisterMcpTools();
         // 音频管理工具（列表/试听/删除/擦除/状态），Web 控制台取消后的入口。
         wzh::RegisterAudioMcpTools("panda", &local_audio_.audio_store(), &local_audio_);
         // 云端音频按需访问：不自动联网，管理页点击后才检查/更新。
-        audio_hub_.StartManual(&local_audio_.audio_store(), [this]() {
+        audio_hub_.Configure(&local_audio_.audio_store(), [this]() {
             return controller_.IsMaintenanceBusy() || local_audio_.LocalCommandEchoRisk();
         });
         wzh::RegisterHubMcpTools("panda", &audio_hub_);
@@ -110,7 +123,6 @@ public:
         console.hub = &audio_hub_;
         console.product_name = "摇尾小熊猫";
         console.build_name = "wzh-tailredpanda";
-        console.ap_prefix = PANDA_AP_PREFIX;
         console.maintenance = [this](bool enabled) {
             const auto state = Application::GetInstance().GetDeviceState();
             const bool system = state == kDeviceStateStarting || state == kDeviceStateUpgrading ||
@@ -119,11 +131,28 @@ public:
             controller_.SetMaintenance(enabled || system || web_console_.maintenance_active() ||
                                        Application::GetInstance().IsVoiceEnrollmentActive());
         };
+        console.live_battery_level = [this](int& level) {
+            const auto sample = power_.battery_sampling();
+            if (!sample.valid || sample.live_mv <= 0)
+                return false;
+            level = wzh::BatteryLevelFromVoltage(sample.live_mv, BATTERY_EMPTY_VOLTAGE_MV,
+                                                 BATTERY_FULL_VOLTAGE_MV);
+            return true;
+        };
         console.center = [this]() { return controller_.RequestCenter(); };
+        console.set_touch_sw4_isolated = [this](bool isolated) {
+            return power_.SetSw4Isolated(isolated);
+        };
+        console.sensor_status = [this](cJSON* root) {
+            if (auto* sensors = cJSON_AddObjectToObject(root, "sensors"))
+                sensors_.AddStatus(sensors);
+        };
         wzh::ConfigureVoiceConsole(console);
         console.status_extra = [this](cJSON* root) {
-            wzh::AddPowerTelemetry(root, power_.battery_voltage_mv(), power_.touch_valid(),
-                                   power_.touch_code(), power_.touch_voltage_mv());
+            wzh::AddPowerTelemetry(root, power_.battery_voltage_mv(), power_.touch_code(),
+                                   power_.touch_voltage_mv());
+            if (auto* touch = cJSON_GetObjectItemCaseSensitive(root, "touch"))
+                cJSON_AddBoolToObject(touch, "sw4_isolated", power_.IsSw4Isolated());
             wzh::AddBatterySamplingTelemetry(root, power_.battery_sampling());
             cJSON_AddBoolToObject(root, "conversation", controller_.IsConversationActive());
             cJSON_AddBoolToObject(root, "servo_powered", controller_.servo_output().powered());
@@ -139,9 +168,9 @@ public:
         ble.console = &web_console_;
         ble_service_.Configure(std::move(ble));
         ble_service_.Prepare();
-        WifiManager::GetInstance().SetBeforeConfigApHook([this]() { web_console_.Stop(); });
         InitializeConversationMode();
         InitializeButton();
+        wzh::StartIdlePower([this]() { power_.RequestShutdown(); });
     }
 
     AudioCodec* GetAudioCodec() override {
@@ -186,6 +215,12 @@ public:
         wzh::NotifyOnboarding(wzh::OnboardingEvent::kServiceLost);
     }
 
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    const ConversationWaitClips* GetConversationWaitClips() const override {
+        return &wzh::ConversationWaitSounds();
+    }
+#endif
+
     ExternalTts* GetExternalTts() override { return wzh::ProductExternalTts(); }
 
     VoiceEnrollment* GetVoiceEnrollment() override { return wzh::ProductVoiceEnrollment(); }
@@ -205,6 +240,13 @@ public:
         return wzh::ConversationExitSound();
     }
 
+#if CONFIG_WZH_FACTORY_BLE
+    FactoryWritePowerStatus GetFactoryWritePowerStatus() const override {
+        const auto sample = power_.battery_sampling();
+        return {sample.valid ? sample.live_mv : 0, BATTERY_LOW_MV, power_.IsShuttingDown()};
+    }
+#endif
+
     bool IsAudioMaintenanceActive() override {
         return power_.IsShuttingDown() || web_console_.maintenance_active() ||
                local_audio_.audio_store().IsWriting() || wzh::VoiceManagementBusy();
@@ -215,7 +257,7 @@ public:
         constexpr const char* prefix = "local:";
         if (command.compare(0, std::strlen(prefix), prefix) != 0) {
 #if CONFIG_WZH_IDLE_POWER_ENABLE
-            wzh::NoteIdlePowerInteraction();
+            wzh::NotifyIdleInteraction();
 #endif
             // An ordinary wake phrase is an explicit invitation to resume companionship.
             local_audio_.StopPlayback();
@@ -231,12 +273,17 @@ public:
             return true;
         }
 #if CONFIG_WZH_IDLE_POWER_ENABLE
-        wzh::NoteIdlePowerInteraction();
+        wzh::NotifyIdleInteraction();
 #endif
+        ESP_LOGI(TAG, "Input=local_voice %s", name.c_str());
         if (name == "chat_wake") {
+            // Offline chapter: no saved network, so opening a channel fails
+            // silently. Stay quiet instead of looking broken, but count it as
+            // proof that the wake phrase is understood.
             if (wzh::OnboardingBlocksConversation()) {
-                if (!wzh::CaptureOnboardingInteraction(wzh::OnboardingEvent::kWake))
-                    wzh::NotifyOnboarding(wzh::OnboardingEvent::kWake);
+                if (wzh::CaptureOnboardingInteraction(wzh::OnboardingEvent::kWake))
+                    return true;
+                wzh::NotifyOnboarding(wzh::OnboardingEvent::kWake);
                 return true;
             }
             local_audio_.StopPlayback();
@@ -244,7 +291,6 @@ public:
             Application::GetInstance().WakeWordInvoke(wzh::Product().wake_phrase);
             return true;
         }
-        ESP_LOGI(TAG, "Input=local_voice %s", name.c_str());
         if (controller_.HandlePetControl(control)) {
             return true;
         }
@@ -284,9 +330,12 @@ public:
         // 在线/离线主要由对话状态决定；断网事件仍应立即强制返回离线，
         // 防止语音通道关闭回调尚未到达时继续保留在线状态。
         NetworkBoard::SetNetworkEventCallback([this, callback = std::move(callback)](
-                                               NetworkEvent event, const std::string& data) {
+                                                  NetworkEvent event, const std::string& data) {
             if (event == NetworkEvent::Connected) {
                 wzh::NotifyOnboarding(wzh::OnboardingEvent::kNetworkConnected);
+#if CONFIG_WZH_AUDIO_SYNC_ENABLE
+                audio_hub_.StartLanDiscovery();
+#endif
             } else if (event == NetworkEvent::Disconnected)
                 wzh::NotifyOnboarding(wzh::OnboardingEvent::kNetworkLost);
             if (event == NetworkEvent::WifiConfigModeEnter) {
@@ -310,14 +359,16 @@ public:
 
     void OnActivationDone() override {
         activated_ = true;
-        web_console_.Start();
+        if (HasSystemNetwork())
+            web_console_.Start();
     }
     void OnNetworkIdleTick() override {
-        if (activated_ && !web_console_.started())
+        if (activated_ && HasSystemNetwork() && !web_console_.started())
             web_console_.Start();
     }
 
 private:
+    bool product_initialized_ = false;
     bool activated_ = false;
     i2c_master_bus_handle_t codec_i2c_bus_ = nullptr;
     Button boot_button_;
@@ -334,25 +385,25 @@ private:
         sensors_.Initialize(
             HUMAN_SENSOR_GPIO, POSTURE_I2C_SDA_GPIO, POSTURE_I2C_SCL_GPIO,
             &controller_.servo_output(), [this](wzh::Sensors::Event event) {
-                if (event == wzh::Sensors::Event::kPickedUp ||
-                    event == wzh::Sensors::Event::kShaken) {
-                    if (wzh::CaptureOnboardingInteraction(wzh::OnboardingEvent::kMotion))
-                        return true;
-                    wzh::NotifyOnboarding(wzh::OnboardingEvent::kMotion);
+                const bool tutorial_motion = event == wzh::Sensors::Event::kPickedUp ||
+                                             event == wzh::Sensors::Event::kShaken;
+                if (tutorial_motion &&
+                    wzh::CaptureOnboardingInteraction(wzh::OnboardingEvent::kMotion)) {
+                    wzh::NotifyIdleInteraction();
+                    return true;
                 }
                 const bool accepted = controller_.HandleSensorEvent(static_cast<int>(event));
-#if CONFIG_WZH_IDLE_POWER_ENABLE
+                if (tutorial_motion && accepted)
+                    wzh::NotifyOnboarding(wzh::OnboardingEvent::kMotion);
                 if (accepted || event == wzh::Sensors::Event::kHuman)
-                    wzh::NoteIdlePowerInteraction();
-#endif
+                    wzh::NotifyIdleInteraction();
                 return accepted;
             });
         sensors_.RegisterMcpTools("panda");
     }
 
     void InitializeTouch() {
-        power_.RegisterTouchHook([this](uint8_t code, uint8_t pressed, uint8_t released) {
-            const bool starts_contact = code != 0 && code == pressed && released == 0;
+        power_.RegisterTouchHook([this](uint8_t code, bool starts_contact) {
             const bool captured =
                 starts_contact && wzh::CaptureOnboardingInteraction(wzh::OnboardingEvent::kTouch);
             if (starts_contact && !captured)
@@ -396,18 +447,8 @@ private:
     }
 
     void InitializeButton() {
-        boot_button_.OnClick([this]() {
-            auto& app = Application::GetInstance();
-            // WZH 使用蓝牙配网，旧的单击配网入口不再打开热点。
-            if (app.GetDeviceState() == kDeviceStateStarting ||
-                app.GetDeviceState() == kDeviceStateWifiConfiguring) {
-                EnterWifiConfigMode();
-                return;
-            }
-        });
         boot_button_.OnDoubleClick([]() {
             if (wzh::OnboardingBlocksConversation()) {
-                wzh::PrepareOnboardingDoubleClick();
                 return;
             }
             Application::GetInstance().ToggleConversation();

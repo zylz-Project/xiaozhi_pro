@@ -302,9 +302,8 @@ void WifiBoard::EnterWifiConfigMode() {
 
 bool WifiBoard::IsInWifiConfigMode() const { return WifiManager::GetInstance().IsConfigMode(); }
 
-#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
-bool WifiBoard::IsNetworkAvailable() const { return WifiManager::GetInstance().IsConnected(); }
-#endif
+bool WifiBoard::IsNetworkAvailable() const { return HasSystemNetwork(); }
+bool WifiBoard::HasSystemNetwork() const { return WifiManager::GetInstance().IsConnected(); }
 
 NetworkInterface* WifiBoard::GetNetwork() {
     static EspNetwork network;
@@ -332,25 +331,29 @@ const char* WifiBoard::GetNetworkStateIcon() {
 
 std::string WifiBoard::GetBoardJson() {
     auto& wifi = WifiManager::GetInstance();
-    std::string json = R"({"type":")" + std::string(BOARD_TYPE) + R"(",)";
-    json += R"("name":")" + std::string(BOARD_NAME) + R"(",)";
-    json += R"("manufacturer":")" + std::string(BOARD_MANUFACTURER) + R"(",)";
+    auto root = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>(cJSON_CreateObject(), cJSON_Delete);
+    if (!root)
+        return "{}";
+    cJSON_AddStringToObject(root.get(), "type", BOARD_TYPE);
+    cJSON_AddStringToObject(root.get(), "name", BOARD_NAME);
+    cJSON_AddStringToObject(root.get(), "manufacturer", BOARD_MANUFACTURER);
 
 #if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
     if (UsesCellularNetwork()) {
-        json += R"("network":"cellular","mac":")" + SystemInfo::GetMacAddress() + R"("})";
-        return json;
-    }
+        cJSON_AddStringToObject(root.get(), "network", "cellular");
+    } else
 #endif
-    if (!wifi.IsConfigMode()) {
-        json += R"("ssid":")" + wifi.GetSsid() + R"(",)";
-        json += R"("rssi":)" + std::to_string(wifi.GetRssi()) + R"(,)";
-        json += R"("channel":)" + std::to_string(wifi.GetChannel()) + R"(,)";
-        json += R"("ip":")" + wifi.GetIpAddress() + R"(",)";
+        if (!wifi.IsConfigMode()) {
+        cJSON_AddStringToObject(root.get(), "ssid", wifi.GetSsid().c_str());
+        cJSON_AddNumberToObject(root.get(), "rssi", wifi.GetRssi());
+        cJSON_AddNumberToObject(root.get(), "channel", wifi.GetChannel());
+        cJSON_AddStringToObject(root.get(), "ip", wifi.GetIpAddress().c_str());
     }
 
-    json += R"("mac":")" + SystemInfo::GetMacAddress() + R"("})";
-    return json;
+    cJSON_AddStringToObject(root.get(), "mac", SystemInfo::GetMacAddress().c_str());
+    auto json = std::unique_ptr<char, decltype(&cJSON_free)>(cJSON_PrintUnformatted(root.get()),
+                                                             cJSON_free);
+    return json ? json.get() : "{}";
 }
 
 void WifiBoard::SetPowerSaveLevel(PowerSaveLevel level) {

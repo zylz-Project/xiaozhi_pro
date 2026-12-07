@@ -12,10 +12,9 @@ class FactoryResetPolicyTest(unittest.TestCase):
     def test_onboarding_legacy_marker_is_cleared_before_progress(self):
         if not shutil.which('g++'):
             self.skipTest('g++ required')
-        code = (ROOT/'main/boards/common/wzh/wzh_user_web.cc').read_text()
+        code = (ROOT/'main/boards/common/wzh/wzh_factory_reset.cc').read_text()
         store = (ROOT/'main/boards/common/wzh/wzh_onboarding_store.cc').read_text()
-        methods = '\n'.join((queue_function(code, 'bool SetSetupGuide('),
-                             queue_function(store, 'bool ResetOnboardingProgress('),
+        methods = '\n'.join((queue_function(store, 'bool ResetOnboardingProgress('),
                              queue_function(code, 'bool ClearOnboarding(')))
         source = r'''
 #include <cassert>
@@ -33,7 +32,6 @@ uint32_t esp_random(){return 10;}
 uint64_t Now(){return clock_ms;}void vTaskDelay(int v){clock_ms+=v;}
 void StopOnboarding(){calls.push_back("stop");}bool IsOnboardingWorkerRunning(){return active;}
 int nvs_open(const char* ns,int,int* h){*h=std::string(ns)=="wzh_web"?1:2;return ESP_OK;}
-int nvs_set_u8(int,const char*,int){return ESP_OK;}
 int nvs_erase_key(int,const char*){calls.push_back("legacy");return fail_legacy?2:ESP_OK;}
 int nvs_erase_all(int){calls.push_back("progress");return ESP_OK;}
 int nvs_set_u32(int,const char*,uint32_t epoch){assert(epoch==10);calls.push_back("epoch");return ESP_OK;}

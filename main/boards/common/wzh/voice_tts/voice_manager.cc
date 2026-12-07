@@ -199,7 +199,7 @@ VoiceOperation ResetManagedVoices(const std::function<bool()>& cancelled,
         !LoadAliVoiceSelection(current, previous) || !LoadCloudVoiceObservation(observed))
         return VoiceOperation::kSave;
     const auto is_clone = [](const std::string& id) {
-        return !id.empty() && !Builtin(id);
+        return !id.empty() && id != kNativeVoiceId && !Builtin(id);
     };
     if (names.empty() && unresolved < 0 && !is_clone(current) && !is_clone(previous) && !observed) {
         if (clearing_local)

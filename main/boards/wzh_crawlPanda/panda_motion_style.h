@@ -11,14 +11,17 @@ namespace wzh_crawl {
 
 // Shift the interior of a beat, keeping progress AND its derivative unchanged
 // at both ends. Adjacent Hermite segments therefore retain their shared speed.
-inline float GestureProgress(float progress, unsigned axis, unsigned beat, bool mirror) {
+inline float GestureProgress(float progress, unsigned axis, unsigned beat, bool mirror,
+                             uint32_t seed = 0) {
     const float t = std::clamp(progress, 0.0f, 1.0f);
     if (mirror && axis != 0)
         axis = 3 - axis;
-    const float skew = axis == 0 ? .18f : (axis == (beat % 2 + 1) ? -.04f : -.10f);
-    const float tail = 1 - t;
-    const float bump = 64 * t * t * t * tail * tail * tail;
-    return t + skew * bump;
+    // Gaze-led, offered paw, answering paw, and a two-paw welcome. Keep this
+    // choice for the whole clip; alternating paws can still pass the lead.
+    constexpr float lead[4][3] = {
+        {.18f, -.04f, -.10f}, {.035f, .10f, -.08f}, {.13f, -.09f, .05f}, {.07f, .07f, -.06f}};
+    const unsigned role = axis == 0 ? 0 : axis == beat % 2 + 1 ? 1 : 2;
+    return t + lead[wzh::MotionPhraseStyle(seed)][role] * wzh::MotionPhaseWindow(t);
 }
 
 inline uint32_t GestureDuration(float head_travel, float left_travel, float right_travel) {

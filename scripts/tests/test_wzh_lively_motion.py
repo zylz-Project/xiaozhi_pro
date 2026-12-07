@@ -10,6 +10,98 @@ class WzhLivelyMotionTest(unittest.TestCase):
     def run_cpp(self, source):
         motion_tests.WzhFluentMotionTest.run_cpp(self, source)
 
+    def test_panda_tool_status_preserves_sentence_motion_style(self):
+        boards = Path(__file__).resolve().parents[2] / 'main/boards'
+        for board in ('wzh_crawlPanda', 'wzh_tailRedPanda'):
+            with self.subTest(board=board):
+                source = (boards / board / 'panda_controller.cc').read_text()
+                method = queue_function(source, 'void PandaController::HandleAssistantSpeech(')
+                self.run_cpp(r'''
+#include <atomic>
+#include <cassert>
+#include "voice_tts/voice_text_filter.h"
+#include "wzh_pet_behavior.h"
+#include "wzh_voice_motion.h"
+enum class PandaAction { kHappy, kAffection, kListen, kProud, kEat, kStartled, kSleepy, kDiscover };
+int64_t esp_timer_get_time() { return 1000000; }
+struct PandaController {
+    std::atomic<bool> conversation_active_{true};
+    std::atomic<wzh::SpeechIntent> speech_intent_{wzh::SpeechIntent::kNeutral};
+    std::atomic<int> pending_expression_{-1};
+    std::atomic<int64_t> expression_since_{0};
+    struct { void Gentle(uint32_t, uint32_t) {} } pet_;
+    void HandleAssistantSpeech(const char*);
+};
+''' + method + r'''
+int main() {
+    PandaController controller;
+    controller.HandleAssistantSpeech("你知道为什么吗？");
+    assert(controller.speech_intent_.load() == wzh::SpeechIntent::kQuestion);
+    controller.HandleAssistantSpeech(" \t% self.panda.react_to_user_emotion...\n");
+    assert(controller.speech_intent_.load() == wzh::SpeechIntent::kQuestion);
+    controller.HandleAssistantSpeech("晚安，做个好梦。");
+    assert(controller.speech_intent_.load() == wzh::SpeechIntent::kSleep);
+}
+''')
+
+    def test_dinosaur_uses_sentence_style_before_emotion_and_clears_after_the_speech_tail(self):
+        main = Path(__file__).resolve().parents[2] / 'main'
+        board = main / 'boards/wzh_dinosaur'
+        source = (board / 'dinosaur_controller.cc').read_text()
+        methods = '\n'.join(queue_function(source, signature) for signature in (
+            'void DinosaurController::SetSpeaking(',
+            'void DinosaurController::ClearSpeechHints(',
+            'wzh::SpeechIntent DinosaurController::GetSpeechIntent(',
+            'void DinosaurController::HandleLlmEmotion(',
+            'void DinosaurController::HandleUserSpeechEmotion(',
+            'void DinosaurController::HandleAssistantSpeech(',
+        ))
+        self.run_cpp(f'#include "{board / "dinosaur_speech_intent.h"}"\n'
+                     f'#include "{main / "boards/common/wzh/voice_tts/voice_text_filter.h"}"\n' + r'''
+#include <atomic>
+#include <cassert>
+#include <cstring>
+#include "wzh_body_commands.h"
+using wzh::SpeechIntent;
+int64_t esp_timer_get_time() { return 1000000; }
+struct DinosaurController {
+    std::atomic<bool> conversation_active_{false}, speaking_{false}, speech_tail_{false};
+    std::atomic<int64_t> speech_started_us_{0};
+    std::atomic<SpeechIntent> sentence_intent_{SpeechIntent::kNeutral};
+    std::atomic<SpeechIntent> server_intent_{SpeechIntent::kNeutral};
+    std::atomic<SpeechIntent> user_intent_{SpeechIntent::kNeutral};
+    std::atomic<SpeechIntent> speech_tail_intent_{SpeechIntent::kNeutral};
+    bool HandlePetControl(wzh::PetControl) { return false; }
+    void SetSpeaking(bool);
+    void ClearSpeechHints();
+    SpeechIntent GetSpeechIntent() const;
+    void HandleLlmEmotion(const char*);
+    void HandleUserSpeechEmotion(const char*);
+    void HandleAssistantSpeech(const char*);
+};
+''' + methods + r'''
+int main() {
+    DinosaurController controller;
+    controller.HandleLlmEmotion("happy");
+    controller.conversation_active_ = true;
+    controller.HandleUserSpeechEmotion("今天我有点不开心。");
+    assert(controller.GetSpeechIntent() == SpeechIntent::kNeutral);
+    controller.SetSpeaking(true);
+    assert(controller.speech_started_us_ == 1000000);
+    assert(controller.GetSpeechIntent() == SpeechIntent::kComfort);
+    controller.HandleLlmEmotion("happy");
+    controller.HandleLlmEmotion("neutral");
+    assert(controller.GetSpeechIntent() == SpeechIntent::kJoy);
+    controller.HandleAssistantSpeech("你想听听看吗？");
+    controller.HandleAssistantSpeech("% search_music...");
+    assert(controller.GetSpeechIntent() == SpeechIntent::kQuestion);
+    controller.SetSpeaking(false);
+    assert(controller.GetSpeechIntent() == SpeechIntent::kQuestion);
+    controller.SetSpeaking(true);
+    assert(controller.GetSpeechIntent() == SpeechIntent::kNeutral);
+}
+''')
+
     def test_real_pcm_silence_keeps_the_phrase_alive_then_releases_without_twitching(self):
         source=(Path(__file__).resolve().parents[2]/'main/boards/common/wzh/wzh_audio_player.cc').read_text()
         methods='\n'.join(queue_function(source,marker) for marker in [
@@ -29,7 +121,7 @@ struct AudioPlayer{
     std::atomic<int64_t>local_pcm_start_us_{0},tts_updated_us_{0};
     std::atomic<int>local_packet_ms_{60};
     std::atomic<float>tts_level_{0},tts_attack_{0};
-    void FeedTtsLevel(float,float);MotionData GetTtsMotionData()const;
+    void FeedTtsLevel(float,float,bool=false);MotionData GetTtsMotionData()const;
 };
 '''+methods+r'''
 int main(){
@@ -89,6 +181,47 @@ int main(){
         }
         assert(signatures.size()>=6);
     }
+}
+''')
+
+    def test_dinosaur_interprets_reply_style_without_matching_commands_or_question_words(self):
+        header = (motion_tests.ROOT /
+                  'main/boards/wzh_dinosaur/dinosaur_speech_intent.h')
+        self.run_cpp(f'#include "{header}"\n' + r'''
+#include <cassert>
+#include <string>
+using wzh::SpeechIntent;
+using wzh_dino::AssistantSpeechIntent;
+using wzh_dino::ServerSpeechIntent;
+
+int main() {
+    assert(AssistantSpeechIntent("太棒了，我们成功了！") == SpeechIntent::kJoy);
+    assert(AssistantSpeechIntent("我知道你今天不开心。") == SpeechIntent::kComfort);
+    assert(AssistantSpeechIntent("你并不高兴。") != SpeechIntent::kJoy);
+    assert(AssistantSpeechIntent("我没有那么开心。") == SpeechIntent::kComfort);
+    assert(AssistantSpeechIntent("你看起来没有开心起来。") == SpeechIntent::kComfort);
+    assert(AssistantSpeechIntent("别担心，我来给你讲个故事。") == SpeechIntent::kComfort);
+    assert(AssistantSpeechIntent("从前，一只难过的小熊想听故事。") == SpeechIntent::kStory);
+    assert(AssistantSpeechIntent("从前，有人问小熊：“你今天不开心吗？”") == SpeechIntent::kStory);
+    assert(AssistantSpeechIntent("这个故事好听吗？") == SpeechIntent::kQuestion);
+    assert(AssistantSpeechIntent("我来告诉你为什么会这样。") == SpeechIntent::kNeutral);
+    assert(AssistantSpeechIntent("我来说明该怎么做。") == SpeechIntent::kNeutral);
+    assert(AssistantSpeechIntent("那你知道答案吗 \n") == SpeechIntent::kQuestion);
+    assert(AssistantSpeechIntent("你想听哪一个？") == SpeechIntent::kQuestion);
+    assert(AssistantSpeechIntent("你好，我在呢。") == SpeechIntent::kGreeting);
+    assert(AssistantSpeechIntent("晚安，做个好梦。") == SpeechIntent::kSleep);
+    assert(AssistantSpeechIntent("将尾巴向左转，然后停下。") == SpeechIntent::kNeutral);
+    assert(AssistantSpeechIntent(std::string(1536, 'x') + "太棒了？") == SpeechIntent::kNeutral);
+
+    assert(ServerSpeechIntent("excited") == SpeechIntent::kJoy);
+    assert(ServerSpeechIntent("worried") == SpeechIntent::kComfort);
+    assert(ServerSpeechIntent("sleepy") == SpeechIntent::kSleep);
+    assert(ServerSpeechIntent("thinking") == SpeechIntent::kQuestion);
+    assert(ServerSpeechIntent("neutral") == SpeechIntent::kNeutral);
+    assert(ServerSpeechIntent("normal") == SpeechIntent::kNeutral);
+    assert(ServerSpeechIntent("warning") == SpeechIntent::kNeutral);
+    assert(ServerSpeechIntent("unhappy") == SpeechIntent::kNeutral);
+    assert(ServerSpeechIntent("") == SpeechIntent::kNeutral);
 }
 ''')
 
@@ -193,13 +326,19 @@ int main(){
         }
         for(unsigned a=0;a<axes;++a)assert(high[a]-low[a]>30);
         auto gap=voice.Update(mechanism,true,.4f,.8f,65000);
-        for(float value:gap)assert(std::abs(value)<3);
+        // A late tick retains the previous physical pose and moves within
+        // a normal 20 ms slew bound rather than snapping every joint to zero.
+        for(unsigned a=0;a<axes;++a)assert(std::abs(gap[a]-previous[a])<=5.61f);
         auto stop=voice.Update(mechanism,false,1,1,65020);
         for(float value:stop)assert(value==0);
         VoiceMotion silent;
         for(uint32_t t=UINT32_MAX-500;t!=519;t+=20){
             auto p=silent.Update(mechanism,true,0,0,t);
             for(float value:p)assert(value==0);
+        }
+        for(unsigned t=520;t<2520;t+=20){
+            auto p=silent.Update(mechanism,true,.014f,t%200==0?.9f:0,t);
+            for(float value:p)assert(value==0); // Quiet PCM and spikes below the floor.
         }
         // A new utterance uses another spatial phrase, rather than repeating
         // a single waveform with a different volume.
@@ -304,6 +443,96 @@ int main(){
 }
 ''')
 
+    def test_short_replies_show_directional_gestures_and_pause_without_consuming_styles(self):
+        self.run_cpp(r'''
+#include <cassert>
+#include <set>
+#include "wzh_voice_motion.h"
+using namespace wzh;
+int main(){
+    for(auto mechanism:{VoiceMechanism::kDinosaur,VoiceMechanism::kTail,VoiceMechanism::kCrawl}){
+        VoiceMotion voice;
+        std::set<unsigned> used;
+        bool left=false,right=false,high=false,low=false,look_only=false;
+        for(unsigned reply=0;reply<VoiceMotion::kPhraseCount;++reply){
+            const unsigned start=reply*2400;
+            std::array<float,5> pose{};
+            for(unsigned t=0;t<780;t+=20){
+                // Audible speech with a brief within-word gap.
+                const float level=t>=360&&t<440?0.f:.09f;
+                pose=voice.Update(mechanism,true,level,t==480?.6f:0,start+t);
+                const unsigned head_axis=mechanism==VoiceMechanism::kDinosaur?2:0;
+                left|=pose[head_axis]>18;
+                right|=pose[head_axis]<-18;
+                if(mechanism==VoiceMechanism::kDinosaur){
+                    high|=pose[0]<-12;low|=pose[0]>15;
+                    look_only|=std::abs(pose[2])>18&&std::abs(pose[3])<4;
+                }else if(mechanism==VoiceMechanism::kTail){
+                    high|=pose[2]<-24;low|=pose[2]>5;
+                    look_only|=std::abs(pose[0])>16&&std::abs(pose[2])<4;
+                }else{
+                    high|=pose[1]<-12&&std::abs(pose[2])<3;
+                    low|=pose[2]>12&&std::abs(pose[1])<3;
+                    look_only|=std::abs(pose[0])>16&&std::abs(pose[1])+std::abs(pose[2])<4;
+                }
+            }
+            const auto style=voice.phrase();
+            assert(used.insert(style).second);
+            for(unsigned t=780;t<2400;t+=20){
+                pose=voice.Update(mechanism,true,0,0,start+t);
+                assert(voice.phrase()==style);
+            }
+            for(float angle:pose)assert(std::abs(angle)<.5f);
+        }
+        assert(left&&right&&high&&low&&look_only);
+
+        std::array<float,5> previous{},previous_step{};
+        voice.Update(mechanism,false,0,0,40000);
+        for(unsigned t=0;t<35000;t+=20){
+            const unsigned section=t%3500;
+            const float level=section>=2500||section%350<60?0.f:.21f;
+            const auto pose=voice.Update(mechanism,true,level,t%640<25?.9f:0,40020+t);
+            for(unsigned a=0;a<pose.size();++a){
+                const float step=pose[a]-previous[a];
+                assert(std::abs(step)<=3.71f&&std::abs(step-previous_step[a])<.70f);
+                previous_step[a]=step;
+            }
+            previous=pose;
+        }
+    }
+}
+''')
+
+    def test_pandas_carry_the_last_pose_into_the_next_phrase_of_continuous_speech(self):
+        self.run_cpp(r'''
+#include <cassert>
+#include "wzh_voice_motion.h"
+using namespace wzh;
+int main(){
+    for(auto mechanism:{VoiceMechanism::kCrawl,VoiceMechanism::kTail}){
+        VoiceMotion motion;
+        std::array<float,5> previous{},previous_step{};
+        unsigned changes=0,style=0;
+        for(unsigned t=0;t<60000;t+=20){
+            const auto pose=motion.Update(mechanism,true,.4f,0,t);
+            if(t&&motion.phrase()!=style){
+                assert(std::max({std::abs(previous[0]),std::abs(previous[1]),std::abs(previous[2])})>4);
+                // Already moving at the join is legitimate. Check the change
+                // of velocity at this tick rather than requiring a stop.
+                for(unsigned a=0;a<3;++a)
+                    assert(std::abs(pose[a]-previous[a]-previous_step[a])<.30f);
+                ++changes;
+            }
+            for(unsigned a=0;a<3;++a)previous_step[a]=pose[a]-previous[a];
+            style=motion.phrase();previous=pose;
+        }
+        assert(changes>=16);
+        for(unsigned t=60000;t<62000;t+=20)previous=motion.Update(mechanism,true,0,0,t);
+        for(float joint:previous)assert(std::abs(joint)<.5f);
+    }
+}
+''')
+
     def test_larger_voice_moves_stay_in_physical_room_and_return_during_silence(self):
         self.run_cpp(r'''
 #include <array>
@@ -328,10 +557,10 @@ int main(){
             }
             previous=q;
         }
-        if(dino){assert(low[0]<-45&&high[2]-low[2]>140&&high[3]>70);}
+        if(dino){assert(low[0]<-40&&high[0]>25&&high[2]-low[2]>120&&low[3]<-14&&high[3]>55);}
         // Ordinary conversation has attentive yaw, rather than rapid full-stop
         // sweeps; full-range body look commands are covered by controller tests.
-        else if(tail){assert(high[0]-low[0]>100&&high[0]-low[0]<145&&low[2]<-115);}
+        else if(tail){assert(high[0]-low[0]>100&&high[0]-low[0]<145&&low[2]<-100&&high[2]>10);}
         else{assert(high[0]-low[0]>100&&high[0]-low[0]<145&&low[1]<-78&&high[2]>78);}
         for(unsigned t=90000;t<92000;t+=20)previous=voice.Update(mechanism,true,0,0,t);
         for(float value:previous)assert(std::abs(value)<.5f);

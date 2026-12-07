@@ -112,16 +112,17 @@ private:
     std::atomic<bool> user_scan_pending_{false};
     std::mutex scan_mutex_;
     bool scan_allowed_ = false;
-    bool scan_active_ = false;
+    int64_t scan_started_us_ = 0;
     std::atomic<bool> associated_{false};
     std::atomic<int> last_disconnect_reason_{0};
     std::vector<wifi_ap_record_t> user_scan_results_;
     esp_err_t user_scan_error_ = ESP_FAIL;
 
-    void HandleScanResult();
+    void HandleScanResult(bool succeeded);
     esp_err_t StartScan();
     esp_err_t StartScanLocked();
-    void CompleteUserScan();
+    bool ScanTimedOut() const;
+    void CompleteUserScan(bool succeeded);
     void StartConnect();
     void UpdateScanInterval();  // Exponential backoff for scan interval
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id,

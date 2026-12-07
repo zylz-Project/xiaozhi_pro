@@ -17,36 +17,44 @@ class ActivationTaskRecoveryTest(unittest.TestCase):
         program = r'''
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <utility>
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
-#define CONFIG_BOARD_TYPE_WZH_CRAWLPANDA 1
-#define CONFIG_BOARD_TYPE_WZH_DINOSAUR 0
-#define CONFIG_BOARD_TYPE_WZH_TAILREDPANDA 0
-using BaseType_t=int; constexpr int pdPASS=1;
 enum DeviceState {kDeviceStateStarting,kDeviceStateWifiConfiguring,kDeviceStateIdle,kDeviceStateActivating};
 struct Display { void UpdateStatusBar(bool) {} };
-struct Board { Display d; static Board& GetInstance(){ static Board b;return b; } Display* GetDisplay(){return &d;} };
-int create_result=0,create_count=0;
-int xTaskCreate(void (*)(void*),const char*,int,void*,int,void** out) {
- ++create_count; if(create_result==pdPASS) *out=(void*)1;return create_result;
-}
-void vTaskDelete(void*) {}
+struct Board { Display d; static Board& GetInstance(){ static Board b;return b; }
+ Display* GetDisplay(){return &d;} bool IsNetworkAvailable(){return true;} };
+struct Protocol {void OnNetworkReady() {}};
+bool create_ok=false;
+int create_count=0,task_notifications=0;
+int64_t esp_timer_get_time(){return 1;}
+void xTaskNotifyGive(void*){++task_notifications;}
 struct Application {
- bool network_connected_=false,activation_retry_pending_=false;void* activation_task_handle_=nullptr;
- void* protocol_=nullptr;DeviceState state=kDeviceStateStarting;
+ bool activation_running_=false,activation_network_ready_pending_=false;
+ int64_t activation_task_retry_us_=0;
+ void* reserved_activation_task_=nullptr;
+ Protocol* protocol_=nullptr;
+ DeviceState state=kDeviceStateStarting;
  DeviceState GetDeviceState(){return state;} void SetDeviceState(DeviceState s){state=s;}
- void ActivationTask() {} void HandleNetworkConnectedEvent();
+ void* CreateActivationTask(){++create_count;return create_ok?this:nullptr;}
+ bool IsShuttingDown()const{return false;}
+ bool IsConversationRecovering()const{return false;}
+ void Schedule(std::function<void()> work){work();}
+ void ServiceConversationNetworkRecovery(){}
+ void HandleNetworkConnectedEvent();
 };
 ''' + method + r'''
 int main() {
  Application a;
  a.HandleNetworkConnectedEvent();
- assert(a.network_connected_ && a.activation_retry_pending_ && a.state==kDeviceStateIdle);
- assert(a.activation_task_handle_==nullptr && create_count==1);
- create_result=pdPASS;a.HandleNetworkConnectedEvent();
- assert(!a.activation_retry_pending_ && a.state==kDeviceStateActivating);
- assert(a.activation_task_handle_!=nullptr && create_count==2);
+ assert(!a.activation_running_ && a.activation_task_retry_us_>0 && a.state==kDeviceStateIdle);
+ assert(task_notifications==0 && create_count==1);
+ create_ok=true;a.HandleNetworkConnectedEvent();
+ assert(a.activation_running_ && a.activation_task_retry_us_==0 && a.state==kDeviceStateActivating);
+ assert(task_notifications==1 && create_count==2);
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

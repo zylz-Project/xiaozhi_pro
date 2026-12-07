@@ -32,8 +32,6 @@ public:
     int file_count() const { return store_.file_count(); }
     // MCP 管理工具需要直接访问仓库（删除/擦除/状态）。
     wzh::AudioStore& audio_store() { return store_; }
-    const char* SoundName(int index) const;
-    int SoundDurationMs(int index) const;
 
 private:
     // 按动作从目录快照中挑选条目（蓄水池采样），返回目录下标。

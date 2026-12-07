@@ -10,7 +10,6 @@ const PRODUCTS = {
     theme: 'milk',
     model: 'WZH-CP01',
     role: '小华',
-    wake: '小华小华',
     onboardingProfile: 'an',
     icon: '/assets/crawlPanda_icon.png',
     voice: true
@@ -26,7 +25,6 @@ const PRODUCTS = {
     theme: 'bamboo',
     model: 'WZH-DN01',
     role: '小威',
-    wake: '小威小威',
     onboardingProfile: 'long',
     icon: '/assets/dinosaur_icon.png',
     voice: true
@@ -42,7 +40,6 @@ const PRODUCTS = {
     theme: 'berry',
     model: 'WZH-RP01',
     role: '小武',
-    wake: '小武小武',
     onboardingProfile: 'xing',
     icon: '/assets/tailRedPanda_icon.png',
     voice: true

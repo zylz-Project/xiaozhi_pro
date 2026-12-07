@@ -1,7 +1,10 @@
 #include "wifi_station.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_system.h>
@@ -15,9 +18,13 @@
 #define TAG "WifiStation"
 #define WIFI_EVENT_CONNECTED BIT0
 #define WIFI_EVENT_STOPPED BIT1
-#define WIFI_EVENT_SCAN_DONE_BIT BIT2
 #define WIFI_EVENT_USER_SCAN_DONE BIT3
 #define MAX_RECONNECT_COUNT 5
+
+namespace {
+constexpr int64_t kScanWatchdogUs = 15'000'000;
+constexpr int64_t kScanRetryUs = 500'000;
+}  // namespace
 
 WifiStation::WifiStation() {
     // Create the event group
@@ -85,9 +92,9 @@ void WifiStation::Stop() {
 
     {
         std::lock_guard<std::mutex> lock(scan_mutex_);
-        if (scan_active_) {
+        if (scan_started_us_ != 0) {
             esp_wifi_scan_stop();
-            scan_active_ = false;
+            scan_started_us_ = 0;
         }
     }
     user_scan_pending_.store(false);
@@ -139,7 +146,7 @@ bool WifiStation::Start(bool scan_on_start) {
 
     // Clear stopped event bit so WaitForConnected works properly
     // Clear scan done bit so Stop() can wait for scan to complete
-    xEventGroupClearBits(event_group_, WIFI_EVENT_STOPPED | WIFI_EVENT_SCAN_DONE_BIT);
+    xEventGroupClearBits(event_group_, WIFI_EVENT_STOPPED | WIFI_EVENT_USER_SCAN_DONE);
 
     // Create the default WiFi station interface
     station_netif_ = persistent_ap_ ? esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")
@@ -164,9 +171,9 @@ bool WifiStation::Start(bool scan_on_start) {
                                             &WifiStation::IpEventHandler, this,
                                             &instance_got_ip_) != ESP_OK)
         return false;
-    if (persistent_ap_ && esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP,
-                                                              &WifiStation::IpEventHandler, this,
-                                                              &instance_lost_ip_) != ESP_OK)
+    if (esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP,
+                                            &WifiStation::IpEventHandler, this,
+                                            &instance_lost_ip_) != ESP_OK)
         return false;
 
     // Setup the timer to scan WiFi.
@@ -242,17 +249,36 @@ bool WifiStation::WaitForConnected(int timeout_ms) {
 }
 
 esp_err_t WifiStation::StartScan() {
+    std::unique_lock<std::mutex> request_lock(user_scan_mutex_, std::try_to_lock);
     std::lock_guard<std::mutex> lock(scan_mutex_);
-    return user_scan_pending_.load() ? ESP_OK : StartScanLocked();
+    if (user_scan_pending_.load()) {
+        if (!request_lock.owns_lock() || !ScanTimedOut()) {
+            if (scan_allowed_ && scan_on_start_ && !IsConnected() && timer_handle_)
+                esp_timer_start_once(timer_handle_, kScanRetryUs);
+            return ESP_OK;
+        }
+        user_scan_pending_.store(false);
+    }
+    return StartScanLocked();
+}
+
+bool WifiStation::ScanTimedOut() const {
+    return scan_started_us_ != 0 && esp_timer_get_time() - scan_started_us_ >= kScanWatchdogUs;
 }
 
 esp_err_t WifiStation::StartScanLocked() {
     if (!scan_allowed_)
         return ESP_ERR_INVALID_STATE;
-    if (scan_active_)
+    if (scan_started_us_ != 0 && !ScanTimedOut())
         return ESP_OK;
+    if (scan_started_us_ != 0)
+        ESP_LOGW(TAG, "Wi-Fi scan watchdog expired; starting another scan");
     const auto result = esp_wifi_scan_start(nullptr, false);
-    scan_active_ = result == ESP_OK;
+    scan_started_us_ = result == ESP_OK ? std::max<int64_t>(1, esp_timer_get_time()) : 0;
+    if (scan_on_start_ && !IsConnected() && timer_handle_) {
+        esp_timer_stop(timer_handle_);
+        esp_timer_start_once(timer_handle_, result == ESP_OK ? kScanWatchdogUs : kScanRetryUs);
+    }
     return result;
 }
 
@@ -263,7 +289,7 @@ esp_err_t WifiStation::ScanNetworks(std::vector<wifi_ap_record_t>& records, int 
     records.clear();
     {
         std::lock_guard<std::mutex> lock(scan_mutex_);
-        if (!scan_allowed_ || user_scan_pending_.load())
+        if (!scan_allowed_ || (user_scan_pending_.load() && !ScanTimedOut()))
             return ESP_ERR_INVALID_STATE;
         xEventGroupClearBits(event_group_, WIFI_EVENT_USER_SCAN_DONE);
         user_scan_pending_.store(true);
@@ -277,8 +303,7 @@ esp_err_t WifiStation::ScanNetworks(std::vector<wifi_ap_record_t>& records, int 
         xEventGroupWaitBits(event_group_, WIFI_EVENT_USER_SCAN_DONE | WIFI_EVENT_STOPPED, pdFALSE,
                             pdFALSE, pdMS_TO_TICKS(timeout_ms));
     if (!(bits & WIFI_EVENT_USER_SCAN_DONE)) {
-        // A late scan event still belongs to this request and must not cause
-        // the station to reconnect. Stop() clears pending when stopping Wi-Fi.
+        // A late result belongs to this request until the scan watchdog expires.
         return (bits & WIFI_EVENT_STOPPED) ? ESP_ERR_INVALID_STATE : ESP_ERR_TIMEOUT;
     }
     std::lock_guard<std::mutex> result_lock(user_scan_result_mutex_);
@@ -286,9 +311,9 @@ esp_err_t WifiStation::ScanNetworks(std::vector<wifi_ap_record_t>& records, int 
     return user_scan_error_;
 }
 
-void WifiStation::CompleteUserScan() {
+void WifiStation::CompleteUserScan(bool succeeded) {
     uint16_t count = 0;
-    esp_err_t err = esp_wifi_scan_get_ap_num(&count);
+    esp_err_t err = succeeded ? esp_wifi_scan_get_ap_num(&count) : ESP_FAIL;
     count = std::min<uint16_t>(count, 32);
     std::vector<wifi_ap_record_t> records(count);
     if (err == ESP_OK && count > 0) {
@@ -308,45 +333,59 @@ void WifiStation::CompleteUserScan() {
     xEventGroupSetBits(event_group_, WIFI_EVENT_USER_SCAN_DONE);
 }
 
-void WifiStation::HandleScanResult() {
-    uint16_t ap_num = 0;
-    esp_wifi_scan_get_ap_num(&ap_num);
-    if (persistent_ap_)
-        ap_num = std::min<uint16_t>(ap_num, 32);
-    wifi_ap_record_t* ap_records =
-        ap_num ? (wifi_ap_record_t*)malloc(ap_num * sizeof(wifi_ap_record_t)) : nullptr;
-    if (!ap_num)
+void WifiStation::HandleScanResult(bool succeeded) {
+    std::unique_lock<std::mutex> scan_lock(scan_mutex_);
+    if (!scan_allowed_ || scan_started_us_ == 0) {
         esp_wifi_clear_ap_list();
-    if (ap_num && !ap_records) {
-        ESP_LOGW(TAG, "Unable to allocate Wi-Fi scan results");
-        ap_num = 0;
-        esp_wifi_clear_ap_list();
-    } else if (ap_num && esp_wifi_scan_get_ap_records(&ap_num, ap_records) != ESP_OK) {
-        free(ap_records);
-        ap_records = nullptr;
-        ap_num = 0;
-    }
-    if (persistent_ap_ && on_scan_results_) {
-        std::vector<wifi_ap_record_t> snapshot;
-        if (ap_records && ap_num)
-            snapshot.assign(ap_records, ap_records + std::min<uint16_t>(ap_num, 32));
-        on_scan_results_(snapshot);
-    }
-    if (persistent_ap_ && was_connected_) {
-        free(ap_records);
         return;
     }
-    // sort by rssi descending
-    if (ap_num > 1) {
-        std::sort(
-            ap_records, ap_records + ap_num,
-            [](const wifi_ap_record_t& a, const wifi_ap_record_t& b) { return a.rssi > b.rssi; });
+    scan_started_us_ = 0;
+    if (timer_handle_)
+        esp_timer_stop(timer_handle_);
+    if (user_scan_pending_.load()) {
+        CompleteUserScan(succeeded);
+        if (scan_on_start_ && !IsConnected() && timer_handle_ &&
+            SsidManager::GetInstance().HasSavedNetwork())
+            esp_timer_start_once(timer_handle_, scan_current_interval_microseconds_);
+        return;
     }
+
+    uint16_t ap_num = 0;
+    bool have_results = succeeded && esp_wifi_scan_get_ap_num(&ap_num) == ESP_OK;
+    if (persistent_ap_)
+        ap_num = std::min<uint16_t>(ap_num, 32);
+    const size_t bytes = ap_num * sizeof(wifi_ap_record_t);
+    void* storage = nullptr;
+    if (have_results && bytes) {
+        storage = heap_caps_malloc_prefer(bytes, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    std::unique_ptr<wifi_ap_record_t, decltype(&std::free)> ap_records(
+        static_cast<wifi_ap_record_t*>(storage), std::free);
+    if (ap_num && !ap_records) {
+        ESP_LOGW(TAG, "Unable to allocate Wi-Fi scan results");
+    }
+    if (ap_num &&
+        (!ap_records || esp_wifi_scan_get_ap_records(&ap_num, ap_records.get()) != ESP_OK))
+        have_results = false;
+    if (!have_results || !ap_num) {
+        esp_wifi_clear_ap_list();
+        ap_num = 0;
+    }
+    scan_lock.unlock();
+    if (persistent_ap_ && have_results && on_scan_results_) {
+        std::vector<wifi_ap_record_t> snapshot;
+        if (ap_records && ap_num)
+            snapshot.assign(ap_records.get(), ap_records.get() + ap_num);
+        on_scan_results_(snapshot);
+    }
+    if (IsConnected())
+        return;
 
     auto& ssid_manager = SsidManager::GetInstance();
     auto ssid_list = ssid_manager.GetSsidList();
     for (int i = 0; i < ap_num; i++) {
-        auto ap_record = ap_records[i];
+        const auto& ap_record = ap_records.get()[i];
         auto it =
             std::find_if(ssid_list.begin(), ssid_list.end(), [ap_record](const SsidItem& item) {
                 return strcmp((char*)ap_record.ssid, item.ssid.c_str()) == 0;
@@ -367,7 +406,7 @@ void WifiStation::HandleScanResult() {
             connect_queue_.push_back(record);
         }
     }
-    free(ap_records);
+    ap_records.reset();
 
     if (connect_queue_.empty()) {
         ESP_LOGI(TAG, "No AP found, next scan in %d seconds",
@@ -509,20 +548,8 @@ void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32
             this_->on_scan_begin_();
         }
     } else if (event_id == WIFI_EVENT_SCAN_DONE) {
-        bool user_scan;
-        {
-            std::lock_guard<std::mutex> lock(this_->scan_mutex_);
-            this_->scan_active_ = false;
-            if (!this_->scan_allowed_)
-                return;
-            user_scan = this_->user_scan_pending_.load();
-        }
-        xEventGroupSetBits(this_->event_group_, WIFI_EVENT_SCAN_DONE_BIT);
-        if (user_scan) {
-            this_->CompleteUserScan();
-        } else {
-            this_->HandleScanResult();
-        }
+        const auto* scan = static_cast<const wifi_event_sta_scan_done_t*>(event_data);
+        this_->HandleScanResult(scan && scan->status == 0);
     } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
 
@@ -568,10 +595,12 @@ void WifiStation::IpEventHandler(void* arg, esp_event_base_t event_base, int32_t
         this_->ip_address_.clear();
         const bool was_connected = this_->was_connected_;
         this_->was_connected_ = false;
-        if (was_connected && this_->on_disconnected_)
-            this_->on_disconnected_(-1);
-        // Force association/DHCP to restart; merely being associated is not online.
-        esp_wifi_disconnect();
+        if (was_connected) {
+            if (this_->on_disconnected_)
+                this_->on_disconnected_(-1);
+            // Restart DHCP only if the station had been online.
+            esp_wifi_disconnect();
+        }
         return;
     }
     auto* event = static_cast<ip_event_got_ip_t*>(event_data);

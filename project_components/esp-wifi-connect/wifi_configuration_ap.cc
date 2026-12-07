@@ -24,8 +24,10 @@
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT BIT1
 
+#if !CONFIG_WZH_PRODUCT
 extern const char index_html_start[] asm("_binary_wifi_configuration_html_start");
 extern const char done_html_start[] asm("_binary_wifi_configuration_done_html_start");
+#endif
 
 WifiConfigurationAp::WifiConfigurationAp() {
     event_group_ = xEventGroupCreate();
@@ -68,6 +70,9 @@ void WifiConfigurationAp::SetSsidPrefix(const std::string& ssid_prefix) {
 }
 
 bool WifiConfigurationAp::Start() {
+#if CONFIG_WZH_PRODUCT
+    return false;
+#else
     // Register event handlers
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                         &WifiConfigurationAp::WifiEventHandler,
@@ -106,6 +111,7 @@ bool WifiConfigurationAp::Start() {
         esp_wifi_scan_start(nullptr, false);
     }
     return true;
+#endif
 }
 
 std::string WifiConfigurationAp::GetSsid() {
@@ -213,6 +219,7 @@ void WifiConfigurationAp::StartAccessPoint() {
     }
 }
 
+#if !CONFIG_WZH_PRODUCT
 void WifiConfigurationAp::StartWebServer() {
     // Start the web server
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -676,6 +683,7 @@ void WifiConfigurationAp::StartWebServer() {
 
     ESP_LOGI(TAG, "Web server started");
 }
+#endif
 
 bool WifiConfigurationAp::ConnectToWifi(const std::string& ssid, const std::string& password) {
     if (ssid.empty()) {

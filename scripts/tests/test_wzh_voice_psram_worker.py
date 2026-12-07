@@ -31,11 +31,14 @@ class VoicePsramWorkerTest(unittest.TestCase):
 #include <new>
 #include <string>
 #include "voice_text_filter.h"
+#include "voice_text_batch.h"
+int64_t esp_timer_get_time(){return 1000000;}
 #define CONFIG_WZH_VOICE_PSRAM_WORKER_EXPERIMENT 1
 #define CONFIG_WZH_VOICE_FLASH_DISPATCH_EXPERIMENT 1
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 #define MALLOC_CAP_INTERNAL 4
@@ -60,7 +63,7 @@ std::string LoadAliKey(){return "key";}std::string LoadAliVoice(){return "voice"
 struct VoiceSession {
  struct PendingTurn {std::string provider,api_key,voice_id;std::function<void(bool)> completion;
   uint32_t playback_generation=0,generation=0;};
- std::mutex mutex_;std::deque<std::string> queue_;std::function<void(bool)> completion_;
+ std::mutex mutex_;std::deque<QueuedText> queue_;std::function<void(bool)> completion_;
  std::atomic<uint32_t> generation_{0},active_generation_{0};std::atomic<bool> bypass_next_{false};
  TaskHandle_t task_=nullptr,worker_task_=nullptr;std::unique_ptr<PendingTurn> pending_;bool stopping_=false;
  uint32_t playback_generation_=0;bool finished_=false,failed_=false,had_text_=false,overflow_=false;

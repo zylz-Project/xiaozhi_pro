@@ -17,6 +17,7 @@ class SelectionMemoryStatusTest(unittest.TestCase):
         source = (ROOT / "main/boards/common/wzh/voice_tts/ali_voice_enrollment.cc").read_text()
         method = queue_function(source, "bool AliVoiceEnrollment::StartSelection(")
         code = r'''
+#include "voice_enrollment.h"
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -59,11 +60,15 @@ int main(){using E=voice_tts::AliVoiceEnrollment;E e;
     task_ok=true;assert(e.StartSelection("切换音色",done));
     assert(e.error_==E::Error::kNone&&e.phase_==E::Phase::kIdle&&e.active_&&e.task_);
     assert(!e.StartSelection("切换音色",done));assert(e.error_==E::Error::kBusy);
+    E native;
+    configured=false;assert(native.StartSelection("切回原声",done));
+    assert(native.error_==E::Error::kNone&&native.active_&&native.task_);
 }
 '''
         with tempfile.TemporaryDirectory() as directory:
             cpp = Path(directory) / "test.cc"
             exe = Path(directory) / "test"
             cpp.write_text(code)
-            subprocess.run(["g++", "-std=c++17", str(cpp), "-o", str(exe)], check=True)
+            subprocess.run(["g++", "-std=c++17", "-I", str(ROOT / "main/audio"),
+                            str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, timeout=10)

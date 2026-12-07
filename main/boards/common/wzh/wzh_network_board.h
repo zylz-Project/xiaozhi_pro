@@ -28,6 +28,10 @@ public:
     bool ClearNetworkPreference() override;
     size_t GetProtocolPayloadLimit() const override;
     bool IsNetworkAvailable() const override;
+    bool IsNetworkProbing() const override;
+    const char* GetCellularOfflineHint() const override;
+    void RequestNetworkRecheck() override;
+    void OnNetworkTick() override;
     NetworkInterface* GetNetwork() override;
     const char* GetNetworkStateIcon() override;
     const char* ConnectCellularNetwork() override;
@@ -41,14 +45,16 @@ private:
     bool BeginTransportTrial();
     void CompleteTransportTrial(NetworkChoice choice);
     void ForwardNetworkEvent(NetworkEvent event, const std::string& data = {});
-    void FallbackToWifi();
+    void FallbackToWifi(bool announce);
+    void AnnounceCellularFailure(bool falling_back);
 
     std::atomic<NetworkChoice> network_{NetworkChoice::kWifi};
     std::atomic<bool> transport_trial_{false};
     std::atomic<bool> cellular_saved_{false};
     std::unique_ptr<DinosaurCellular> cellular_;
     NetworkEventCallback cloud_network_callback_;
-    bool cellular_connected_reported_ = false;  // Application task only.
+    bool cellular_connected_reported_ = false;   // Application task only.
+    int64_t cellular_recovery_deadline_us_ = 0;  // Application task only.
 #endif
 };
 

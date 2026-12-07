@@ -1,5 +1,8 @@
 #include "dinosaur_controller.h"
+#include "dinosaur_speech_intent.h"
+#include "voice_text_filter.h"
 #include "wzh_body_commands.h"
+#include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
 #include "wzh_pet_feedback.h"
 #include "wzh_startup_greeting.h"
@@ -22,7 +25,6 @@
 #include "config.h"
 #include "dinosaur_audio.h"
 #include "mcp_server.h"
-#include "wzh_conversation_touch.h"
 #include "wzh_sensors.h"
 
 #define TAG "DinosaurMotion"
@@ -32,6 +34,7 @@ constexpr uint32_t kTickMs = 20;
 // Slow standby paths use the same 20 ms command grid as active motion; the
 // hardware PWM carrier remains 50 Hz. Avoid a separate coarse idle staircase.
 constexpr uint32_t kIdleUpdateMs = 20;
+constexpr uint32_t kShortSoundMaxMs = 4200;
 constexpr size_t kMaxClipFrames = 16;
 // Legacy story validation and the minimum moving frame for new long-neck stories.
 constexpr uint32_t kMinAuthoredStoryFrameMs = 420;
@@ -69,23 +72,8 @@ inline float frnd() { return static_cast<float>(esp_random()) / 4294967296.0f; }
 int irnd(int count) {
     return count > 0 ? static_cast<int>(esp_random() % static_cast<uint32_t>(count)) : 0;
 }
-int irand(int low, int high) { return low + irnd(high - low + 1); }
-
 bool ContainsText(const char* text, const char* token) {
     return text != nullptr && token != nullptr && std::strstr(text, token) != nullptr;
-}
-
-float BreathingWave(float seconds) {
-    // 12 秒一轮：缓慢吸气、缓慢呼气，最后约 4 秒停在中位。与一直
-    // 摇摆的正弦相比，这段自然停顿更像动物呼吸，也保证默认姿态常回中。
-    const float phase = std::fmod(seconds, 12.0f) / 12.0f;
-    if (phase < 0.30f) {
-        return SmoothStep(phase / 0.30f);
-    }
-    if (phase < 0.64f) {
-        return 1.0f - SmoothStep((phase - 0.30f) / 0.34f);
-    }
-    return 0.0f;
 }
 
 // ============================================================================
@@ -417,6 +405,64 @@ constexpr Keyframe kRichHappyTailFanfare[] = {
 };
 static_assert(ValidatePhysicalStory(kRichHappyTailFanfare));
 
+constexpr Keyframe kDiscoverGroundTrackFrames[] = {
+    {58, 96, 116, 124, 68, 620, MotionEase::kSmooth},  // 捕捉远处动静
+    {58, 96, 116, 124, 68, 420, MotionEase::kLinear},
+    {97, 122, 72, 116, 122, 840, MotionEase::kSmooth},  // 沿斜线追向近处
+    {136, 106, 78, 110, 108, 860, MotionEase::kSmooth},
+    {153, 86, 101, 106, 84, 780, MotionEase::kSmooth},  // 视线落到脚边
+    {153, 86, 101, 106, 84, 520, MotionEase::kLinear},
+    {102, 78, 104, 104, 78, 860, MotionEase::kSmooth},  // 从另一侧抬头
+    {70, 90, 90, 90, 90, 820, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kDiscoverGroundTrackFrames));
+
+constexpr Keyframe kDiscoverGroundScentFrames[] = {
+    {108, 105, 78, 108, 110, 680, MotionEase::kSmooth},
+    {145, 103, 77, 110, 106, 760, MotionEase::kSmooth},  // 寻找气味
+    {163, 95, 85, 111, 98, 730, MotionEase::kSmooth},    // 贴近地面确认
+    {163, 95, 85, 111, 98, 540, MotionEase::kLinear},
+    {154, 80, 103, 108, 79, 840, MotionEase::kSmooth},  // 沿气味扫到另一侧
+    {108, 83, 100, 100, 82, 820, MotionEase::kSmooth},
+    {70, 90, 90, 90, 90, 820, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kDiscoverGroundScentFrames));
+
+constexpr Keyframe kEatTrailFrames[] = {
+    {112, 102, 80, 104, 102, 680, MotionEase::kSmooth},  // 嗅到食物
+    {150, 104, 76, 110, 112, 820, MotionEase::kSmooth},  // 顺着气味低头
+    {169, 94, 84, 117, 99, 720, MotionEase::kSmooth},    // 第一口保持靠近中线
+    {169, 94, 84, 117, 99, 520, MotionEase::kLinear},
+    {140, 90, 90, 108, 90, 660, MotionEase::kSmooth},   // 抬一点慢嚼
+    {163, 80, 104, 114, 78, 800, MotionEase::kSmooth},  // 换一侧取食
+    {163, 80, 104, 114, 78, 480, MotionEase::kLinear},
+    {102, 86, 96, 101, 86, 940, MotionEase::kSmooth},
+    {70, 90, 90, 90, 90, 800, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kEatTrailFrames));
+
+constexpr Keyframe kListenGroundEchoFrames[] = {
+    {92, 112, 76, 112, 112, 680, MotionEase::kSmooth},   // 先侧耳定位
+    {142, 104, 78, 104, 104, 900, MotionEase::kSmooth},  // 俯身听近处动静
+    {142, 104, 78, 104, 104, 560, MotionEase::kLinear},
+    {149, 92, 89, 102, 92, 740, MotionEase::kSmooth},
+    {137, 79, 107, 103, 80, 780, MotionEase::kSmooth},  // 低位越过中线寻找回声
+    {137, 79, 107, 103, 80, 460, MotionEase::kLinear},
+    {102, 83, 103, 99, 83, 840, MotionEase::kSmooth},
+    {70, 90, 90, 90, 90, 820, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kListenGroundEchoFrames));
+
+constexpr Keyframe kHappyLowBowFrames[] = {
+    {100, 106, 112, 121, 110, 620, MotionEase::kSmooth},
+    {142, 96, 98, 139, 103, 780, MotionEase::kSmooth},  // 低头邀请玩耍
+    {142, 96, 98, 139, 103, 480, MotionEase::kLinear},
+    {119, 83, 74, 128, 68, 680, MotionEase::kSmooth},  // 从反侧抬起
+    {55, 86, 81, 114, 76, 880, MotionEase::kSmooth},
+    {70, 90, 90, 90, 90, 800, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kHappyLowBowFrames));
+
 #include "dinosaur_reference_motion.h"
 #include "dinosaur_story_motion.h"
 
@@ -436,6 +482,10 @@ constexpr MotionClip kDiscoverClips[] = {
     {"story-horizon-ladder", story_motion::kHorizonLadder, std::size(story_motion::kHorizonLadder),
      true},
     {"story-scentcompass", story_motion::kScentCompass, std::size(story_motion::kScentCompass),
+     true},
+    {"discover-ground-track", kDiscoverGroundTrackFrames, std::size(kDiscoverGroundTrackFrames),
+     true},
+    {"discover-ground-scent", kDiscoverGroundScentFrames, std::size(kDiscoverGroundScentFrames),
      true},
 };
 constexpr MotionClip kAffectionClips[] = {
@@ -476,6 +526,7 @@ constexpr MotionClip kHappyClips[] = {
     {"story-spiral-invite", story_motion::kSpiralInvite, std::size(story_motion::kSpiralInvite),
      true},
     {"story-cometdance", story_motion::kCometDance, std::size(story_motion::kCometDance), true},
+    {"happy-low-bow", kHappyLowBowFrames, std::size(kHappyLowBowFrames), true},
 };
 constexpr MotionClip kProudClips[] = {
     {"proud-call", kProudFrames, std::size(kProudFrames)},
@@ -506,6 +557,7 @@ constexpr MotionClip kEatClips[] = {
     {"story-graze-share", story_motion::kGrazeShare, std::size(story_motion::kGrazeShare), true},
     {"story-biteandoffer", story_motion::kBiteAndOffer, std::size(story_motion::kBiteAndOffer),
      true},
+    {"eat-follow-trail", kEatTrailFrames, std::size(kEatTrailFrames), true},
 };
 constexpr MotionClip kListenClips[] = {
     {"listen-locate", kListenFrames, std::size(kListenFrames)},
@@ -523,6 +575,7 @@ constexpr MotionClip kListenClips[] = {
      true},
     {"story-questionandanswer", story_motion::kQuestionAndAnswer,
      std::size(story_motion::kQuestionAndAnswer), true},
+    {"listen-ground-echo", kListenGroundEchoFrames, std::size(kListenGroundEchoFrames), true},
 };
 constexpr MotionClip kStartledClips[] = {
     {"startled-recoil", kStartledFrames, std::size(kStartledFrames)},
@@ -707,6 +760,90 @@ constexpr Keyframe kRoarCrownArcFrames[] = {
     {12, 178, 6, 168, 178, 460, MotionEase::kLinear},
     {42, 90, 90, 132, 90, 900, MotionEase::kSmooth},  // 舒展后正面收声
 };
+// Short calls can turn visibly after the lift with just one more landmark.
+// Longer calls can cross center or lift again. Keep the head turn stronger
+// than the neck lean and use the tail to balance without reaching its stops.
+constexpr Keyframe kRoarRightAnswerFrames[] = {
+    {0, 90, 90, 160, 90, 900, MotionEase::kSmooth},
+    {8, 80, 61, 165, 66, 520, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarLeftAnswerFrames[] = {
+    {0, 90, 90, 160, 90, 900, MotionEase::kSmooth},
+    {14, 100, 119, 158, 112, 540, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarHorizonScanFrames[] = {
+    {0, 90, 90, 160, 90, 900, MotionEase::kSmooth},
+    {9, 79, 58, 174, 68, 560, MotionEase::kSmooth},
+    {17, 101, 123, 160, 115, 940, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarSkySweepFrames[] = {
+    {0, 90, 90, 160, 90, 900, MotionEase::kSmooth},
+    {6, 101, 133, 173, 126, 720, MotionEase::kSmooth},
+    {9, 91, 91, 176, 93, 660, MotionEase::kSmooth},
+    {14, 77, 50, 166, 58, 680, MotionEase::kSmooth},
+    {21, 86, 69, 154, 74, 520, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarCallAgainFrames[] = {
+    {0, 90, 90, 160, 90, 900, MotionEase::kSmooth},
+    {14, 78, 57, 173, 64, 620, MotionEase::kSmooth},
+    {28, 90, 90, 152, 90, 620, MotionEase::kSmooth},
+    {0, 90, 90, 174, 90, 540, MotionEase::kSmooth},
+    {11, 102, 123, 168, 116, 660, MotionEase::kSmooth},
+    {25, 94, 108, 149, 102, 520, MotionEase::kSmooth},
+};
+// IO17 pitches, IO16 leans, and IO15 turns the head toward the call.
+// Use moderate lateral travel near the ground and let the tail counterbalance.
+constexpr Keyframe kRoarRightCallFrames[] = {
+    {63, 65, 50, 123, 114, 530, MotionEase::kSmooth},
+    {84, 57, 39, 137, 125, 440, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarLeftCallFrames[] = {
+    {58, 114, 130, 124, 67, 530, MotionEase::kSmooth},
+    {79, 124, 143, 136, 54, 440, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarLowGrowlFrames[] = {
+    {140, 77, 66, 78, 105, 880, MotionEase::kSmooth},
+    {162, 69, 54, 68, 116, 620, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarLowSweepFrames[] = {
+    {126, 65, 57, 78, 115, 710, MotionEase::kSmooth},
+    {158, 89, 86, 70, 92, 560, MotionEase::kSmooth},
+    {139, 114, 122, 89, 68, 560, MotionEase::kSmooth},
+    {94, 132, 155, 116, 51, 640, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarRisingArcFrames[] = {
+    {104, 108, 124, 79, 65, 560, MotionEase::kSmooth},
+    {72, 132, 147, 115, 52, 720, MotionEase::kSmooth},
+    {25, 101, 104, 151, 77, 820, MotionEase::kSmooth},
+    {42, 67, 55, 134, 124, 830, MotionEase::kSmooth},
+    {79, 56, 42, 109, 132, 690, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarFallingArcFrames[] = {
+    {63, 65, 47, 128, 120, 570, MotionEase::kSmooth},
+    {25, 58, 44, 150, 133, 680, MotionEase::kSmooth},
+    {12, 96, 99, 158, 82, 870, MotionEase::kSmooth},
+    {53, 126, 146, 130, 52, 880, MotionEase::kSmooth},
+    {114, 112, 127, 89, 64, 940, MotionEase::kSmooth},
+    {157, 95, 101, 74, 83, 720, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarLevelSweepFrames[] = {
+    {80, 125, 132, 105, 62, 580, MotionEase::kSmooth},
+    {51, 108, 114, 132, 74, 520, MotionEase::kSmooth},
+    {65, 75, 72, 128, 111, 600, MotionEase::kSmooth},
+    {107, 52, 47, 101, 131, 620, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarGroundAnswerFrames[] = {
+    {121, 112, 124, 76, 67, 700, MotionEase::kSmooth},
+    {157, 91, 94, 65, 90, 640, MotionEase::kSmooth},
+    {157, 91, 94, 65, 90, 420, MotionEase::kLinear},
+    {129, 65, 58, 79, 117, 620, MotionEase::kSmooth},
+    {88, 48, 42, 107, 132, 640, MotionEase::kSmooth},
+    {111, 83, 86, 89, 94, 700, MotionEase::kSmooth},
+};
+constexpr Keyframe kRoarLowLeftFrames[] = {
+    {136, 108, 114, 79, 73, 860, MotionEase::kSmooth},
+    {160, 119, 128, 68, 58, 640, MotionEase::kSmooth},
+};
 constexpr MotionClip kSkyRoarClips[] = {
     {"roar-front", kRoarFrontFrames, std::size(kRoarFrontFrames)},
     {"roar-quick-answer", kRoarQuickAnswerFrames, std::size(kRoarQuickAnswerFrames)},
@@ -715,19 +852,35 @@ constexpr MotionClip kSkyRoarClips[] = {
     {"roar-echo", kRoarEchoFrames, std::size(kRoarEchoFrames)},
     {"roar-soft-answer", kRoarSoftAnswerFrames, std::size(kRoarSoftAnswerFrames)},
     {"roar-crown-arc", kRoarCrownArcFrames, std::size(kRoarCrownArcFrames)},
+    {"roar-right-answer", kRoarRightAnswerFrames, std::size(kRoarRightAnswerFrames)},
+    {"roar-left-answer", kRoarLeftAnswerFrames, std::size(kRoarLeftAnswerFrames)},
+    {"roar-horizon-scan", kRoarHorizonScanFrames, std::size(kRoarHorizonScanFrames)},
+    {"roar-sky-sweep", kRoarSkySweepFrames, std::size(kRoarSkySweepFrames)},
+    {"roar-call-again", kRoarCallAgainFrames, std::size(kRoarCallAgainFrames)},
+    {"roar-right-call", kRoarRightCallFrames, std::size(kRoarRightCallFrames), true},
+    {"roar-left-call", kRoarLeftCallFrames, std::size(kRoarLeftCallFrames), true},
+    {"roar-low-growl", kRoarLowGrowlFrames, std::size(kRoarLowGrowlFrames), true},
+    {"roar-low-sweep", kRoarLowSweepFrames, std::size(kRoarLowSweepFrames), true},
+    {"roar-rising-arc", kRoarRisingArcFrames, std::size(kRoarRisingArcFrames), true},
+    {"roar-falling-arc", kRoarFallingArcFrames, std::size(kRoarFallingArcFrames), true},
+    {"roar-level-sweep", kRoarLevelSweepFrames, std::size(kRoarLevelSweepFrames), true},
+    {"roar-ground-answer", kRoarGroundAnswerFrames, std::size(kRoarGroundAnswerFrames), true},
+    {"roar-low-left", kRoarLowLeftFrames, std::size(kRoarLowLeftFrames), true},
 };
-// Two-beat recordings cannot fit a lateral story after the mandatory skyward
-// onset. Give each borrowed path an authored compact tail height instead.
-// Values stay near the top of the tail range so short roars still read as a
-// skyward call, while remaining distinct for trajectory diversity.
-constexpr float kCompactRoarTailAngles[] = {178, 170, 174, 166, 172, 176, 168};
-static_assert(std::size(kCompactRoarTailAngles) == std::size(kSkyRoarClips));
+
+// Tail accents keep the original Flash-only short variants distinct.
+constexpr float kCompactRoarTailAngles[std::size(kSkyRoarClips)] = {
+    178, 170, 174, 166, 172, 176, 168, 160, 158, 163, 165, 162,
+};
 
 constexpr bool ValidateRoarClips() {
     for (const auto& clip : kSkyRoarClips) {
+        if (clip.count < 2 || clip.count > kMaxClipFrames)
+            return false;
         const auto& first = clip.frames[0];
-        if (first.neck_tilt != 0 || first.neck_lean != 90 || first.head_turn != 90 ||
-            first.tail_lr != 90 || first.duration_ms < 900 || clip.count > kMaxClipFrames) {
+        if (!clip.authored_dynamics &&
+            (first.neck_tilt != 0 || first.neck_lean != 90 || first.head_turn != 90 ||
+             first.tail_lr != 90 || first.duration_ms < 900)) {
             return false;
         }
         for (uint8_t i = 0; i < clip.count; ++i) {
@@ -735,16 +888,17 @@ constexpr bool ValidateRoarClips() {
             // Roars may use the full mechanical range, mirroring the reference
             // project's proud-call paths (neck 18..172, head 18..176, tail 180).
             if (frame.tail_ud < SERVO_TAIL_UD_MIN || frame.tail_ud > SERVO_TAIL_UD_MAX ||
-                frame.neck_tilt < 0 || frame.neck_tilt > 70 || frame.neck_lean < 0 ||
-                frame.neck_lean > 180 || frame.head_turn < 0 || frame.head_turn > 180 ||
-                frame.tail_lr < 0 || frame.tail_lr > 180) {
+                frame.neck_tilt < 0 || frame.neck_tilt > (clip.authored_dynamics ? 180 : 70) ||
+                frame.duration_ms == 0 || frame.neck_lean < 0 || frame.neck_lean > 180 ||
+                frame.head_turn < 0 || frame.head_turn > 180 || frame.tail_lr < 0 ||
+                frame.tail_lr > 180) {
                 return false;
             }
         }
     }
     return true;
 }
-static_assert(ValidateRoarClips(), "Roars must start skyward and keep lateral travel bounded");
+static_assert(ValidateRoarClips(), "Roars must keep travel inside each servo's limits");
 constexpr Keyframe kSoundEatNibbleFrames[] = {
     {126, 116, 118, 106, 64, 680, MotionEase::kSmooth},
     {154, 84, 80, 112, 122, 760, MotionEase::kFastOut},
@@ -842,12 +996,46 @@ constexpr Keyframe kRichSoundHappyFanfare[] = {
     {70, 90, 90, 90, 90, 750, MotionEase::kSmooth},
 };
 
+constexpr Keyframe kSoundDiscoverGroundScentFrames[] = {
+    {118, 106, 79, 108, 107, 620, MotionEase::kSmooth},
+    {154, 97, 85, 108, 101, 760, MotionEase::kSmooth},
+    {154, 97, 85, 108, 101, 440, MotionEase::kLinear},
+    {104, 83, 103, 101, 84, 700, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kSoundDiscoverGroundScentFrames));
+
+constexpr Keyframe kSoundEatLowBiteFrames[] = {
+    {126, 101, 78, 106, 100, 620, MotionEase::kSmooth},
+    {166, 92, 87, 113, 95, 740, MotionEase::kSmooth},
+    {166, 92, 87, 113, 95, 480, MotionEase::kLinear},
+    {132, 88, 96, 103, 84, 660, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kSoundEatLowBiteFrames));
+
+constexpr Keyframe kSoundListenLowTrackFrames[] = {
+    {100, 80, 106, 113, 78, 640, MotionEase::kSmooth},
+    {140, 84, 103, 104, 82, 780, MotionEase::kSmooth},
+    {140, 84, 103, 104, 82, 460, MotionEase::kLinear},
+    {104, 99, 80, 105, 106, 700, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kSoundListenLowTrackFrames));
+
+constexpr Keyframe kSoundHappyLowBowFrames[] = {
+    {100, 104, 111, 120, 108, 580, MotionEase::kSmooth},
+    {139, 95, 100, 137, 101, 740, MotionEase::kSmooth},
+    {139, 95, 100, 137, 101, 440, MotionEase::kLinear},
+    {77, 84, 80, 108, 79, 820, MotionEase::kSmooth},
+};
+static_assert(ValidatePhysicalStory(kSoundHappyLowBowFrames));
+
 constexpr MotionClip kSoundDiscoverClips[] = {
     {"sound-discover", kSoundDiscoverFrames, std::size(kSoundDiscoverFrames)},
     {"sound-discover-sweep", kSoundDiscoverSweepFrames, std::size(kSoundDiscoverSweepFrames)},
     {"sound-discover-sky", kSoundDiscoverSkyFrames, std::size(kSoundDiscoverSkyFrames)},
     {"sound-discover-scent", kRichSoundDiscoverScent, std::size(kRichSoundDiscoverScent)},
     {"sound-discover-listen-back", kRichSoundDiscoverBack, std::size(kRichSoundDiscoverBack)},
+    {"sound-discover-ground-scent", kSoundDiscoverGroundScentFrames,
+     std::size(kSoundDiscoverGroundScentFrames), true},
 };
 constexpr MotionClip kSoundAffectionClips[] = {
     {"sound-affection", kSoundAffectionFrames, std::size(kSoundAffectionFrames)},
@@ -863,6 +1051,7 @@ constexpr MotionClip kSoundHappyClips[] = {
     {"sound-happy-orbit", kSoundHappyOrbitFrames, std::size(kSoundHappyOrbitFrames)},
     {"sound-happy-bow", kRichSoundHappyBow, std::size(kRichSoundHappyBow)},
     {"sound-happy-fanfare", kRichSoundHappyFanfare, std::size(kRichSoundHappyFanfare)},
+    {"sound-happy-low-bow", kSoundHappyLowBowFrames, std::size(kSoundHappyLowBowFrames), true},
 };
 constexpr MotionClip kSoundProudClips[] = {
     {"sound-proud", kSoundProudFrames, std::size(kSoundProudFrames)},
@@ -873,11 +1062,14 @@ constexpr MotionClip kSoundEatClips[] = {
     {"sound-eat", kSoundEatFrames, std::size(kSoundEatFrames)},
     {"sound-eat-nibble", kSoundEatNibbleFrames, std::size(kSoundEatNibbleFrames)},
     {"sound-eat-look-up", kSoundEatLookUpFrames, std::size(kSoundEatLookUpFrames)},
+    {"sound-eat-low-bite", kSoundEatLowBiteFrames, std::size(kSoundEatLowBiteFrames), true},
 };
 constexpr MotionClip kSoundListenClips[] = {
     {"sound-listen", kSoundListenFrames, std::size(kSoundListenFrames)},
     {"sound-listen-track", kSoundListenTrackFrames, std::size(kSoundListenTrackFrames)},
     {"sound-listen-overhead", kSoundListenOverheadFrames, std::size(kSoundListenOverheadFrames)},
+    {"sound-listen-low-track", kSoundListenLowTrackFrames, std::size(kSoundListenLowTrackFrames),
+     true},
 };
 constexpr MotionClip kSoundStartledClips[] = {
     {"sound-startled", kSoundStartledFrames, std::size(kSoundStartledFrames)},
@@ -901,6 +1093,12 @@ constexpr ClipSet kSoundActionClips[] = {
     {kSoundSleepyClips, std::size(kSoundSleepyClips)},
 };
 static_assert(std::size(kSoundActionClips) == std::size(kActionClips));
+static_assert([] {
+    for (const auto& set : kSoundActionClips)
+        if (!set.count || set.count > 6)
+            return false;
+    return true;
+}());
 
 // ============================================================================
 // 身体部位级动作剪辑：从当前姿态起手，结束时回到默认姿态。方向性动作
@@ -1100,39 +1298,71 @@ constexpr Keyframe kJointNodHeadFrames[] = {
 };
 
 constexpr MotionClip kBodyClips[] = {
-    {"body-shake-head", kBodyShakeHeadFrames, std::size(kBodyShakeHeadFrames)},
-    {"body-look-left", kBodyLookLeftFrames, std::size(kBodyLookLeftFrames)},
-    {"body-look-right", kBodyLookRightFrames, std::size(kBodyLookRightFrames)},
-    {"body-look-up", kBodyLookUpFrames, std::size(kBodyLookUpFrames)},
-    {"body-look-down", kBodyLookDownFrames, std::size(kBodyLookDownFrames)},
-    {"body-wag-tail", kBodyWagTailFrames, std::size(kBodyWagTailFrames)},
-    {"body-twist-neck", kBodyTwistNeckFrames, std::size(kBodyTwistNeckFrames)},
-    {"body-head-center", kJointHeadCenterFrames, std::size(kJointHeadCenterFrames), true},
-    {"body-head-sway-left", kJointHeadSwayLeftFrames, std::size(kJointHeadSwayLeftFrames), true},
-    {"body-head-sway-right", kJointHeadSwayRightFrames, std::size(kJointHeadSwayRightFrames), true},
-    {"body-head-scan", kJointHeadScanFrames, std::size(kJointHeadScanFrames), true},
-    {"body-center", kJointCenterFrames, std::size(kJointCenterFrames), true},
-    {"body-tail-up", kJointTailUpFrames, std::size(kJointTailUpFrames), true},
-    {"body-tail-down", kJointTailDownFrames, std::size(kJointTailDownFrames), true},
-    {"body-tail-left", kJointTailLeftFrames, std::size(kJointTailLeftFrames), true},
-    {"body-tail-right", kJointTailRightFrames, std::size(kJointTailRightFrames), true},
-    {"body-tail-center", kJointTailCenterFrames, std::size(kJointTailCenterFrames), true},
-    {"body-tail-level", kJointTailLevelFrames, std::size(kJointTailLevelFrames), true},
-    {"body-tail-sway-left", kJointTailSwayLeftFrames, std::size(kJointTailSwayLeftFrames), true},
-    {"body-tail-sway-right", kJointTailSwayRightFrames, std::size(kJointTailSwayRightFrames), true},
-    {"body-tail-circle", kJointTailCircleFrames, std::size(kJointTailCircleFrames), true},
-    {"body-tail-eight", kJointTailEightFrames, std::size(kJointTailEightFrames), true},
-    {"body-tail-curl", kJointTailCurlFrames, std::size(kJointTailCurlFrames), true},
-    {"body-wag-tail-slow", kJointWagTailSlowFrames, std::size(kJointWagTailSlowFrames), true},
-    {"body-tail-fan", kJointTailFanFrames, std::size(kJointTailFanFrames), true},
-    {"body-tail-bounce", kJointTailBounceFrames, std::size(kJointTailBounceFrames), true},
-    {"body-neck-left", kJointNeckLeftFrames, std::size(kJointNeckLeftFrames), true},
-    {"body-neck-right", kJointNeckRightFrames, std::size(kJointNeckRightFrames), true},
-    {"body-neck-center", kJointNeckCenterFrames, std::size(kJointNeckCenterFrames), true},
-    {"body-neck-circle", kJointNeckCircleFrames, std::size(kJointNeckCircleFrames), true},
-    {"body-neck-reach", kJointNeckReachFrames, std::size(kJointNeckReachFrames), true},
-    {"body-neck-stretch", kJointNeckStretchFrames, std::size(kJointNeckStretchFrames), true},
-    {"body-nod-head", kJointNodHeadFrames, std::size(kJointNodHeadFrames), true},
+    {"body-shake-head", kBodyShakeHeadFrames, std::size(kBodyShakeHeadFrames), false,
+     wzh_dino::kHeadAxis},
+    {"body-look-left", kBodyLookLeftFrames, std::size(kBodyLookLeftFrames), false,
+     wzh_dino::kHeadAxis},
+    {"body-look-right", kBodyLookRightFrames, std::size(kBodyLookRightFrames), false,
+     wzh_dino::kHeadAxis},
+    {"body-look-up", kBodyLookUpFrames, std::size(kBodyLookUpFrames), false,
+     wzh_dino::kNeckTiltAxis},
+    {"body-look-down", kBodyLookDownFrames, std::size(kBodyLookDownFrames), false,
+     wzh_dino::kNeckTiltAxis},
+    {"body-wag-tail", kBodyWagTailFrames, std::size(kBodyWagTailFrames), false,
+     wzh_dino::kTailAxes},
+    {"body-twist-neck", kBodyTwistNeckFrames, std::size(kBodyTwistNeckFrames), false,
+     wzh_dino::kNeckLeanAxis},
+    {"body-head-center", kJointHeadCenterFrames, std::size(kJointHeadCenterFrames), true,
+     wzh_dino::kHeadAxis},
+    {"body-head-sway-left", kJointHeadSwayLeftFrames, std::size(kJointHeadSwayLeftFrames), true,
+     wzh_dino::kHeadAxis},
+    {"body-head-sway-right", kJointHeadSwayRightFrames, std::size(kJointHeadSwayRightFrames), true,
+     wzh_dino::kHeadAxis},
+    {"body-head-scan", kJointHeadScanFrames, std::size(kJointHeadScanFrames), true,
+     wzh_dino::kHeadAxis},
+    {"body-center", kJointCenterFrames, std::size(kJointCenterFrames), true, wzh_dino::kAllAxes},
+    {"body-tail-up", kJointTailUpFrames, std::size(kJointTailUpFrames), true,
+     wzh_dino::kTailHeightAxis},
+    {"body-tail-down", kJointTailDownFrames, std::size(kJointTailDownFrames), true,
+     wzh_dino::kTailHeightAxis},
+    {"body-tail-left", kJointTailLeftFrames, std::size(kJointTailLeftFrames), true,
+     wzh_dino::kTailSideAxis},
+    {"body-tail-right", kJointTailRightFrames, std::size(kJointTailRightFrames), true,
+     wzh_dino::kTailSideAxis},
+    {"body-tail-center", kJointTailCenterFrames, std::size(kJointTailCenterFrames), true,
+     wzh_dino::kTailAxes},
+    {"body-tail-level", kJointTailLevelFrames, std::size(kJointTailLevelFrames), true,
+     wzh_dino::kTailHeightAxis},
+    {"body-tail-sway-left", kJointTailSwayLeftFrames, std::size(kJointTailSwayLeftFrames), true,
+     wzh_dino::kTailSideAxis},
+    {"body-tail-sway-right", kJointTailSwayRightFrames, std::size(kJointTailSwayRightFrames), true,
+     wzh_dino::kTailSideAxis},
+    {"body-tail-circle", kJointTailCircleFrames, std::size(kJointTailCircleFrames), true,
+     wzh_dino::kTailAxes},
+    {"body-tail-eight", kJointTailEightFrames, std::size(kJointTailEightFrames), true,
+     wzh_dino::kTailAxes},
+    {"body-tail-curl", kJointTailCurlFrames, std::size(kJointTailCurlFrames), true,
+     wzh_dino::kTailHeightAxis},
+    {"body-wag-tail-slow", kJointWagTailSlowFrames, std::size(kJointWagTailSlowFrames), true,
+     wzh_dino::kTailAxes},
+    {"body-tail-fan", kJointTailFanFrames, std::size(kJointTailFanFrames), true,
+     wzh_dino::kTailAxes},
+    {"body-tail-bounce", kJointTailBounceFrames, std::size(kJointTailBounceFrames), true,
+     wzh_dino::kTailHeightAxis},
+    {"body-neck-left", kJointNeckLeftFrames, std::size(kJointNeckLeftFrames), true,
+     wzh_dino::kNeckLeanAxis},
+    {"body-neck-right", kJointNeckRightFrames, std::size(kJointNeckRightFrames), true,
+     wzh_dino::kNeckLeanAxis},
+    {"body-neck-center", kJointNeckCenterFrames, std::size(kJointNeckCenterFrames), true,
+     wzh_dino::kNeckAxes},
+    {"body-neck-circle", kJointNeckCircleFrames, std::size(kJointNeckCircleFrames), true,
+     wzh_dino::kNeckAxes},
+    {"body-neck-reach", kJointNeckReachFrames, std::size(kJointNeckReachFrames), true,
+     wzh_dino::kNeckTiltAxis},
+    {"body-neck-stretch", kJointNeckStretchFrames, std::size(kJointNeckStretchFrames), true,
+     wzh_dino::kNeckTiltAxis},
+    {"body-nod-head", kJointNodHeadFrames, std::size(kJointNodHeadFrames), true,
+     wzh_dino::kNeckTiltAxis},
 };
 
 // Deliberate interaction has its own finite response, rather than restarting
@@ -1143,7 +1373,15 @@ constexpr std::array<Keyframe, 3> InteractionFrames(int tilt, int lean, int head
              {tilt, lean, head, tail_ud, tail_lr, 420, MotionEase::kLinear},
              {70, 90, 90, 90, 90, 1000, MotionEase::kSmooth}}};
 }
-constexpr auto kAckTouch1Frames = InteractionFrames(40, 90, 155, 110, 90);
+// Look toward the hand first. Hold the gaze while the neck lifts and the
+// trailing tail sweeps back, all on the same five-axis segment clock.
+constexpr std::array<Keyframe, 5> kAckTouch1Frames{{
+    {65, 103, 132, 96, 90, 440, MotionEase::kSmooth},
+    {36, 125, 148, 116, 64, 640, MotionEase::kSmooth},
+    {14, 125, 148, 161, 146, 900, MotionEase::kSmooth},
+    {42, 104, 114, 132, 132, 640, MotionEase::kSmooth},
+    {70, 90, 90, 90, 90, 1000, MotionEase::kSmooth},
+}};
 constexpr auto kAckTouch2Frames = InteractionFrames(60, 125, 145, 110, 125);
 constexpr auto kAckTouch3Frames = InteractionFrames(60, 55, 35, 110, 55);
 constexpr auto kAckTouch4Frames = InteractionFrames(30, 90, 115, 155, 150);
@@ -1342,26 +1580,6 @@ constexpr MotionClip kInteractionClips[] = {
 };
 static_assert(std::size(kInteractionClips) == wzh::InteractionMotionSelector::kClipCount);
 
-// 待机"个性姿态"：多轴协同的坐姿，轮换时身体缓慢漂移过去。
-struct IdlePose {
-    int neck_tilt;
-    int neck_lean;
-    int head_turn;
-    int tail_ud;
-    int tail_lr;
-};
-constexpr IdlePose kIdlePoses[] = {
-    {70, 90, 90, 90, 90},    // 平静
-    {67, 94, 99, 94, 97},    // 警觉
-    {75, 87, 82, 85, 86},    // 困倦
-    {64, 97, 105, 99, 81},   // 好奇
-    {73, 88, 85, 92, 102},   // 放松
-    {68, 93, 95, 95, 95},    // 轻快
-    {58, 108, 122, 78, 66},  // 高位探看
-    {84, 76, 62, 104, 118},  // 低尾沉思
-    {61, 112, 56, 108, 34},  // 侧身警戒
-};
-
 // 待机“生命脉冲”：每次只做一次观察、甩尾、嗅闻或精神一振，随后完整
 // 回落。它们打破待机正弦的可预测性，让静止的恐龙仍有生命感。
 constexpr Keyframe kPulseGlanceFrames[] = {
@@ -1431,8 +1649,9 @@ bool DinosaurController::Initialize(DinosaurAudio* audio) {
     InitializeServos();
     // 只保留一个待执行意图；表演期间的新请求替换旧请求，避免积压后连轴转。
     action_queue_ = xQueueCreate(1, sizeof(ActionRequest));
+    // Keep the 20 ms servo tick below Opus (5) and speaker output (6).
     if (action_queue_ == nullptr ||
-        xTaskCreate(TaskEntry, "dino_motion", 5120, this, 2, nullptr) != pdPASS) {
+        xTaskCreate(TaskEntry, "dino_motion", 5120, this, 4, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start dinosaur motion task");
         servo_output_.Release();
         return false;
@@ -1480,11 +1699,13 @@ void DinosaurController::InitializeServos() {
 #endif
     SetPose(current_pose_);
     ESP_LOGI(TAG,
-             "Motion revision: stories-v4 / roar-onset-v3; tilt=IO17 lean=IO16 head=IO15 "
+             "Motion revision: stories-v4 / speech-poses-v3 / low and lateral roars; tilt=IO17 "
+             "lean=IO16 head=IO15 "
              "tailUD=IO8 tailLR=IO18");
 }
 
-void DinosaurController::SetPose(const Pose& requested) {
+bool DinosaurController::SetPose(const Pose& requested,
+                                 const std::array<float, 5>* speech_gesture) {
     // current_pose_ 始终保存不含声音叠加的基础姿态。声音偏移只能影响本次
     // PWM 输出，不能写回下一帧，否则同一方向会逐帧累积，最终看起来一直偏左。
     Pose base = requested;
@@ -1494,97 +1715,58 @@ void DinosaurController::SetPose(const Pose& requested) {
     base.tail_ud = std::clamp(base.tail_ud, float(SERVO_TAIL_UD_MIN), float(SERVO_TAIL_UD_MAX));
     base.tail_lr = std::clamp(base.tail_lr, 0.0f, 180.0f);
     Pose pose = base;
-    const auto pet_state = pet_.Get(esp_timer_get_time() / 1000);
-    const bool commanded =
-        request_active_.load() && running_priority_.load() == wzh::PetPriority::kExplicit;
-    bool prompt_voice = wzh::IsOnboardingVoiceMotionActive();
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-    prompt_voice = prompt_voice || wzh::IsIdleReminderVoiceActive();
-#endif
-    const bool talking = (speaking_.load() || speech_tail_.load() || prompt_voice) &&
-                         pet_state.motion && !shutdown_requested_.load() && !servo_test_active_ &&
-                         !commanded && audio_ != nullptr;
-    const auto voice = audio_ != nullptr ? audio_->GetTtsMotionData() : DinoMotionData{};
-    const auto gesture =
-        voice_motion_.Update(wzh::VoiceMechanism::kDinosaur, talking && voice.playing, voice.level,
-                             voice.attack, esp_timer_get_time() / 1000, speech_intent_.load());
-    pose.neck_tilt += gesture[0] * SmoothStep((180.f - base.neck_tilt) / 30.f);
+    const int64_t now_us = esp_timer_get_time();
+    const uint32_t now_ms = now_us / 1000;
+    const auto pet_state = pet_.Get(now_ms);
+    const bool requested_motion = request_active_.load();
+    const bool flash_motion = flash_performance_active_.load();
+    const bool overlays_allowed = pet_state.motion && !shutdown_requested_.load() &&
+                                  !servo_test_active_ && active_body_axes_ == 0 &&
+                                  !quiet_center_.active() && audio_ != nullptr;
+    const bool voice_allowed = overlays_allowed && !requested_motion && !flash_motion;
+    const bool live_speech = voice_allowed && speech_gesture != nullptr;
+    const bool prompt = voice_allowed && !live_speech && !audio_->Playing() &&
+                        (wzh::IsOnboardingVoiceMotionActive() || wzh::IdleMissVoiceMotionActive());
+    const auto voice = prompt ? audio_->GetTtsMotionData() : DinoMotionData{};
+    const auto local_gesture = voice_motion_.Update(wzh::VoiceMechanism::kDinosaur, voice.playing,
+                                                    voice.level, voice.attack, now_ms);
+    const auto& gesture = live_speech ? *speech_gesture : local_gesture;
+    pose.neck_tilt += gesture[0] * SmoothStep((180.f - pose.neck_tilt) / 30.f);
     pose.neck_lean += gesture[1];
     pose.head_turn += gesture[2];
     pose.tail_ud += gesture[3];
     pose.tail_lr += gesture[4];
-    // 优先使用扬声器实际输出的 PCM 包络，因此在线 TTS、本地 Flash 声音和
-    // 系统提示音都能同步动作；本地音频尚未开始输出时，用 Opus 包络预热。
-    if (audio_ != nullptr && !servo_test_active_ && !commanded &&
-        flash_performance_active_.load()) {
-        float target_level = 0.0f;
-        float target_emphasis = 0.0f;
-        const int64_t now_us = esp_timer_get_time();
-        const int64_t output_age_us = now_us - output_audio_updated_us_.load();
-        if (output_age_us >= 0 && output_age_us < 180000) {
-            // 对话声音略更有表现力；低音量也保留可见动作，不要求每句话都很响。
-            const float gain = flash_performance_active_.load() ? 1.9f
-                               : speaking_.load()               ? 2.6f
-                                                                : 1.35f;
-            target_level = std::clamp(output_audio_level_.load() * gain, 0.0f, 1.0f);
-            target_emphasis = std::clamp(output_audio_attack_.load() * 0.75f, 0.0f, 1.0f);
-        } else {
-            const DinoMotionData sound = audio_->GetMotionData();
-            if (sound.playing) {
-                target_level = std::clamp(sound.level * 0.9f, 0.0f, 1.0f);
-                target_emphasis = std::clamp(sound.attack * 0.5f, 0.0f, 1.0f);
-            }
+    // Flash clips already author the lateral motion. Use fresh speaker PCM
+    // only to accent neck lift and tail height, leaving the clip's poses intact.
+    if (overlays_allowed && flash_motion &&
+        !(requested_motion && running_priority_.load() == wzh::PetPriority::kExplicit)) {
+        const int64_t updated_us = output_audio_updated_us_.load();
+        float target = 0.f;
+        if (updated_us > 0 && now_us >= updated_us && now_us - updated_us < 180000) {
+            const float level = std::max(0.f, output_audio_level_.load() - .018f);
+            const float stress = level * output_audio_attack_.load();
+            target = std::clamp(level * 2.f + stress * .30f, 0.f, 1.f);
         }
-        const float level_smoothing = target_level > audio_motion_level_ ? 0.10f : 0.04f;
-        const float emphasis_smoothing = target_emphasis > audio_motion_emphasis_ ? 0.09f : 0.045f;
-        audio_motion_level_ += (target_level - audio_motion_level_) * level_smoothing;
-        audio_motion_emphasis_ += (target_emphasis - audio_motion_emphasis_) * emphasis_smoothing;
-
-        const float dt =
-            audio_motion_last_update_us_ > 0
-                ? std::clamp((now_us - audio_motion_last_update_us_) / 1000000.0f, 0.0f, 0.10f)
-                : 0.0f;
+        const float dt = audio_motion_last_update_us_ > 0
+                             ? std::clamp((now_us - audio_motion_last_update_us_) / 1e6f, 0.f, .05f)
+                             : .02f;
         audio_motion_last_update_us_ = now_us;
-        if (audio_motion_level_ > 0.01f) {
-            const float energy = std::sqrt(std::clamp(audio_motion_level_, 0.0f, 1.0f));
-            if (!audio_motion_active_) {
-                // 每段声音随机选择观察方向，同一段话内保持方向连续，避免乱抖。
-                audio_motion_direction_ = (esp_random() & 1U) != 0 ? 1.0f : -1.0f;
-                audio_motion_phase_ = frnd() * 1.2f;
-                audio_motion_active_ = true;
-            }
-            // 五轴同步响应同一份声音包络，再用不同相位形成自然的协调姿态；
-            // 怒吼时只让包络加强“仰”和“抬”，不叠加额外横向偏移，
-            // 但保留当前怒吼编舞自己的小幅侧仰或高位扫视。
-            const float flash_scale = flash_performance_active_.load() ? 1.35f : 1.0f;
-            audio_motion_phase_ += dt * (1.35f + energy * 0.80f);
-            const float lead = std::sin(audio_motion_phase_) * audio_motion_direction_;
-            const float follow = std::sin(audio_motion_phase_ - 0.55f) * audio_motion_direction_;
-            const float tail = std::sin(audio_motion_phase_ - 1.05f) * audio_motion_direction_;
-            // 深低头时不能让声音把取食姿态拉起；150..180 度平滑减弱抬头
-            // 叠加，180 度保持取食落点，尾巴和其他轴仍然响应真实声音。
-            const float lift_room = SmoothStep((180.0f - base.neck_tilt) / 30.0f);
-            pose.neck_tilt -=
-                std::min(32.0f, (energy * 24.0f + audio_motion_emphasis_ * 8.0f) * flash_scale) *
-                lift_room;
-            pose.tail_ud += ((energy * 36.0f + follow * std::min(20.0f, energy * 26.0f) +
-                              audio_motion_emphasis_ * 3.0f) *
-                             flash_scale);
-            if (!sky_roar_active_.load()) {
-                pose.head_turn += (lead * std::min(64.0f, energy * 64.0f * flash_scale));
-                pose.neck_lean += (follow * std::min(42.0f, energy * 42.0f * flash_scale));
-                pose.tail_lr += (tail * std::min(62.0f, energy * 60.0f * flash_scale));
-            }
-        } else {
-            audio_motion_active_ = false;
-        }
+        audio_motion_level_ += (target - audio_motion_level_) *
+                               (1.f - std::exp(-dt * (target > audio_motion_level_ ? 7.f : 5.f)));
+        const float lift_room = SmoothStep((180.f - base.neck_tilt) / 30.f);
+        pose.neck_tilt -= 14.f * audio_motion_level_ * lift_room;
+        pose.tail_ud += 22.f * audio_motion_level_;
+    } else {
+        audio_motion_level_ = 0.f;
+        audio_motion_last_update_us_ = 0;
     }
     // 所有入口最终都在这里限幅。尾巴上下轴机械空间最紧，使用板级专用限位。
     const float desired_gain =
         pet_state.gentle || pet_state.mode == wzh::PetMode::kQuiet ? .60f : 1.0f;
-    const float gain = servo_test_active_ || quiet_center_.active() ? 1.0f
-                       : request_active_.load() ? std::min(request_gain_, desired_gain)
-                                                : desired_gain;
+    const float gain =
+        servo_test_active_ || quiet_center_.active()
+            ? 1.0f
+            : (requested_motion ? std::min(request_gain_, desired_gain) : desired_gain);
     pose.neck_tilt = (wzh::ExpressiveAngle(pose.neck_tilt, SERVO_NECK_TILT_DEFAULT, 0, 180, gain));
     pose.neck_lean = wzh::ExpressiveAngle(pose.neck_lean, 90, 0, 180, gain);
     pose.head_turn = wzh::ExpressiveAngle(pose.head_turn, 90, 0, 180, gain);
@@ -1596,7 +1778,6 @@ void DinosaurController::SetPose(const Pose& requested) {
     pose.head_turn = std::clamp(pose.head_turn, 0.0f, 180.0f);
     pose.tail_ud = std::clamp(pose.tail_ud, float(SERVO_TAIL_UD_MIN), float(SERVO_TAIL_UD_MAX));
     pose.tail_lr = std::clamp(pose.tail_lr, 0.0f, 180.0f);
-    const uint32_t now_ms = esp_timer_get_time() / 1000;
     const uint32_t elapsed =
         last_output_ms_ == 0 ? kTickMs : std::min<uint32_t>(now_ms - last_output_ms_, 50);
     float targets[] = {static_cast<float>(pose.neck_tilt), static_cast<float>(pose.neck_lean),
@@ -1604,9 +1785,13 @@ void DinosaurController::SetPose(const Pose& requested) {
                        static_cast<float>(pose.tail_lr)};
     float travel = 0;
     for (size_t i = 0; i < std::size(targets); ++i) {
+        if (active_body_axes_ && !(active_body_axes_ & (1U << i)))
+            targets[i] = output_angles_[i];
         travel = std::max(travel, std::abs(targets[i] - output_angles_[i]));
     }
-    const float allowed = wzh::kPetServoSpeed * elapsed / 1000.0f;
+    constexpr float kConversationServoSpeed = 130.0f;
+    const float speed = live_speech ? kConversationServoSpeed : wzh::kPetServoSpeed;
+    const float allowed = speed * elapsed / 1000.0f;
     const float mix = travel > allowed && travel > 0 ? allowed / travel : 1.0f;
     for (size_t i = 0; i < std::size(targets); ++i) {
         targets[i] = output_angles_[i] + (targets[i] - output_angles_[i]) * mix;
@@ -1625,11 +1810,11 @@ void DinosaurController::SetPose(const Pose& requested) {
     const float pwm_targets[] = {neck_tail_pwm_angle(targets[0]), neck_tail_pwm_angle(targets[1]),
                                  targets[2], neck_tail_pwm_angle(targets[3]),
                                  neck_tail_pwm_angle(targets[4])};
-    const bool written = servo_output_.WriteDegrees(pwm_targets, std::size(pwm_targets));
+    const bool wrote_pose = servo_output_.WriteDegrees(pwm_targets, std::size(pwm_targets));
 #else
-    const bool written = servo_output_.WriteDegrees(targets, std::size(targets));
+    const bool wrote_pose = servo_output_.WriteDegrees(targets, std::size(targets));
 #endif
-    if (written) {
+    if (wrote_pose) {
         // Track commanded movement, not physical motion or measured motor noise.
         if (travel * mix >= 0.1f)
             last_servo_command_movement_us_.store(esp_timer_get_time());
@@ -1648,6 +1833,7 @@ void DinosaurController::SetPose(const Pose& requested) {
         current_pose_ = base;
         last_output_pose_ = {targets[0], targets[1], targets[2], targets[3], targets[4]};
     }
+    return wrote_pose;
 }
 
 void DinosaurController::MoveTo(const Pose& target, uint32_t duration_ms) {
@@ -1727,14 +1913,14 @@ DinosaurController::Pose DinosaurController::ResolveKeyframe(const wzh_dino::Key
                 authored_dynamics
                     ? wzh::StoryAngle(value, center, minimum, 180, 1 + (amplitude - 1) * 1.3f)
                     : wzh::ActionAngle(value, center, minimum, 180, amplitude * 1.45f);
-            int resolved =
-                value == 0 || value == 180 ? value : static_cast<int>(std::lround(angle));
+            // Give intermediate poses more travel while preserving authored endpoints.
+            float resolved = wzh::StoryAngle(angle, center, minimum, 180, 1.20f);
             if (mirror && lateral_axis) {
                 resolved = 180 - resolved;
             }
             // 先限制实际目标再插值，避免随机放大后轨迹跑到机械范围之外，
             // 舵机已被输出限幅截住却还在空等；尾上下也使用其专属下限。
-            dst = std::clamp(resolved, minimum, 180);
+            dst = std::clamp(resolved, static_cast<float>(minimum), 180.f);
         }
     };
     apply(pose.neck_tilt, key.neck_tilt, false, 0, SERVO_NECK_TILT_DEFAULT);
@@ -1755,39 +1941,49 @@ const wzh_dino::MotionClip* DinosaurController::PickClip(DinoAction action) {
 const wzh_dino::MotionClip* DinosaurController::PickSoundClip(DinoAction action) {
     const uint8_t action_index = static_cast<uint8_t>(action);
     const ClipSet& set = kSoundActionClips[action_index];
-    int index = irnd(set.count);
-    if (set.count > 1 && index == last_sound_clip_indices_[action_index]) {
-        index = (index + 1 + irnd(set.count - 1)) % set.count;
-    }
-    last_sound_clip_indices_[action_index] = index;
+    const int index = sound_clip_bags_[action_index].Draw(set.count, esp_random());
     return &set.clips[index];
 }
 
 const wzh_dino::MotionClip* DinosaurController::PickSkyRoarClip(uint32_t sound_duration_ms,
                                                                 const wzh::SoundPlayback* sound) {
-    // 音频越长，才开放更完整的高位扫视/二次回应；短吼声保持紧凑。
-    // 实际录音各自不放回洗牌；旧动作入口保留全局不连重复。
-    int candidates[4];
+    // Match the expressive body before the independent return to neutral.
+    // Classic full-range sweeps need more time for their long lateral travel.
+    constexpr struct {
+        uint32_t minimum_ms;
+        uint32_t maximum_ms;
+    } timing[] = {
+        {1800, 4200},  // roar-front
+        {0, 3200},     // roar-quick-answer
+        {4200, 0},     // roar-side-rise
+        {5200, 0},     // roar-high-sweep
+        {6400, 0},     // roar-echo
+        {1800, 4200},  // roar-soft-answer
+        {6500, 0},     // roar-crown-arc
+        {0, 3200},     // roar-right-answer
+        {0, 3200},     // roar-left-answer
+        {2400, 0},     // roar-horizon-scan
+        {3480, 0},     // roar-sky-sweep
+        {3860, 0},     // roar-call-again
+        {0, 3200},     // roar-right-call
+        {0, 3200},     // roar-left-call
+        {0, 4200},     // roar-low-growl
+        {2300, 5600},  // roar-low-sweep
+        {3500, 7300},  // roar-rising-arc
+        {4500, 0},     // roar-falling-arc
+        {2900, 5400},  // roar-level-sweep
+        {4000, 0},     // roar-ground-answer
+        {0, 3600},     // roar-low-left
+    };
+    static_assert(std::size(timing) == std::size(kSkyRoarClips));
+    int candidates[std::size(timing)];
     int count = 0;
-    if (sound_duration_ms <= 1700) {
-        candidates[count++] = 0;  // roar-front
-        candidates[count++] = 1;  // roar-quick-answer
-        candidates[count++] = 5;  // roar-soft-answer
-    } else if (sound_duration_ms <= 3200) {
-        candidates[count++] = 0;
-        candidates[count++] = 1;
-        candidates[count++] = 2;  // roar-side-rise
-        candidates[count++] = 5;
-    } else if (sound_duration_ms <= 5200) {
-        candidates[count++] = 2;
-        candidates[count++] = 3;  // roar-high-sweep
-        candidates[count++] = 0;
-        candidates[count++] = 6;  // roar-crown-arc
-    } else {
-        candidates[count++] = 3;
-        candidates[count++] = 4;  // roar-echo
-        candidates[count++] = 2;
-        candidates[count++] = 6;
+    for (size_t i = 0; i < std::size(timing); ++i) {
+        const auto& range = timing[i];
+        if (sound_duration_ms >= range.minimum_ms &&
+            (range.maximum_ms == 0 || sound_duration_ms <= range.maximum_ms)) {
+            candidates[count++] = static_cast<int>(i);
+        }
     }
     int pick = sound ? roar_variants_.Draw(*sound, esp_random(), count) : irnd(count);
     if (!sound && count > 1 && candidates[pick] == last_sky_roar_clip_index_) {
@@ -1905,7 +2101,7 @@ void DinosaurController::PlaySegment(const Pose& from, const Pose& to, uint32_t 
         }
         // 二级生命感在段落中间展开、在关键帧落点归零。显式动作也保留一层
         // 较弱的低频微动，避免身体像按关键帧停顿的机械臂。
-        if (!servo_test_active_ && !settling) {
+        if (!servo_test_active_ && !settling && active_body_axes_ == 0) {
             const float window = std::sin(progress * 3.14159265f);
             const float duration_gain = std::min(1.0f, duration_ms / 900.0f);
             const float explicit_gain =
@@ -1944,6 +2140,19 @@ DinosaurController::Pose DinosaurController::PlayClip(const wzh_dino::MotionClip
     for (uint8_t i = 0; i < clip.count; ++i) {
         poses[i + 1] =
             ResolveKeyframe(clip.frames[i], poses[i], mirror, amplitude, clip.authored_dynamics);
+        if (clip.body_axes) {
+            auto& pose = poses[i + 1];
+            if (!(clip.body_axes & wzh_dino::kNeckTiltAxis))
+                pose.neck_tilt = start.neck_tilt;
+            if (!(clip.body_axes & wzh_dino::kNeckLeanAxis))
+                pose.neck_lean = start.neck_lean;
+            if (!(clip.body_axes & wzh_dino::kHeadAxis))
+                pose.head_turn = start.head_turn;
+            if (!(clip.body_axes & wzh_dino::kTailHeightAxis))
+                pose.tail_ud = start.tail_ud;
+            if (!(clip.body_axes & wzh_dino::kTailSideAxis))
+                pose.tail_lr = start.tail_lr;
+        }
         if (varied) {
             auto& pose = poses[i + 1];
             // kKeep already inherits the styled physical landmark. Applying
@@ -2043,9 +2252,11 @@ DinoAction DinosaurController::ClassifyLocalSound(int sound_index) const {
     if (audio_ == nullptr || sound_index < 0) {
         return DinoAction::kDiscover;
     }
-    const char* name = audio_->SoundName(sound_index);
-    const uint32_t duration_ms =
-        static_cast<uint32_t>(std::max(0, audio_->SoundDurationMs(sound_index)));
+    wzh::AudioFileInfo file{};
+    if (!audio_->GetSoundInfo(sound_index, file))
+        return DinoAction::kDiscover;
+    const char* name = file.name;
+    const auto duration_ms = file.duration_ms;
 
     if (ContainsText(name, "吃") || ContainsText(name, "咀嚼") || ContainsText(name, "eat") ||
         ContainsText(name, "chew")) {
@@ -2098,9 +2309,12 @@ bool DinosaurController::IsSkyRoarSound(int sound_index) const {
     if (audio_ == nullptr || sound_index < 0) {
         return false;
     }
-    const char* name = audio_->SoundName(sound_index);
+    wzh::AudioFileInfo file{};
+    if (!audio_->GetSoundInfo(sound_index, file))
+        return false;
+    const char* name = file.name;
     // 实机 Flash 中“叫声音效合集 (N)”的所有条目都是怒吼，无论 N 和
-    // 时长是多少都必须跳过 proud 随机池，避免再选到左右巡视编舞。
+    // 时长是多少都走按时长匹配的吼叫编舞。
     return ContainsText(name, "叫声音效合集") || ContainsText(name, "怒吼") ||
            ContainsText(name, "仰天长啸") || ContainsText(name, "长啸") ||
            ContainsText(name, "咆哮") || ContainsText(name, "roar");
@@ -2110,7 +2324,7 @@ void DinosaurController::RunSoundAction(DinoAction action, const DinoSoundSelect
     WaitForLocalSoundStart(sound.index);
     const bool sky_roar = IsSkyRoarSound(sound.index);
     const MotionClip* roar_clip = sky_roar ? PickSkyRoarClip(sound.duration_ms) : nullptr;
-    ESP_LOGI(TAG, "Flash sound: %s (%" PRIu32 " ms) -> %s%s%s", audio_->SoundName(sound.index),
+    ESP_LOGI(TAG, "Flash sound: %s (%" PRIu32 " ms) -> %s%s%s", audio_->CurrentName().c_str(),
              sound.duration_ms, ActionName(action), sky_roar ? " / " : "",
              roar_clip != nullptr ? roar_clip->name : "");
     flash_performance_active_.store(true);
@@ -2128,7 +2342,8 @@ void DinosaurController::RunAction(DinoAction action, uint32_t sound_duration_ms
     const bool mirror = allow_mirror && PickBalancedMirror();
     const float amplitude =
         forced_clip != nullptr ? (sky_roar_active_.load() ? 1.20f : 1.45f) : 1.45f + frnd() * 0.15f;
-    const bool short_flash_cue = flash_sync && sound_duration_ms > 0 && sound_duration_ms <= 4200;
+    const bool short_flash_cue =
+        flash_sync && sound_duration_ms > 0 && sound_duration_ms <= kShortSoundMaxMs;
     // 短音频使用专属紧凑编舞。长音频也保持清楚的动作节奏，不按声音长度
     // 成倍拉慢；怒吼只允许少量延长，动作完成后释放舵机。
     const float tempo = forced_clip != nullptr ? 1.0f
@@ -2143,8 +2358,7 @@ void DinosaurController::RunAction(DinoAction action, uint32_t sound_duration_ms
     const uint32_t settle_ms = short_flash_cue || forced_clip != nullptr ? 760 : 820;
     float duration_scale = 1.0f;
     if (sky_roar_active_.load()) {
-        // 按限速后的真实行程估计时长。声音预算用于仰头和主体编舞，收势
-        // 放在尾音之后；第一段不随长声拉伸，始终尽早形成仰头剪影。
+        // 按限速后的真实行程估计时长。音频长度主要用于主体编舞，起手尽早到位。
         Pose previous = current_pose_;
         uint32_t onset_ms = 0;
         uint32_t body_ms = 0;
@@ -2164,7 +2378,7 @@ void DinosaurController::RunAction(DinoAction action, uint32_t sound_duration_ms
         duration_scale = body_ms > 0
                              ? std::clamp(static_cast<float>(remaining_ms) / body_ms, 1.0f, 1.25f)
                              : 1.0f;
-        ESP_LOGI(TAG, "Roar onset: %" PRIu32 "ms to IO17=0, IO16=90, IO15=90; audio=%" PRIu32 "ms",
+        ESP_LOGI(TAG, "Roar onset: %s after %" PRIu32 "ms; audio=%" PRIu32 "ms", clip->name,
                  onset_ms, sound_duration_ms);
     }
     ESP_LOGI(TAG, "Action: %s%s amp=%.2f tempo=%.2f%s duration=%" PRIu32 "ms scale=%.2f",
@@ -2190,7 +2404,6 @@ void DinosaurController::RunAction(DinoAction action, uint32_t sound_duration_ms
     PlaySegment(last_output_pose_, rest,
                 static_cast<uint32_t>(std::lround(settle_ms * settle_scale)),
                 wzh_dino::MotionEase::kSmooth, living_phase);
-    PrepareIdleCenter();
     quiet_center_.Reset();
 }
 
@@ -2203,61 +2416,7 @@ void DinosaurController::RunPulse(const wzh_dino::MotionClip& clip) {
     const float living_phase = frnd() * 6.2832f;
     ESP_LOGI(TAG, "Pulse: %s%s", clip.name, mirror ? " (mirror)" : "");
     PlayClip(clip, current_pose_, mirror, amplitude, 1.0f / tempo, living_phase);
-    PrepareIdleCenter();
     quiet_center_.Reset();
-}
-
-void DinosaurController::RunIdlePose() {
-    const uint32_t now_ms = esp_timer_get_time() / 1000;
-    if (idle_breath_epoch_ms_ == 0) {
-        idle_breath_epoch_ms_ = now_ms;
-    }
-    if (next_idle_pose_ms_ == 0) {
-        next_idle_pose_ms_ = now_ms + static_cast<uint32_t>(irand(5000, 10000));
-    } else if (static_cast<int32_t>(now_ms - next_idle_pose_ms_) >= 0) {
-        if (idle_pose_index_ == 0) {
-            // 中位停留后偶尔做一次轻微观察姿态。
-            idle_pose_index_ = 1 + irnd(static_cast<int>(std::size(kIdlePoses)) - 1);
-            next_idle_pose_ms_ = now_ms + static_cast<uint32_t>(irand(2500, 4500));
-        } else {
-            // 偏姿只短暂停留，随后回中更久；默认状态大部分时间在中位附近。
-            idle_pose_index_ = 0;
-            next_idle_pose_ms_ = now_ms + static_cast<uint32_t>(irand(6000, 11000));
-        }
-    }
-    const IdlePose& target = kIdlePoses[idle_pose_index_];
-    const float k = 0.028f;
-    idle_drift_[0] += (static_cast<float>(target.neck_tilt) - idle_drift_[0]) * k;
-    idle_drift_[1] += (static_cast<float>(target.neck_lean) - idle_drift_[1]) * k;
-    idle_drift_[2] += (static_cast<float>(target.head_turn) - idle_drift_[2]) * k;
-    idle_drift_[3] += (static_cast<float>(target.tail_ud) - idle_drift_[3]) * k;
-    idle_drift_[4] += (static_cast<float>(target.tail_lr) - idle_drift_[4]) * k;
-    // 呼吸从中位出发并回到中位，每轮最后留出自然停顿。侧向重心只在
-    // 呼吸过程中轻微传递，停顿时四个中位轴回到 90 度附近。
-    const float seconds = (now_ms - idle_breath_epoch_ms_) / 1000.0f;
-    const float breath = BreathingWave(seconds);
-    const float cycle_phase = std::fmod(seconds, 12.0f) / 12.0f;
-    const float active_phase = std::clamp(cycle_phase / 0.64f, 0.0f, 1.0f);
-    // 每次呼吸在左右两侧分配相同时间，避免开机后的前半轮总向同一边。
-    const float sway = std::sin(active_phase * 6.2831853f) * breath;
-    Pose pose = {
-        idle_drift_[0] - 7.0f * breath,  idle_drift_[1] + 2.5f * sway, idle_drift_[2] + 3.5f * sway,
-        idle_drift_[3] + 10.0f * breath, idle_drift_[4] - 5.0f * sway,
-    };
-    SetPose(pose);
-}
-
-void DinosaurController::PrepareIdleCenter() {
-    // 从刚结束的真实姿态继续缓慢回中，避免动作结束后第一帧跳到旧的待机
-    // 漂移值。回中后至少停留 9~15 秒才会选择下一次偏姿。
-    idle_pose_index_ = 0;
-    idle_drift_[0] = static_cast<float>(current_pose_.neck_tilt);
-    idle_drift_[1] = static_cast<float>(current_pose_.neck_lean);
-    idle_drift_[2] = static_cast<float>(current_pose_.head_turn);
-    idle_drift_[3] = static_cast<float>(current_pose_.tail_ud);
-    idle_drift_[4] = static_cast<float>(current_pose_.tail_lr);
-    idle_breath_epoch_ms_ = esp_timer_get_time() / 1000;
-    next_idle_pose_ms_ = esp_timer_get_time() / 1000 + static_cast<uint32_t>(irand(9000, 15000));
 }
 
 void DinosaurController::TaskEntry(void* arg) { static_cast<DinosaurController*>(arg)->Task(); }
@@ -2305,14 +2464,26 @@ void DinosaurController::CancelSoundMotion() {
     sound_motion_.Cancel(audio_ ? audio_->GetMotionData().sequence : 0);
 }
 
-bool DinosaurController::UpdateSoundMotion(uint32_t now) {
+bool DinosaurController::UpdateSoundMotion(uint32_t now, bool& wrote_pose) {
     if (audio_ == nullptr || conversation_active_.load()) {
         CancelSoundMotion();
         return false;
     }
     const auto sound = audio_->GetMotionData();
-    const uint32_t random = sound_motion_.NeedsBegin(sound) ? esp_random() : 0;
-    if (sound_motion_.NeedsBegin(sound)) {
+    const bool begin = sound_motion_.NeedsBegin(sound);
+    const uint32_t random = begin ? esp_random() : 0;
+    if (begin && sound.kind == wzh::SoundKind::kRoar) {
+        const auto* clip = PickSkyRoarClip(sound.duration_ms, &sound);
+        const bool paired = wzh::UserPairAtIndex(sound.sound_index) != nullptr;
+        // Preserve each clip's lateral and low landmarks. Paired playback
+        // blends these with the original recorded path without remapping
+        // the recorded neck pitch into the skyward range.
+        const bool authored = paired || clip->authored_dynamics;
+        sound_motion_.SetRoarClip(
+            *clip, authored ? 0 : kCompactRoarTailAngles[last_sky_roar_clip_index_], authored);
+        ESP_LOGI(TAG, "Sound expression: roar=%s source=%s duration=%" PRIu32 "ms", clip->name,
+                 paired ? "paired" : "flash", sound.duration_ms);
+    } else if (begin) {
         // These are the actual reference-example stories, not another set of
         // generic five-axis poses. Also reach paired playback, whose main path
         // remains the user's recording with a bounded reference contribution.
@@ -2338,16 +2509,13 @@ bool DinosaurController::UpdateSoundMotion(uint32_t now) {
             case wzh::SoundKind::kSneeze:
                 action = DinoAction::kStartled;
                 break;
-            case wzh::SoundKind::kRoar:
-                action = DinoAction::kProud;
-                break;
             default:
                 break;
         }
         // Do not answer every recording of the same category with the exact
         // same family. A little cross-family variation keeps the dinosaur from
         // looking like it has only one reaction per sound type.
-        if (sound.kind != wzh::SoundKind::kRoar && irnd(100) < 35) {
+        if (irnd(100) < 35) {
             switch (action) {
                 case DinoAction::kAffection:
                     action = DinoAction::kHappy;
@@ -2365,7 +2533,8 @@ bool DinosaurController::UpdateSoundMotion(uint32_t now) {
                     break;
             }
         }
-        const auto& set = kActionClips[static_cast<unsigned>(action)];
+        const unsigned action_index = static_cast<unsigned>(action);
+        const auto& set = kActionClips[action_index];
         const wzh_dino::MotionClip* reference[8]{};
         unsigned count = 0;
         for (unsigned i = 0; i < set.count && count < std::size(reference); ++i) {
@@ -2373,7 +2542,19 @@ bool DinosaurController::UpdateSoundMotion(uint32_t now) {
                 reference[count++] = &set.clips[i];
         }
         if (count) {
-            const auto* clip = reference[sound_motion_.ReferenceVariant(sound, random, count)];
+            const bool regular_flash = !wzh::UserPairAtIndex(sound.sound_index) &&
+                                       sound.kind != wzh::SoundKind::kAmbient &&
+                                       sound.kind != wzh::SoundKind::kSneeze;
+            const MotionClip* clip;
+            if (regular_flash && sound.duration_ms > 0 && sound.duration_ms <= kShortSoundMaxMs) {
+                const auto& short_set = kSoundActionClips[action_index];
+                clip = &short_set
+                            .clips[sound_motion_.ReferenceVariant(sound, random, short_set.count)];
+            } else if (regular_flash && autonomous_playback_) {
+                clip = PickClip(action);
+            } else {
+                clip = reference[sound_motion_.ReferenceVariant(sound, random, count)];
+            }
             sound_motion_.SetReferenceClip(*clip);
             ESP_LOGI(TAG, "Sound expression: reference=%s source=%s", clip->name,
                      wzh::UserPairAtIndex(sound.sound_index) ? "paired" : "flash");
@@ -2381,11 +2562,6 @@ bool DinosaurController::UpdateSoundMotion(uint32_t now) {
         if (sound.kind == wzh::SoundKind::kSneeze) {
             sound_motion_.SetReferenceClip(kSneezeClip);
         }
-    }
-    if (!wzh::UserPairAtIndex(sound.sound_index) && sound.kind == wzh::SoundKind::kRoar &&
-        sound_motion_.NeedsBegin(sound)) {
-        const auto* clip = PickSkyRoarClip(sound.duration_ms, &sound);
-        sound_motion_.SetRoarClip(*clip, kCompactRoarTailAngles[last_sky_roar_clip_index_]);
     }
     wzh::SoundPose out{};
     bool powered = false;
@@ -2400,10 +2576,66 @@ bool DinosaurController::UpdateSoundMotion(uint32_t now) {
     sky_roar_active_.store(false);
     if (powered) {
         quiet_center_.Reset();
-        SetPose({out[0], out[1], out[2], out[3], out[4]});
+        // Widen the generated score after its handoff from the current pose.
+        // Paired sounds already have their own recorded five-axis trajectory.
+        if (!wzh::UserPairAtIndex(sound.sound_index)) {
+            const float blend = sound.playing ? std::min(1.f, sound.elapsed_ms / 250.f) : 1.f;
+            for (size_t axis = 0; axis < out.size(); ++axis) {
+                const float center = axis == 0 ? SERVO_NECK_TILT_DEFAULT : 90.f;
+                const float low = axis == 3 ? SERVO_TAIL_UD_MIN : 0.f;
+                out[axis] = wzh::StoryAngle(out[axis], center, low, 180.f, 1.f + .20f * blend);
+            }
+        }
+        wrote_pose = SetPose({out[0], out[1], out[2], out[3], out[4]});
     } else {
         servo_output_.Release();
     }
+    return true;
+}
+
+bool DinosaurController::UpdateConversationMotion() {
+    auto& app = Application::GetInstance();
+    if (!conversation_active_.load() || audio_ == nullptr || audio_->Playing() ||
+        app.IsVoiceEnrollmentActive() || app.IsExternalVoicePreviewActive()) {
+        speech_motion_.Reset();
+        return false;
+    }
+    const bool speaking = speaking_.load();
+    const bool follow_pcm = speaking || speech_tail_.load();
+    const bool listening = !follow_pcm && app.GetDeviceState() == kDeviceStateListening &&
+                           app.GetAudioService().IsAudioProcessorRunning() &&
+                           app.GetAudioService().IsVoiceDetected() &&
+                           app.GetAudioService().IsPlaybackIdle();
+    if (!follow_pcm && !listening && !speech_motion_.active())
+        return false;
+
+    constexpr int64_t kHoldUs = 65000;
+    constexpr int64_t kFadeEndUs = 150000;
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t updated_us = output_audio_updated_us_.load();
+    const int64_t started_us = speech_started_us_.load();
+    float pcm_gain = 0.0f;
+    float attack = 0.0f;
+    // The speaker callback also sees local prompts. Only follow samples from this reply.
+    if (follow_pcm && started_us > 0 && updated_us >= started_us && now_us >= updated_us) {
+        const int64_t age_us = now_us - updated_us;
+        pcm_gain = std::clamp(float(kFadeEndUs - age_us) / (kFadeEndUs - kHoldUs), 0.0f, 1.0f);
+        if (age_us <= kHoldUs)
+            attack = output_audio_attack_.load();
+    }
+    // A stop can arrive before a short buffered reply reaches the speaker.
+    if (!speaking && follow_pcm && pcm_gain == 0.0f && app.GetAudioService().IsPlaybackIdle())
+        speech_tail_.store(false);
+    const float level = listening ? .12f : output_audio_level_.load() * pcm_gain;
+    if (follow_pcm && level > .012f && started_us != speech_motion_.reply_id())
+        speech_motion_.BeginReply(started_us, esp_random());
+    const auto gesture =
+        speech_motion_.Update(now_us / 1000, level, attack, GetSpeechIntent(), listening);
+    if (!speech_motion_.active())
+        return false;
+
+    quiet_center_.Reset();
+    SetPose({70, 90, 90, 90, 90}, &gesture);
     return true;
 }
 
@@ -2411,16 +2643,14 @@ void DinosaurController::Task() {
     // Audio-first periodic scores, with explicit interactions taking priority.
     const uint32_t startup_origin_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     wzh::StartupGreetingGate startup(startup_origin_ms);
-    bool startup_sound_pending = false;
+    uint32_t last_idle_interaction = wzh::IdleInteractionGeneration();
     bool startup_sound_started = false;
+    bool startup_sound_needs_motion = false;
     static constexpr const char* kStartupSounds[] = {"叫声音效合集 (79)", "叫声音效合集 (13)",
                                                      "叫声音效合集 (5)"};
     static constexpr DinoAction kStartupActions[] = {DinoAction::kHappy, DinoAction::kDiscover,
                                                      DinoAction::kProud};
     const unsigned startup_variant = esp_random() % std::size(kStartupSounds);
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-    uint32_t last_idle_interaction = wzh::IdleInteractionGeneration();
-#endif
     while (true) {
         const uint32_t now_ms = esp_timer_get_time() / 1000;
         if (tutorial_feedback_pending_.load() &&
@@ -2436,50 +2666,55 @@ void DinosaurController::Task() {
         if (center_requested_.exchange(false)) {
             CancelSoundMotion();
             quiet_center_.Reset();
+            speech_motion_.Reset();
             autonomous_playback_ = false;
             request_active_.store(false);
             running_speech_bound_ = false;
         }
         PollInteraction(now_ms);
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-        const auto activity = wzh::IdleInteractionGeneration();
-        if (activity != last_idle_interaction) {
-            last_idle_interaction = activity;
+        const uint32_t idle_interaction = wzh::IdleInteractionGeneration();
+        if (idle_interaction != last_idle_interaction) {
+            last_idle_interaction = idle_interaction;
             autoplay_.Engage(now_ms, esp_random(), true);
         }
-#endif
         const auto pet_state = pet_.Get(now_ms);
         autoplay_.SetPaused(now_ms, conversation_active_.load() || shutdown_requested_.load() ||
                                         servo_output_.blocked() || !pet_state.motion);
-        if (startup_sound_pending &&
+        if (startup_sound_started &&
             (conversation_active_.load() || shutdown_requested_.load() ||
              last_request_us_.load() > 0 || pet_state.mode != wzh::PetMode::kNormal ||
-             !pet_state.motion || now_ms - startup_origin_ms >= 30000 ||
+             !pet_state.motion || servo_output_.blocked() ||
+             running_generation_ != intent_generation_.load() ||
+             (startup_sound_needs_motion && now_ms - startup_origin_ms >= 30000) ||
              Application::GetInstance().IsVoiceEnrollmentActive() ||
              Application::GetInstance().IsExternalVoicePreviewActive())) {
-            startup_sound_pending = false;
-        }
-        if (startup_sound_started && (conversation_active_.load() || shutdown_requested_.load() ||
-                                      last_request_us_.load() > 0 || !pet_state.motion ||
-                                      Application::GetInstance().IsVoiceEnrollmentActive() ||
-                                      Application::GetInstance().IsExternalVoicePreviewActive())) {
             startup_sound_started = false;
+            startup_sound_needs_motion = false;
         }
-        // Remember preemption even while battery protection blocks movement.
+        // Record why startup did not reach its one-shot motion.
+        const bool startup_was_pending = startup.Pending();
         startup.Due(now_ms, false,
                     conversation_active_.load() || shutdown_requested_.load() ||
-                        last_request_us_.load() > 0 || pet_state.mode != wzh::PetMode::kNormal ||
+                        (servo_output_.faults() & wzh::kLowBattery) ||
+                        pet_state.mode != wzh::PetMode::kNormal ||
                         Application::GetInstance().IsVoiceEnrollmentActive() ||
                         Application::GetInstance().IsExternalVoicePreviewActive());
+        if (startup_was_pending && !startup.Pending())
+            ESP_LOGW(TAG,
+                     "Startup gesture skipped: elapsed=%lums blocked=%d mode=%d conversation=%d "
+                     "shutdown=%d",
+                     static_cast<unsigned long>(now_ms - startup_origin_ms),
+                     servo_output_.blocked(), static_cast<int>(pet_state.mode),
+                     conversation_active_.load(), shutdown_requested_.load());
         if (shutdown_requested_.load()) {
             xQueueReset(action_queue_);
             ParkForShutdown();
         }
-        if (!startup.Pending() && !startup_sound_pending && !startup_sound_started)
+        if (!wzh::StartupGreetingFinished() && !startup.Pending() && !startup_sound_started)
             wzh::MarkStartupGreetingComplete();
         if (servo_output_.blocked() || !pet_state.motion) {
-            idle_breathing_ = false;
             CancelSoundMotion();
+            speech_motion_.Reset();
             autoplay_.Busy(now_ms, esp_random());
             autonomous_playback_ = false;
             request_active_.store(false);
@@ -2508,6 +2743,7 @@ void DinosaurController::Task() {
             CancelSoundMotion();
             autoplay_.Busy(now_ms, esp_random());
             quiet_center_.Reset();
+            speech_motion_.Reset();
             bool sound_started = false;
             running_generation_ = request.generation;
             running_priority_.store(request.priority);
@@ -2515,23 +2751,29 @@ void DinosaurController::Task() {
             request_gain_ =
                 pet_state.gentle || pet_state.mode == wzh::PetMode::kQuiet ? .60f : 1.0f;
             request_active_.store(true);
-            idle_breathing_ = false;
             // Motion can answer a new gesture without truncating an existing
             // Flash call. Explicit stop and conversation still cancel it.
             if (request.interaction != wzh::PetInteraction::kNone && !conversation_active_.load() &&
                 audio_ != nullptr && pet_.CanPlayInteractionSound(now_ms)) {
-                if (audio_->PlayInteractionSound(request.interaction)) {
+                const bool touch =
+                    !request.tutorial_step && wzh::IsTouchInteraction(request.interaction);
+                if ((!touch || esp_random() % 3 == 0) &&
+                    audio_->PlayInteractionSound(request.interaction)) {
                     pet_.InteractionSoundStarted(now_ms);
                     sound_started = true;
+                } else if (touch) {
+                    wzh::RequestInteractionPrompt(wzh::TouchPromptFor(request.interaction));
                 }
             }
-            tutorial_audio_active_ = sound_started && request.tutorial_shake_head;
-            if (sound_started && !request.tutorial_shake_head) {
+            tutorial_audio_active_ = sound_started && request.tutorial_step;
+            if (sound_started && !request.tutorial_step) {
                 // The exact accepted Flash file owns its score below.
             } else if (request.test_gpio >= 0) {
                 RunServoTest(request.test_gpio);
-            } else if (request.tutorial_shake_head) {
-                RunBodyAction(DinoBodyAction::kShakeHead);
+            } else if (request.tutorial_step == 1) {
+                RunTutorialTouch();
+            } else if (request.tutorial_step) {
+                RunBodyAction(static_cast<DinoBodyAction>(request.action));
             } else if (request.interaction != wzh::PetInteraction::kNone) {
                 RunInteraction(request.interaction);
             } else if (request.is_body) {
@@ -2560,112 +2802,102 @@ void DinosaurController::Task() {
         } else {
             if (tutorial_audio_active_ && (audio_ == nullptr || !audio_->Playing()))
                 tutorial_audio_active_ = false;
-            const bool local_motion = tutorial_audio_active_ ? false : UpdateSoundMotion(now_ms);
+            bool wrote_sound_pose = false;
+            const bool local_motion =
+                !tutorial_audio_active_ && UpdateSoundMotion(now_ms, wrote_sound_pose);
+            if (wrote_sound_pose)
+                startup_sound_needs_motion = false;
             autoplay_.ObservePlayback(
                 now_ms, local_motion || (audio_ != nullptr && audio_->Playing()), esp_random());
             if (!local_motion && (audio_ == nullptr || !audio_->Playing()))
                 autonomous_playback_ = false;
             const bool offline = !conversation_active_.load();
-            // Start the gesture when the safety gate opens, independently of audio.
-            const bool startup_interrupted = conversation_active_.load() ||
-                                             shutdown_requested_.load() ||
-                                             last_request_us_.load() > 0;
-            const bool startup_ready = !local_motion && !request_active_.load() &&
-                                       uxQueueMessagesWaiting(action_queue_) == 0;
+            // Wait for the power-on prompt to drain before the startup gesture.
+            const bool startup_interrupted =
+                conversation_active_.load() || shutdown_requested_.load();
+            const bool startup_ready =
+                (startup.Pending() || startup_sound_needs_motion) &&
+                wzh::StartupGreetingAudioReady() &&
+                Application::GetInstance().GetAudioService().IsPlaybackIdle() && !local_motion &&
+                !request_active_.load() && uxQueueMessagesWaiting(action_queue_) == 0;
+            bool run_startup_motion = false;
             if (startup.Due(now_ms, startup_ready, startup_interrupted)) {
                 startup.Accepted();
                 running_generation_ = intent_generation_.load();
                 running_speech_bound_ = false;
                 request_gain_ = 1.0f;
-                idle_breathing_ = false;
-                startup_sound_pending = true;
-                if (audio_ != nullptr && pet_state.local_sound &&
-                    wzh::StartupGreetingAudioReady() && !audio_->Playing() &&
+                startup_sound_started =
+                    !wzh::StartupOnboardingPending() && audio_ != nullptr &&
+                    pet_state.local_sound && !audio_->Playing() &&
                     Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
                     !Application::GetInstance().GetAudioService().IsAudioProcessorRunning() &&
-                    audio_->PlayIndex(audio_->FindSoundIndex(kStartupSounds[startup_variant]))) {
-                    startup_sound_pending = false;
-                    startup_sound_started = true;
+                    audio_->PlayIndex(audio_->FindSoundIndex(kStartupSounds[startup_variant]));
+                startup_sound_needs_motion = startup_sound_started;
+                run_startup_motion = !startup_sound_started;
+                if (startup_sound_started)
                     autonomous_playback_ = true;
-                }
                 autoplay_.Busy(now_ms, esp_random());
                 ESP_LOGI(TAG, "Startup gesture started");
-                if (!startup_sound_started)
-                    RunAction(kStartupActions[startup_variant], 0, false,
-                              PickSoundClip(kStartupActions[startup_variant]));
+            } else if (startup_sound_needs_motion && startup_ready && !startup_interrupted &&
+                       !audio_->Playing()) {
+                // A queued clip can be cancelled before playback. Give the
+                // greeting one silent gesture only if its clip never moved.
+                startup_sound_started = false;
+                startup_sound_needs_motion = false;
+                run_startup_motion = true;
+                ESP_LOGW(TAG, "Startup sound produced no motion; playing the silent gesture");
             }
-            // Queue the matching sound after higher-priority setup audio is ready.
-            if (startup_sound_pending && audio_ != nullptr && pet_state.local_sound &&
-                wzh::StartupGreetingAudioReady() && !audio_->Playing() &&
-                Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
-                !Application::GetInstance().GetAudioService().IsAudioProcessorRunning() &&
-                audio_->PlayIndex(audio_->FindSoundIndex(kStartupSounds[startup_variant]))) {
-                startup_sound_pending = false;
-                startup_sound_started = true;
-                autonomous_playback_ = true;
-            }
-            if (!startup.Pending() && !startup_sound_pending &&
+            if (run_startup_motion)
+                RunAction(kStartupActions[startup_variant], 0, false,
+                          PickSoundClip(kStartupActions[startup_variant]));
+            if (!startup.Pending() &&
                 (!startup_sound_started ||
-                 (!local_motion && audio_ != nullptr && !audio_->Playing() &&
+                 (!startup_sound_needs_motion && !local_motion && !audio_->Playing() &&
                   Application::GetInstance().GetAudioService().IsPlaybackIdle()))) {
-                wzh::MarkStartupGreetingComplete();
+                startup_sound_started = false;
+                if (!wzh::StartupGreetingFinished())
+                    wzh::MarkStartupGreetingComplete();
             }
             if (autoplay_.Due(now_ms,
-                              offline && pet_state.local_sound && !startup_sound_pending &&
-                                  !wzh::IsOnboardingActive() &&
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-                                  !wzh::IdleReminderBlocksAutoplay() &&
-#endif
-                                  (!servo_output_.powered() || idle_breathing_) && !local_motion &&
-                                  (audio_ == nullptr || !audio_->Playing()),
+                              offline && pet_state.local_sound && !wzh::IsOnboardingActive() &&
+                                  wzh::StartupGreetingAudioReady() && !startup.Pending() &&
+                                  !startup_sound_started && !servo_output_.powered() &&
+                                  !local_motion && (audio_ == nullptr || !audio_->Playing()),
                               esp_random())) {
-                if (audio_ != nullptr && audio_->PlayAutonomousSound(true, 15)) {
+                if (audio_ != nullptr &&
+                    audio_->PlayAutonomousSound(true, 15, true, !autoplay_.Legacy())) {
                     autonomous_playback_ = true;
                     running_generation_ = intent_generation_.load();
                     running_speech_bound_ = false;
                     request_gain_ = 1.0f;
-                    idle_breathing_ = false;
                 }
                 autoplay_.Busy(now_ms, esp_random());
             }
             if (local_motion) {
-                idle_breathing_ = false;
                 quiet_center_.Reset();
+                speech_motion_.Reset();
                 vTaskDelay(pdMS_TO_TICKS(kTickMs));
                 continue;
             }
-            const auto voice = audio_ != nullptr ? audio_->GetTtsMotionData() : DinoMotionData{};
-            bool prompt_voice = wzh::IsOnboardingVoiceMotionActive();
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-            prompt_voice = prompt_voice || wzh::IsIdleReminderVoiceActive();
-#endif
-            const bool audible =
-                ((conversation_active_.load() && (speaking_.load() || speech_tail_.load())) ||
-                 prompt_voice) &&
-                voice.playing;
+            if (UpdateConversationMotion()) {
+                vTaskDelay(pdMS_TO_TICKS(kTickMs));
+                continue;
+            }
+            const bool prompt_motion =
+                audio_ != nullptr && !audio_->Playing() &&
+                (wzh::IsOnboardingVoiceMotionActive() || wzh::IdleMissVoiceMotionActive()) &&
+                audio_->GetTtsMotionData().playing;
             const bool idle_eligible = !conversation_active_.load() && pet_state.motion &&
-                                       !request_active_.load() && !local_motion && !audible &&
+                                       !request_active_.load() && !prompt_motion &&
                                        !wzh::IsOnboardingActive();
-            if (audible) {
-                idle_breathing_ = false;
+            if (prompt_motion) {
                 quiet_center_.Reset();
                 SetPose({70, 90, 90, 90, 90});
-            } else if (idle_eligible) {
-                // Between pulses keep the body breathing instead of freezing
-                // at the neutral pose. A due autonomous sound may still
-                // preempt this low-level motion.
-                idle_breathing_ = true;
-                if (!pet_state.local_sound &&
-                    idle_life_.Due(now_ms, autoplay_.Legacy(), esp_random())) {
-                    RunPulse(*PickPulse());
-                    idle_life_.Busy(now_ms, esp_random());
-                    continue;
-                }
-                RunIdlePose();
+            } else if (idle_eligible && !pet_state.local_sound &&
+                       idle_life_.Due(now_ms, autoplay_.Legacy(), esp_random())) {
+                RunPulse(*PickPulse());
+                idle_life_.Busy(esp_timer_get_time() / 1000, esp_random());
             } else {
-                idle_breathing_ = false;
-                if (!speaking_.load() && !voice.audible)
-                    speech_tail_.store(false);
                 SettleToCenter(now_ms);
             }
             vTaskDelay(pdMS_TO_TICKS(kTickMs));
@@ -2715,6 +2947,7 @@ bool DinosaurController::HandleBodyCommand(const std::string& name) {
         return false;
     const bool accepted = TriggerBodyAction(action);
     if (accepted) {
+        autoplay_.Engage(esp_timer_get_time() / 1000, esp_random(), true);
         ESP_LOGI(TAG, "Local joint command=%s accepted", BodyActionName(action));
     } else {
         ESP_LOGW(TAG, "Local joint command=%s rejected", BodyActionName(action));
@@ -2742,12 +2975,24 @@ void DinosaurController::RunBodyAction(DinoBodyAction action) {
         return;
     ESP_LOGI(TAG, "Body action: %s", clip->name);
     const float living_phase = frnd() * 6.2832f;
-    // 固定放大身体指令，不随机镜像，保证方向和行程稳定。
+    // The authored last frame centers only the joints involved in the command.
+    active_body_axes_ = clip->body_axes;
     PlayClip(*clip, last_output_pose_, false, 1.40f, 1.0f, living_phase);
-    const Pose rest = {SERVO_NECK_TILT_DEFAULT, SERVO_NECK_LEAN_DEFAULT, SERVO_HEAD_TURN_DEFAULT,
-                       SERVO_TAIL_UD_DEFAULT, SERVO_TAIL_LR_DEFAULT};
-    PlaySegment(last_output_pose_, rest, 1000, wzh_dino::MotionEase::kSmooth, living_phase);
-    PrepareIdleCenter();
+    active_body_axes_ = 0;
+    quiet_center_.Reset();
+}
+
+void DinosaurController::RunTutorialTouch() {
+    // Head nuzzles from side to side while the tail moves, as the touch
+    // narration promises. All movement uses the ordinary safe clip player.
+    static constexpr Keyframe frames[] = {
+        {62, 85, 112, 102, 72, 700, MotionEase::kSmooth},
+        {58, 95, 70, 112, 112, 850, MotionEase::kSmooth},
+        {64, 90, 105, 102, 72, 800, MotionEase::kSmooth},
+        {70, 90, 90, 90, 90, 900, MotionEase::kSmooth},
+    };
+    static constexpr MotionClip clip{"tutorial-touch", frames, std::size(frames)};
+    PlayClip(clip, current_pose_, false, 1.0f, 1.0f, 0);
     quiet_center_.Reset();
 }
 
@@ -2759,7 +3004,6 @@ void DinosaurController::RunInteraction(wzh::PetInteraction interaction) {
     const auto& clip = kInteractionClips[index];
     ESP_LOGI(TAG, "Interaction=%s motion=%s", wzh::InteractionName(interaction), clip.name);
     PlayClip(clip, current_pose_, false, 1.40f, 1.0f, frnd() * 6.2832f);
-    PrepareIdleCenter();
     quiet_center_.Reset();
 }
 
@@ -2807,7 +3051,6 @@ void DinosaurController::RunServoTest(int gpio) {
         PlaySegment(target, rest, 1200, MotionEase::kSmooth, 0);
     }
     servo_test_active_ = false;
-    PrepareIdleCenter();
     quiet_center_.Reset();
     ESP_LOGI(TAG, "Servo test: IO%d finished, default pose restored", gpio);
 }
@@ -2949,30 +3192,52 @@ void DinosaurController::SetConversationActive(bool active) {
     if (!changed) {
         return;
     }
+    pet_.ResetTouch();
     ESP_LOGI(TAG, "Mode changed to %s",
              active ? "online/conversation" : "offline/interaction-wait");
     if (!active) {
         speaking_.store(false);
         speech_tail_.store(false);
-        speech_intent_.store(wzh::SpeechIntent::kNeutral);
-        pending_expression_.store(-1);
-        // Closing a conversation consumes its pending/current expressions.
-        // A reconnect or an idle transition must not resume stale choreography.
-        intent_generation_.fetch_add(1);
+        ClearSpeechHints();
     }
+    // Interrupt the previous mode’s queued and running clips on the next motion tick.
+    intent_generation_.fetch_add(1);
     if (active && audio_ != nullptr) {
         audio_->StopPlayback();
     }
-    // Connecting/listening stay centered; only actual speech starts voice motion.
+    // The motion task follows detected user speech or fresh speaker PCM.
 }
 
 void DinosaurController::SetSpeaking(bool speaking) {
-    const bool was_speaking = speaking_.exchange(speaking);
+    const bool was_speaking = speaking_.load();
+    if (!speaking && was_speaking) {
+        // The stop message may arrive before the last buffered audio is heard.
+        speech_tail_intent_.store(GetSpeechIntent());
+        speaking_.store(false);
+        ClearSpeechHints();
+        return;
+    }
+    if (speaking && !was_speaking)
+        speech_started_us_.store(esp_timer_get_time());
+    speaking_.store(speaking);
     if (speaking)
         speech_tail_.store(true);
-    if (was_speaking && !speaking) {
-        pending_expression_.store(-1);
-    }
+}
+
+void DinosaurController::ClearSpeechHints() {
+    sentence_intent_.store(wzh::SpeechIntent::kNeutral);
+    server_intent_.store(wzh::SpeechIntent::kNeutral);
+    user_intent_.store(wzh::SpeechIntent::kNeutral);
+}
+
+wzh::SpeechIntent DinosaurController::GetSpeechIntent() const {
+    if (!speaking_.load())
+        return speech_tail_.load() ? speech_tail_intent_.load() : wzh::SpeechIntent::kNeutral;
+    const auto sentence = sentence_intent_.load();
+    if (sentence != wzh::SpeechIntent::kNeutral)
+        return sentence;
+    const auto server = server_intent_.load();
+    return server != wzh::SpeechIntent::kNeutral ? server : user_intent_.load();
 }
 
 void DinosaurController::FeedOutputAudioLevel(float level, float attack) {
@@ -2985,7 +3250,7 @@ bool DinosaurController::RequestCenter() {
     if (shutdown_requested_.load() || servo_output_.blocked())
         return false;
     intent_generation_.fetch_add(1);
-    pending_expression_.store(-1);
+    ClearSpeechHints();
     center_requested_.store(true);
     return true;
 }
@@ -3039,20 +3304,12 @@ DinoAction DinosaurController::EmotionToAction(const std::string& emotion) const
 }
 
 void DinosaurController::HandleLlmEmotion(const char* emotion) {
-    // 离线时 llm.emotion 已失去时效性，应继续由自主逻辑控制动作。
-    if (!conversation_active_.load() || emotion == nullptr || emotion[0] == '\0') {
+    if (!conversation_active_.load() || emotion == nullptr)
         return;
-    }
-    // neutral 是状态机/界面的复位信号（进入聆听、回到待机都会下发），
-    // 不是可表演的情绪。忽略它，避免每次说完话都被塞一次无意义动作。
-    if (std::strcmp(emotion, "neutral") == 0 || std::strcmp(emotion, "normal") == 0) {
-        return;
-    }
-    if (wzh::ContainsAny(emotion, {"sad", "crying", "angry", "fear", "worried", "lonely"})) {
-        pet_.Gentle(esp_timer_get_time() / 1000, 5000);
-    }
-    expression_since_.store(esp_timer_get_time() / 1000);
-    pending_expression_.store(static_cast<int>(EmotionToAction(emotion)));
+    const auto intent = wzh_dino::ServerSpeechIntent(emotion);
+    // Neutral is also emitted by the display on state changes.
+    if (intent != wzh::SpeechIntent::kNeutral)
+        server_intent_.store(intent);
 }
 
 void DinosaurController::HandleUserSpeechEmotion(const char* text) {
@@ -3063,7 +3320,9 @@ void DinosaurController::HandleUserSpeechEmotion(const char* text) {
     // Explicit cloud body intent is executed by MCP, once.
     if (!wzh::MatchBodyCommand(text, wzh::kBodyDinosaur).empty())
         return;
-    React(wzh::ReactionFromText(text), wzh::PetPriority::kEmotion);
+    const auto intent = wzh_dino::AssistantSpeechIntent(text);
+    user_intent_.store(intent == wzh::SpeechIntent::kQuestion ? wzh::SpeechIntent::kNeutral
+                                                              : intent);
 }
 
 bool DinosaurController::ParseAction(const std::string& name, DinoAction& action) {
@@ -3130,15 +3389,8 @@ void DinosaurController::RegisterMcpTools() {
     // react_to_user_emotion 面向模型语义判断；action 面向明确动作请求；
     // get_mode 让模型在需要时先确认设备是否在线。
     mcp.AddTool("self.dinosaur.react_to_user_emotion",
-                "让恐龙根据用户此刻的情绪做出肢体动作。"
-                "设备是一个恐龙机器人，通过摇头、伸脖子、摆尾巴来回应情绪。"
-                "用户情绪明显且需要肢体回应时使用；每轮适量调用，避免重复表演。"
-                "判断依据包括用户措辞、语义、上下文以及语音情绪线索；例如"
-                "「我考了满分/太棒了/好开心」→ happy，「吓死我了/天啊」→ surprised，"
-                "「好难过/想哭」→ sad（温和倾听），「气死我了」→ angry，「好喜欢你」→ loving，"
-                "「好困/想睡觉」→ sleepy。"
-                "emotion 取值：happy/loving/sad/angry/surprised/thinking/neutral。"
-                "情绪不明显或不确定时传 neutral。",
+                "根据用户情绪驱动恐龙肢体回应；情绪明显时每轮最多调用一次。emotion："
+                "happy/loving/sad/angry/surprised/thinking/neutral；不确定或无需动作传 neutral。",
                 PropertyList({Property("emotion", kPropertyTypeString),
                               Property("details", kPropertyTypeBoolean, false)}),
                 [this](const PropertyList& properties) -> ReturnValue {
@@ -3225,11 +3477,12 @@ bool DinosaurController::HandlePetControl(wzh::PetControl control, bool respond)
     }
     pet_.Control(control, esp_timer_get_time() / 1000);
     intent_generation_.fetch_add(1);
-    pending_expression_.store(-1);
+    ClearSpeechHints();
     stop_audio_requested_.store(control != wzh::PetControl::kWake || respond);
     const bool paused = control == wzh::PetControl::kStop || control == wzh::PetControl::kRest;
     servo_output_.SetFault(wzh::kPetPaused, paused);
     if (control == wzh::PetControl::kWake) {
+        autoplay_.Engage(esp_timer_get_time() / 1000, esp_random(), true);
         servo_output_.SetFault(wzh::kMotionTimeout, false);
         if (respond) {
             TriggerAction(DinoAction::kDiscover, !conversation_active_.load(),
@@ -3247,7 +3500,7 @@ void DinosaurController::SetMaintenance(bool blocked) {
     if (maintenance_.exchange(blocked) != blocked) {
         intent_generation_.fetch_add(1);
         stop_audio_requested_.store(true);
-        pending_expression_.store(-1);
+        ClearSpeechHints();
     }
     servo_output_.SetFault(wzh::kMaintenance, blocked);
 }
@@ -3265,14 +3518,14 @@ bool DinosaurController::TriggerOnboardingFeedback(uint8_t step) {
                                          : wzh::PetInteraction::kTouch1;
     tutorial_feedback_requested_ms_.store(static_cast<uint32_t>(esp_timer_get_time() / 1000));
     tutorial_feedback_pending_.store(true);
-    if (QueueInteraction(interaction, step == 3))
+    if (QueueInteraction(interaction, (step == 1 || step == 2 || step == 3) ? step : 0))
         return true;
     tutorial_feedback_pending_.store(false);
     return false;
 }
 
-bool DinosaurController::QueueInteraction(wzh::PetInteraction interaction,
-                                          bool tutorial_shake_head) {
+bool DinosaurController::QueueInteraction(wzh::PetInteraction interaction, uint8_t tutorial_step,
+                                          wzh::PetPriority priority) {
     DinoBodyAction body = DinoBodyAction::kShakeHead;
     switch (interaction) {
         case wzh::PetInteraction::kTouch1:
@@ -3303,10 +3556,12 @@ bool DinosaurController::QueueInteraction(wzh::PetInteraction interaction,
         default:
             return false;
     }
+    if (tutorial_step == 2)
+        body = DinoBodyAction::kLookLeft;
     ActionRequest request{static_cast<DinoAction>(body), false, true};
     request.interaction = interaction;
-    request.tutorial_shake_head = tutorial_shake_head;
-    const bool accepted = QueueRequest(request, wzh::PetPriority::kExplicit);
+    request.tutorial_step = tutorial_step;
+    const bool accepted = QueueRequest(request, priority);
     if (accepted) {
         ESP_LOGD(TAG, "Interaction=%s accepted", wzh::InteractionName(interaction));
     } else {
@@ -3330,10 +3585,11 @@ bool DinosaurController::HandleSensorEvent(int event) {
     if (kind == wzh::Sensors::Event::kHuman) {
         if (!pet_.SensorReady(now) || pet_.Get(now).mode != wzh::PetMode::kNormal)
             return false;
-        const bool accepted =
-            TriggerAction(DinoAction::kDiscover, false, wzh::PetPriority::kSensor);
-        if (accepted)
+        const bool accepted = TriggerAction(DinoAction::kDiscover, true, wzh::PetPriority::kSensor);
+        if (accepted) {
             pet_.SensorAccepted(now);
+            autoplay_.Engage(now, esp_random(), true);
+        }
         return accepted;
     }
     if (!pet_.Get(now).motion)
@@ -3346,82 +3602,36 @@ bool DinosaurController::HandleSensorEvent(int event) {
                              : kind == wzh::Sensors::Event::kFlipped
                                  ? wzh::PetInteraction::kFlipped
                                  : wzh::PetInteraction::kPutDown;
-    const bool accepted = QueueInteraction(interaction);
+    const bool accepted = QueueInteraction(interaction, 0, wzh::PetPriority::kSensor);
     if (accepted) {
         pet_.Gentle(now, kind == wzh::Sensors::Event::kPutDown ? 1800 : 3500);
+        autoplay_.Engage(now, esp_random(), true);
     }
     return accepted;
 }
 
 void DinosaurController::HandleAssistantSpeech(const char* text) {
-    if (text == nullptr || !conversation_active_.load()) {
+    if (text == nullptr || !conversation_active_.load())
         return;
-    }
-    speech_intent_.store(wzh::SpeechIntentFromText(text));
-    const auto reaction = wzh::ReactionFromText(text);
-    if (reaction == wzh::PetReaction::kNone) {
+    const std::string_view sentence(text, strnlen(text, 1536));
+    const auto first = sentence.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos || voice_tts::IsToolStatus(sentence))
         return;
-    }
-    if (reaction == wzh::PetReaction::kComfort) {
-        pet_.Gentle(esp_timer_get_time() / 1000, 5000);
-    }
-    const DinoAction action = reaction == wzh::PetReaction::kHappy       ? DinoAction::kHappy
-                              : reaction == wzh::PetReaction::kAffection ? DinoAction::kAffection
-                              : reaction == wzh::PetReaction::kComfort   ? DinoAction::kListen
-                              : reaction == wzh::PetReaction::kProud     ? DinoAction::kProud
-                              : reaction == wzh::PetReaction::kEat       ? DinoAction::kEat
-                              : reaction == wzh::PetReaction::kStartled  ? DinoAction::kStartled
-                              : reaction == wzh::PetReaction::kSleepy    ? DinoAction::kSleepy
-                                                                         : DinoAction::kDiscover;
-    expression_since_.store(esp_timer_get_time() / 1000);
-    pending_expression_.store(static_cast<int>(action));
-}
-
-bool DinosaurController::React(wzh::PetReaction reaction, wzh::PetPriority priority,
-                               bool speech_bound) {
-    if (reaction == wzh::PetReaction::kNone) {
-        return false;
-    }
-    if (reaction == wzh::PetReaction::kComfort) {
-        pet_.Gentle(esp_timer_get_time() / 1000, 5000);
-    }
-    const DinoAction action = reaction == wzh::PetReaction::kHappy       ? DinoAction::kHappy
-                              : reaction == wzh::PetReaction::kAffection ? DinoAction::kAffection
-                              : reaction == wzh::PetReaction::kComfort   ? DinoAction::kListen
-                              : reaction == wzh::PetReaction::kProud     ? DinoAction::kProud
-                              : reaction == wzh::PetReaction::kEat       ? DinoAction::kEat
-                              : reaction == wzh::PetReaction::kStartled  ? DinoAction::kStartled
-                              : reaction == wzh::PetReaction::kSleepy    ? DinoAction::kSleepy
-                                                                         : DinoAction::kDiscover;
-    const auto state = pet_.Get(esp_timer_get_time() / 1000);
-    return TriggerAction(action, !conversation_active_.load() && state.local_sound, priority,
-                         speech_bound);
+    sentence_intent_.store(wzh_dino::AssistantSpeechIntent(sentence));
 }
 
 void DinosaurController::PollInteraction(uint32_t now) {
     const auto touch = pet_.PollTouchEvent(now);
     if (touch.response != wzh::TouchResponse::kNone) {
-#if !CONFIG_WZH_DIALOGUE_PARITY
-        if (conversation_active_.load()) {
-            Application::GetInstance().QueueTouchConversationInput(wzh::ConversationTouchText(
-                touch, {"头", "胸前", "背部靠近脖子的位置", "背部靠近尾巴的位置"}));
-        }
-#endif
         if (!conversation_active_.load() && touch.response == wzh::TouchResponse::kStrokeForward) {
             pet_.Gentle(now, 1800);
         }
-        if (QueueInteraction(touch.interaction()))
+        if (QueueInteraction(touch.interaction())) {
             autoplay_.Engage(now, esp_random(), true);
-    }
-    int expression = pending_expression_.load();
-    if (expression >= 0 && now - expression_since_.load() >= 2500) {
-        pending_expression_.compare_exchange_strong(expression, -1);
-    } else if (expression >= 0 && speaking_.load() && audio_ != nullptr &&
-               audio_->GetTtsMotionData().playing) {
-        int expected = expression;
-        if (pending_expression_.compare_exchange_strong(expected, -1)) {
-            TriggerAction(static_cast<DinoAction>(expression), false, wzh::PetPriority::kEmotion,
-                          true);
+        } else if (!conversation_active_.load() &&
+                   wzh::BatteryOnlyMotionBlock(servo_output_.faults()) &&
+                   pet_.CanPlayInteractionSound(now)) {
+            wzh::RequestInteractionPrompt(wzh::TouchPromptFor(touch.interaction()));
         }
     }
 }

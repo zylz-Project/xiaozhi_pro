@@ -64,6 +64,8 @@ int main(){std::string id;int16_t samples[1]={};auto no=[](){return false;};
  assert(RestoreManagedVoice()==VoiceOperation::kOk && current==previous && current==id);
  assert(SelectKnownVoice("longanhuan_v3.1",no)==VoiceOperation::kOk);
  assert(RestoreManagedVoice()==VoiceOperation::kOk && current==id);
+ assert(SelectKnownVoice(kNativeVoiceId,no)==VoiceOperation::kOk && current==kNativeVoiceId);
+ assert(RestoreManagedVoice()==VoiceOperation::kOk && current==id);
  assert(BeginVoiceReset() && !BeginVoiceReset());
  assert(RestoreManagedVoice()==VoiceOperation::kBusy);
  assert(ListManagedVoices(all)==VoiceOperation::kBusy);

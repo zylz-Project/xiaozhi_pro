@@ -16,6 +16,10 @@ class WifiStartupTest(unittest.TestCase):
         methods = '\n'.join(queue_function(source, name) for name in (
             'void NetworkBoard::StartNetwork(',
             'void NetworkBoard::FallbackToWifi(',
+            'void NetworkBoard::AnnounceCellularFailure(',
+            'void NetworkBoard::OnNetworkTick(',
+            'void NetworkBoard::CompleteTransportTrial(',
+            'void NetworkBoard::ForwardNetworkEvent(',
             'const char* NetworkBoard::ConnectCellularNetwork(',
             'bool NetworkBoard::BeginWifiNetworkTrial(',
             'bool NetworkBoard::FinishWifiNetworkTrial(',
@@ -25,25 +29,54 @@ class WifiStartupTest(unittest.TestCase):
 #include <cassert>
 #include <functional>
 #include <string>
+#include <string_view>
+#include <utility>
+#define ESP_LOGI(...) ((void)0)
+constexpr int64_t kCellularRecoveryUs = 15000000;
 enum class NetworkEvent { Connected, Disconnected, ModemErrorInitFailed };
 int64_t clock_us = 0;
 int64_t esp_timer_get_time() { return clock_us; }
 int pdMS_TO_TICKS(int ms) { return ms; }
 void vTaskDelay(int ms) { clock_us += ms * 1000; }
+enum class InteractionPrompt { kOfflineChat, kCellularToWifi };
+InteractionPrompt last_prompt;
+int prompt_count = 0;
+void RequestInteractionPrompt(InteractionPrompt prompt) { last_prompt = prompt; ++prompt_count; }
 struct Application {
+    std::string message;
+    std::function<void(bool)> pending_switch;
+    std::function<bool()> switch_needed;
+    bool defer_switch = false;
     static Application& GetInstance() { static Application app; return app; }
     void Schedule(std::function<void()> callback) { callback(); }
+    void PrepareNetworkTransportSwitch(std::function<void(bool)> callback,
+                                       std::function<bool()> needed) {
+        if (!defer_switch) {
+            callback(needed());
+            return;
+        }
+        pending_switch = std::move(callback);
+        switch_needed = std::move(needed);
+    }
+    void Alert(const char*, const char* text, const char*, std::string_view) { message = text; }
 };
 struct WifiManager {
     bool active = false;
     static WifiManager& GetInstance() { static WifiManager wifi; return wifi; }
     void StartStation() { active = true; }
     void StopStation() { active = false; }
+    std::string GetSsid() const { return "saved Wi-Fi"; }
+};
+struct SsidManager {
+    bool saved = true;
+    static SsidManager& GetInstance() { static SsidManager ssids; return ssids; }
+    bool HasSavedNetwork() const { return saved; }
 };
 struct Modem {
     bool present = true, paused = true, can_connect = true;
     void SetPaused(bool value) { paused = value; }
     bool IsReady() const { return present && !paused && can_connect; }
+    bool Absent() const { return !present; }
     bool Start(std::function<void(NetworkEvent, const std::string&)>,
                std::function<void(bool)> detection) { detection(present); return true; }
 };
@@ -55,6 +88,10 @@ struct NetworkBoard : WifiBoard {
     enum class NetworkChoice { kWifi, kCellular };
     std::atomic<NetworkChoice> network_{NetworkChoice::kWifi};
     std::atomic<bool> transport_trial_{false}, cellular_saved_{false};
+    int64_t cellular_recovery_deadline_us_ = 0;
+    bool cellular_connected_reported_ = false;
+    std::function<void(NetworkEvent, const std::string&)> cloud_network_callback_;
+    const char* GetCellularOfflineHint() const { return "SIM"; }
     Modem hardware;
     Modem* cellular_ = &hardware;
     bool preference = false;
@@ -62,13 +99,18 @@ struct NetworkBoard : WifiBoard {
     bool SaveCellularPreference(bool value) { cellular_saved_.store(preference = value); return true; }
     bool UsesCellularNetwork() const override { return network_.load() == NetworkChoice::kCellular; }
     bool IsNetworkShuttingDown() const { return false; }
+    bool IsNetworkAvailable() const {
+        return UsesCellularNetwork() ? cellular_->IsReady() : WifiManager::GetInstance().active;
+    }
     bool HasCellularModem() const { return hardware.present; }
     bool HasSavedCellularNetwork() const { return cellular_saved_.load(); }
     bool BeginTransportTrial() { transport_trial_.store(true); return true; }
-    void CompleteTransportTrial(NetworkChoice value) { network_.store(value); transport_trial_ = false; }
-    void ForwardNetworkEvent(NetworkEvent, const std::string&) {}
+    void CompleteTransportTrial(NetworkChoice value);
+    void ForwardNetworkEvent(NetworkEvent, const std::string& = {});
     void StartNetwork();
-    void FallbackToWifi();
+    void FallbackToWifi(bool announce);
+    void AnnounceCellularFailure(bool);
+    void OnNetworkTick();
     const char* ConnectCellularNetwork();
     bool BeginWifiNetworkTrial();
     bool FinishWifiNetworkTrial(bool);
@@ -77,6 +119,22 @@ struct NetworkBoard : WifiBoard {
 ''' + methods + r'''
 int main() {
     auto& wifi = WifiManager::GetInstance();
+    SsidManager::GetInstance().saved = false;
+    NetworkBoard fresh;
+    fresh.StartNetwork();
+#if CONFIG_WZH_DINOSAUR_270_SERVO
+    assert(fresh.UsesCellularNetwork() && !fresh.hardware.paused && !wifi.active);
+#else
+    assert(!fresh.UsesCellularNetwork() && fresh.hardware.paused && wifi.active);
+#endif
+    assert(!fresh.HasSavedCellularNetwork());
+#if CONFIG_WZH_DINOSAUR_270_SERVO
+    NetworkBoard no_modem;
+    no_modem.hardware.present = false;
+    no_modem.StartNetwork();
+    assert(!no_modem.UsesCellularNetwork() && wifi.active && prompt_count == 0);
+#endif
+    SsidManager::GetInstance().saved = true;
     NetworkBoard board;
     board.StartNetwork();
     assert(wifi.active && board.hardware.paused && !board.UsesCellularNetwork());
@@ -95,6 +153,60 @@ int main() {
     assert(!board.ConnectCellularNetwork());
     board.StartNetwork();
     assert(board.UsesCellularNetwork() && !board.hardware.paused);
+    // An established PDP session can recover before the Wi-Fi fallback timer.
+    board.ForwardNetworkEvent(NetworkEvent::Connected);
+    board.hardware.can_connect = false;
+    board.ForwardNetworkEvent(NetworkEvent::Disconnected);
+    clock_us += kCellularRecoveryUs - 1;
+    board.OnNetworkTick();
+    assert(board.UsesCellularNetwork() && !wifi.active);
+    assert(prompt_count == 0);
+    board.hardware.can_connect = true;
+    board.ForwardNetworkEvent(NetworkEvent::Connected);
+    ++clock_us;
+    board.OnNetworkTick();
+    assert(board.UsesCellularNetwork() && !wifi.active);
+    assert(prompt_count == 0);
+    // Without saved Wi-Fi, wait for the modem to recover. With a saved SSID,
+    // fall back for this boot and keep the explicitly saved 4G preference.
+    board.hardware.can_connect = false;
+    SsidManager::GetInstance().saved = false;
+    board.ForwardNetworkEvent(NetworkEvent::Disconnected);
+    clock_us += kCellularRecoveryUs;
+    board.OnNetworkTick();
+    assert(board.UsesCellularNetwork() && !wifi.active);
+    assert(prompt_count == 1 && last_prompt == InteractionPrompt::kOfflineChat);
+    assert(Application::GetInstance().message == "请用小程序配置 Wi-Fi");
+    board.OnNetworkTick();
+    assert(prompt_count == 1);
+    SsidManager::GetInstance().saved = true;
+    auto& app = Application::GetInstance();
+    int connected = 0;
+    board.cloud_network_callback_ = [&](NetworkEvent event, const std::string&) {
+        if (event == NetworkEvent::Connected) ++connected;
+    };
+    // Recovery while a switch is queued or while the old transport is closing.
+    for (bool reset_started : {false, true}) {
+        app.defer_switch = true;
+        board.hardware.can_connect = false;
+        board.ForwardNetworkEvent(NetworkEvent::Disconnected);
+        clock_us += kCellularRecoveryUs;
+        board.OnNetworkTick();
+        assert(app.pending_switch && app.switch_needed() && board.transport_trial_);
+        board.hardware.can_connect = true;
+        assert(!app.switch_needed());
+        std::exchange(app.pending_switch, {})(reset_started);
+        assert(board.UsesCellularNetwork() && !wifi.active && !board.transport_trial_);
+        assert(prompt_count == 1);
+    }
+    assert(connected == 2);
+    app.defer_switch = false;
+    board.hardware.can_connect = false;
+    board.ForwardNetworkEvent(NetworkEvent::Disconnected);
+    clock_us += kCellularRecoveryUs;
+    board.OnNetworkTick();
+    assert(!board.UsesCellularNetwork() && wifi.active && board.hardware.paused && board.preference);
+    assert(prompt_count == 2 && last_prompt == InteractionPrompt::kCellularToWifi);
     assert(board.ClearNetworkPreference());
     board.StartNetwork();
     assert(wifi.active && board.hardware.paused && !board.UsesCellularNetwork());
@@ -108,10 +220,13 @@ int main() {
             cpp = Path(directory) / 'transport.cc'
             binary = Path(directory) / 'transport'
             cpp.write_text(program)
-            result = subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                                     str(cpp), '-o', str(binary)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            subprocess.run([str(binary)], check=True, timeout=5)
+            for servo_270 in (0, 1):
+                with self.subTest(servo_270=servo_270):
+                    result = subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                                             f'-DCONFIG_WZH_DINOSAUR_270_SERVO={servo_270}',
+                                             str(cpp), '-o', str(binary)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    subprocess.run([str(binary)], check=True, timeout=5)
 
     def test_wzh_legacy_entry_points_do_not_touch_station(self):
         if not shutil.which('g++'):

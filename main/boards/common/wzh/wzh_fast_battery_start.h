@@ -15,7 +15,7 @@ namespace wzh {
 // cell and the V4-2.2 divider, not hardware measurements or certification.
 class FastBatteryStart {
 public:
-    static constexpr uint32_t kProbeIntervalMs = 200;
+    static constexpr uint32_t kProbeIntervalMs = 100;
     static constexpr uint32_t kMinBootMs = 2000;
     static constexpr uint32_t kMaxSampleGapMs = 500;
     static constexpr float kMaxTimeConstantMs = 6000.0f;
@@ -26,8 +26,7 @@ public:
 
     static float RequiredMillivolts(uint32_t now_ms, int recover_mv) {
         const float residual = std::exp(-static_cast<float>(now_ms) / kMaxTimeConstantMs);
-        return recover_mv + kAdcErrorMarginMv +
-               (kMaxInitialBatteryMv - recover_mv) * residual;
+        return recover_mv + kAdcErrorMarginMv + (kMaxInitialBatteryMv - recover_mv) * residual;
     }
 
     bool Observe(uint32_t now_ms, bool valid, int measured_mv, int recover_mv) {

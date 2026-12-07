@@ -2,151 +2,280 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_timer.h>
-#include <freertos/idf_additions.h>
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <new>
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+#include <freertos/idf_additions.h>
+#define VOICE_EXTERNAL_STACK 1
+#else
+#define VOICE_EXTERNAL_STACK 0
+#endif
 
 #include "ali_provider.h"
-#if CONFIG_WZH_ALI_STREAM_EXPERIMENT
-#include "ali_stream_client.h"
-#endif
 #include "application.h"
+#include "audio_codec.h"
 #include "board.h"
+#include "cJSON.h"
+#include "network_interface.h"
 #include "ogg_demuxer.h"
 #include "voice_config.h"
-#include "voice_identity.h"
+#if CONFIG_WZH_VOICE_FLASH_DISPATCH_EXPERIMENT
 #include "voice_flash_dispatcher.h"
+#endif
 #include "voice_text_batch.h"
 #include "voice_text_filter.h"
+#include "wav_playback.h"
+#include "web_socket.h"
+#include "wzh_sound_score.h"
 
 namespace voice_tts {
 namespace {
 [[maybe_unused]] constexpr char kTag[] = "VoiceTts";
 constexpr size_t kMaxPendingSentences = 64;
 constexpr size_t kMaxPendingBytes = 16 * 1024;
+constexpr char kDuplexUrl[] = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+constexpr int64_t kDuplexIdleUs = 15000000;
 
-// AudioService owns the bounded decode and playout queues. Preserve the
-// 48 kHz Ogg timeline, packet durations, and per-stream head/tail trimming.
-class AliOpusPlayback {
+enum class StreamState { kStarting, kReady, kDone, kError };
+enum class StreamAction { kRun, kContinue, kFinish };
+
+bool SendAliEvent(WebSocket& socket, StreamAction action, const char* task_id,
+                  const char* value = "") {
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_CreateObject(), cJSON_Delete);
+    if (!root)
+        return false;
+    auto* header = cJSON_AddObjectToObject(root.get(), "header");
+    auto* payload = cJSON_AddObjectToObject(root.get(), "payload");
+    const char* event = action == StreamAction::kRun      ? "run-task"
+                        : action == StreamAction::kFinish ? "finish-task"
+                                                          : "continue-task";
+    if (!header || !payload || !cJSON_AddStringToObject(header, "action", event) ||
+        !cJSON_AddStringToObject(header, "task_id", task_id) ||
+        !cJSON_AddStringToObject(header, "streaming", "duplex"))
+        return false;
+    auto* input = cJSON_AddObjectToObject(payload, "input");
+    if (!input)
+        return false;
+    if (action == StreamAction::kRun) {
+        auto* parameters = cJSON_AddObjectToObject(payload, "parameters");
+        if (!parameters || !cJSON_AddStringToObject(payload, "task_group", "audio") ||
+            !cJSON_AddStringToObject(payload, "task", "tts") ||
+            !cJSON_AddStringToObject(payload, "function", "SpeechSynthesizer") ||
+            !cJSON_AddStringToObject(payload, "model", kAliModel) ||
+            !cJSON_AddStringToObject(parameters, "text_type", "PlainText") ||
+            !cJSON_AddStringToObject(parameters, "voice", value) ||
+            !cJSON_AddStringToObject(parameters, "format", "pcm") ||
+            !cJSON_AddNumberToObject(parameters, "sample_rate", 24000) ||
+            !cJSON_AddStringToObject(parameters, "instruction", kAliInstruction))
+            return false;
+    } else if (action == StreamAction::kContinue &&
+               !cJSON_AddStringToObject(input, "text", value)) {
+        return false;
+    }
+    std::unique_ptr<char, decltype(&cJSON_free)> message(cJSON_PrintUnformatted(root.get()),
+                                                         cJSON_free);
+    return message && socket.Send(message.get(), std::strlen(message.get()));
+}
+
+std::string NewAliTaskId() {
+    uint8_t bytes[16];
+    esp_fill_random(bytes, sizeof(bytes));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    constexpr char hex[] = "0123456789abcdef";
+    std::string id;
+    id.reserve(36);
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+            id += '-';
+        id += hex[bytes[i] >> 4];
+        id += hex[bytes[i] & 15];
+    }
+    return id;
+}
+
+// A single bounded PSRAM ring decouples network reception from I2S playback.
+// It also lets the producer start the next sentence while audio remains queued.
+class AliPcmBuffer {
 public:
-    AliOpusPlayback(AudioService& audio, uint32_t generation, int64_t turn_started)
-        : audio_(audio), generation_(generation), turn_started_(turn_started) {
-        demuxer_.OnOpusPacket([this](const uint8_t* bytes, size_t size,
-                                     const OpusStreamMetadata& info) {
-            if (!accepted_)
-                return;
-            const auto samples = OpusPacketSamples48k(bytes, size);
-            if (!samples) {
-                accepted_ = false;
-                return;
-            }
-            auto packet = std::unique_ptr<AudioStreamPacket>(new (std::nothrow) AudioStreamPacket);
-            if (!packet) {
-                accepted_ = false;
-                return;
-            }
-            packet->sample_rate = 48000;
-            packet->frame_duration = std::max<uint32_t>(5, (samples + 47) / 48);
-            packet->stream = info;
-            // Each HTTPS sentence has its own decoder state and trim metadata.
-            // Keep speaker DSP continuous until the whole response drains.
-            packet->stream.continuous_output = true;
-            packet->stream.end = false;
-#if CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY
-            packet->external_opus.reset(static_cast<uint8_t*>(
-                heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
-            if (!packet->external_opus) {
-                accepted_ = false;
-                return;
-            }
-            std::copy_n(bytes, size, packet->external_opus.get());
-            packet->external_opus_size = size;
+    AliPcmBuffer(AudioService& audio, uint32_t generation, std::function<bool()> cancelled)
+        : audio_(audio), generation_(generation), cancelled_(std::move(cancelled)) {}
+    bool Start() {
+        // Keep room for fast synthesis bursts, but still play on a fragmented heap.
+        for (capacity_ = kCapacity; capacity_ >= kCapacity / 4; capacity_ /= 2) {
+            data_ = static_cast<uint8_t*>(
+                heap_caps_malloc(capacity_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (data_)
+                break;
+        }
+        if (!data_)
+            return false;
+#if VOICE_EXTERNAL_STACK
+        if (xTaskCreateWithCaps(Entry, "ali_pcm", 8192, this, 3, &task_,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
 #else
-            packet->payload.assign(bytes, bytes + size);
+        if (xTaskCreate(Entry, "ali_pcm", 8192, this, 3, &task_) != pdPASS) {
 #endif
-            accepted_ = audio_.PushPacketToDecodeQueue(std::move(packet), true, generation_);
-            if (!got_packet_ && accepted_) {
-                ESP_LOGI(kTag, "Ali first Opus packet queued: request_ms=%lld turn_ms=%lld",
-                         static_cast<long long>((esp_timer_get_time() - request_started_) / 1000),
-                         static_cast<long long>((esp_timer_get_time() - turn_started_) / 1000));
+            free(data_);
+            data_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+    bool Write(const uint8_t* input, size_t length, const std::atomic<bool>* stopping = nullptr) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto open = [&]() { return !cancelled_() && !failed_ && !(stopping && *stopping); };
+        while (length && open()) {
+            if (size_ == capacity_) {
+                cv_.wait_for(lock, std::chrono::milliseconds(50));
+                continue;
             }
-            got_packet_ = true;
-        });
+            const size_t count = std::min({length, capacity_ - size_, capacity_ - write_});
+            std::memcpy(data_ + write_, input, count);
+            write_ = (write_ + count) % capacity_;
+            size_ += count;
+            input += count;
+            length -= count;
+            cv_.notify_all();
+        }
+        return !length && open();
     }
-
-    void BeginRequest(int64_t started) {
-        demuxer_.Reset();
-        request_started_ = started;
-        accepted_ = true;
-        got_packet_ = false;
+    bool Finish() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            finished_ = true;
+            cv_.notify_all();
+        }
+        while (!done_.load())
+            vTaskDelay(pdMS_TO_TICKS(20));
+        free(data_);
+        data_ = nullptr;
+        return !failed_ && !cancelled_();
     }
-
-    bool Write(const uint8_t* bytes, size_t size) {
-        return !size || (accepted_ && demuxer_.Process(bytes, size) == size && accepted_);
-    }
-
-    bool Complete() const {
-        // Only call after the provider has confirmed a complete HTTP/SSE response.
-        // A whole Ogg stream may end at a verified page boundary, including an
-        // empty EOS page, even when no emitted packet has the EOS flag.
-        return accepted_ && got_packet_ && demuxer_.AtVerifiedPageBoundary();
-    }
-
-    bool HasEndOfStream() const { return demuxer_.saw_end_of_stream(); }
 
 private:
+    static constexpr size_t kCapacity = 192000;     // four seconds of 24 kHz PCM16
+    static constexpr size_t kPcmFrameBytes = 2880;  // 60 ms at 24 kHz, mono PCM16
+    static void Entry(void* context) {
+        static_cast<AliPcmBuffer*>(context)->Play();
+#if VOICE_EXTERNAL_STACK
+        vTaskDeleteWithCaps(nullptr);
+#else
+        vTaskDelete(nullptr);
+#endif
+    }
+    void Play() {
+        static_assert(std::endian::native == std::endian::little);
+        bool have_output = false;
+        unsigned underruns = 0;
+        [[maybe_unused]] uint64_t starvation_ms = 0;
+        while (!cancelled_()) {
+            std::vector<int16_t> pcm;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                const auto wait_start = std::chrono::steady_clock::now();
+                while (size_ < 2 && !finished_ && !cancelled_())
+                    cv_.wait_for(lock, std::chrono::milliseconds(50));
+                if (cancelled_() || (finished_ && size_ < 2)) {
+                    if (finished_ && size_ != 0)
+                        failed_ = true;
+                    break;
+                }
+                const auto gap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - wait_start)
+                                        .count();
+                // The first 60 ms frame meets the Wi-Fi playout target. In steady state,
+                // coalesce fragmented network reads into at least 20 ms when available.
+                size_t prefix = have_output ? kPcmFrameBytes / 3 : kPcmFrameBytes;
+                int wait_ms = have_output ? 20 : 60;
+                if (have_output && gap_ms >= 120) {
+                    ++underruns;
+                    starvation_ms += gap_ms;
+                    prefix = (2 + std::min(underruns, 3u)) * kPcmFrameBytes;
+                    wait_ms = 350;
+                }
+                if (size_ < prefix && !finished_)
+                    cv_.wait_for(lock, std::chrono::milliseconds(wait_ms),
+                                 [&] { return size_ >= prefix || finished_ || cancelled_(); });
+                if (cancelled_())
+                    break;
+                const size_t count = std::min(size_ & ~size_t(1), kPcmFrameBytes);
+                pcm.resize(count / sizeof(int16_t));
+                auto* bytes = reinterpret_cast<uint8_t*>(pcm.data());
+                const size_t first = std::min(count, capacity_ - read_);
+                std::memcpy(bytes, data_ + read_, first);
+                std::memcpy(bytes + first, data_, count - first);
+                read_ = (read_ + count) % capacity_;
+                size_ -= count;
+                cv_.notify_all();
+            }
+            if (!audio_.PushPcmToPlaybackQueue(std::move(pcm), 24000, generation_, true)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                failed_ = true;
+                cv_.notify_all();
+                break;
+            }
+            have_output = true;
+        }
+        ESP_LOGI(kTag, "Ali PCM buffer underruns=%u starvation_ms=%llu", underruns,
+                 static_cast<unsigned long long>(starvation_ms));
+        done_.store(true);
+    }
     AudioService& audio_;
-    const uint32_t generation_;
-    const int64_t turn_started_;
-    int64_t request_started_ = 0;
-    bool accepted_ = false, got_packet_ = false;
-    OggDemuxer demuxer_{true};
+    uint32_t generation_;
+    std::function<bool()> cancelled_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    uint8_t* data_ = nullptr;
+    size_t capacity_ = 0;
+    size_t read_ = 0, write_ = 0, size_ = 0;
+    bool finished_ = false, failed_ = false;
+    std::atomic<bool> done_{false};
+    TaskHandle_t task_ = nullptr;
 };
 }  // namespace
 
-bool VoiceSession::Ready() {
+bool VoiceSession::Ready() { return ReadyForVoice(""); }
+
+bool VoiceSession::ReadyForVoice(const std::string& voice) {
+    const auto selected_voice = voice.empty() ? LoadAliVoice() : voice;
+    if (voice.empty() && (selected_voice.empty() || selected_voice == "xiaozhi-native")) {
+        bypass_next_.store(false);
+        if (selected_voice.empty())
+            ESP_LOGI(kTag, "No external voice selected; using server audio");
+        return false;
+    }
     if (bypass_next_.exchange(false)) {
         ESP_LOGW(kTag, "External speech unavailable: one-turn fallback after earlier failure");
         return false;
     }
-    return ReadyForVoice("");
-}
-
-bool VoiceSession::ReadyForVoice(const std::string& voice) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (task_ && (!stopping_ || pending_)) {
         ESP_LOGW(kTag, "External speech unavailable: previous task is still stopping");
         return false;
     }
-    const auto selected = voice.empty() ? LoadAliVoice() : voice;
-    if (selected.empty() || selected == kNativeVoiceId) {
-        ESP_LOGD(kTag, "Using server voice: no Ali voice selected");
-        return false;
-    }
     if (LoadAliKey().empty()) {
-        ESP_LOGW(kTag, "External speech unavailable: Ali key missing for selected voice");
+        ESP_LOGW(kTag, "External speech unavailable: API key missing; using server audio");
         return false;
     }
-    // TLS/AES and the BLE controller need internal DMA memory even when TLS
-    // buffers and the PCM player live in PSRAM. Avoid starting a second TLS
-    // session when it could exhaust memory used by the existing connection.
-    const size_t internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    const size_t internal_largest =
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    // Leave internal memory for TLS and BLE while the speech worker is active.
+    size_t required_largest = 8 * 1024;
 #if CONFIG_WZH_VOICE_PSRAM_WORKER_EXPERIMENT
 #if CONFIG_WZH_VOICE_FLASH_DISPATCH_EXPERIMENT
-    const size_t kRequiredLargest = FlashDispatcherReady() ? 6 * 1024 : 8 * 1024;
-#else
-    constexpr size_t kRequiredLargest = 6 * 1024;
+    if (FlashDispatcherReady())
 #endif
-#else
-    constexpr size_t kRequiredLargest = 8 * 1024;
+        required_largest = 6 * 1024;
 #endif
-    if (internal < 24 * 1024 || internal_largest < kRequiredLargest) {
-        ESP_LOGW(kTag, "External speech deferred: internal=%u largest=%u",
-                 static_cast<unsigned>(internal), static_cast<unsigned>(internal_largest));
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 24 * 1024 ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
+            required_largest) {
+        ESP_LOGW(kTag, "External speech deferred: insufficient internal memory");
         return false;
     }
     const size_t free_bytes = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -170,7 +299,7 @@ bool VoiceSession::BeginWithVoice(uint32_t playback_generation, const std::strin
     const auto key = LoadAliKey();
     const auto voice = voice_override.empty() ? LoadAliVoice() : voice_override;
     if ((task_ && (!stopping_ || pending_)) || !completion || key.empty() || voice.empty() ||
-        voice == kNativeVoiceId)
+        voice == "xiaozhi-native")
         return false;
     if (task_) {
         // The cancelled worker may still be unwinding an HTTP read. Keep a
@@ -214,10 +343,14 @@ bool VoiceSession::BeginWithVoice(uint32_t playback_generation, const std::strin
             created = xTaskCreateWithCaps(TaskEntry, "voice_tts", 8192, this, 3, &worker_task_,
                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
     }
+#elif VOICE_EXTERNAL_STACK
+    const bool created = xTaskCreateWithCaps(TaskEntry, "voice_tts", 8192, this, 3, &task_,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
 #else
     const bool created = xTaskCreate(TaskEntry, "voice_tts", 8192, this, 3, &task_) == pdPASS;
 #endif
     if (!created) {
+        ESP_LOGE(kTag, "Cannot create external speech task");
         task_ = nullptr;
         completion_ = {};
         api_key_.clear();
@@ -259,7 +392,7 @@ bool VoiceSession::Enqueue(const std::string& text) {
                  static_cast<unsigned>(queue_.size()), static_cast<unsigned>(queued_bytes_));
         return false;
     }
-    queue_.push_back(text);
+    queue_.push_back({text, esp_timer_get_time()});
     queued_bytes_ += text.size();
     had_text_ = true;
     xTaskNotifyGive(task_);
@@ -306,80 +439,191 @@ void VoiceSession::TaskEntry(void* context) {
     }
 #else
     self->Run(self->active_generation_.load());
+#if VOICE_EXTERNAL_STACK
+    vTaskDeleteWithCaps(nullptr);
+#else
     vTaskDelete(nullptr);
 #endif
+#endif
+}
+
+VoiceSession::DuplexResult VoiceSession::RunDuplex(
+    const std::function<bool()>& cancelled,
+    const std::function<bool(const uint8_t*, size_t, const std::atomic<bool>*)>& sink) {
+    // Status-only turns and previews use the same queue. Wait for actual text
+    // before spending a TLS session and keep all sent text until PCM arrives.
+    const auto queued_deadline = esp_timer_get_time() + kDuplexIdleUs;
+    while (!cancelled()) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!queue_.empty())
+                break;
+            if (finished_)
+                return DuplexResult::kDone;
+        }
+        if (esp_timer_get_time() >= queued_deadline)
+            return DuplexResult::kFallback;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    }
+    auto* network = Board::GetInstance().GetNetwork();
+    if (cancelled() || !network || api_key_.size() > 256 || voice_id_.size() > 128 ||
+        api_key_.find_first_of("\r\n") != std::string::npos)
+        return DuplexResult::kFallback;
+
+    const auto task_id = NewAliTaskId();
+    const auto worker = xTaskGetCurrentTaskHandle();
+    const auto started = esp_timer_get_time();
+    std::atomic<StreamState> state{StreamState::kStarting};
+    std::atomic<bool> closing{false};
+    std::atomic<bool> writing_pcm{false};
+    std::atomic<size_t> received_bytes{0};
+    std::atomic<int64_t> progress_us{started};
+    // Declared after the callback state so teardown joins receive before that state is freed.
+    auto socket = network->CreateWebSocket(-1);
+    if (!socket)
+        return DuplexResult::kFallback;
+    socket->SetHeader("Authorization", ("Bearer " + api_key_).c_str());
+    socket->OnData([&](const char* data, size_t length, bool binary) {
+        if (closing.load() || cancelled())
+            return;
+        if (binary) {
+            constexpr size_t kMaxAudioBytes = 16 * 1024 * 1024;
+            if (state.load() != StreamState::kReady || !length ||
+                length > kMaxAudioBytes - received_bytes.load()) {
+                state.store(StreamState::kError);
+            } else {
+                writing_pcm.store(true);
+                if (!received_bytes.fetch_add(length)) {
+                    ESP_LOGI(kTag, "Ali duplex first PCM: elapsed_ms=%u",
+                             static_cast<unsigned>((esp_timer_get_time() - started) / 1000));
+                }
+                if (!sink(reinterpret_cast<const uint8_t*>(data), length, &closing))
+                    state.store(StreamState::kError);
+                progress_us.store(esp_timer_get_time());
+                writing_pcm.store(false);
+            }
+        } else if (length <= 4096) {
+            std::unique_ptr<cJSON, decltype(&cJSON_Delete)> event(
+                cJSON_ParseWithLength(data, length), cJSON_Delete);
+            const auto* header = cJSON_GetObjectItemCaseSensitive(event.get(), "header");
+            const auto* id =
+                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(header, "task_id"));
+            const auto* name =
+                cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(header, "event"));
+            if (!id || !name || task_id != id)
+                return;
+            if (std::strcmp(name, "task-started") == 0 && state == StreamState::kStarting)
+                state.store(StreamState::kReady);
+            else if (std::strcmp(name, "task-finished") == 0 && state == StreamState::kReady)
+                state.store(StreamState::kDone);
+            else if (std::strcmp(name, "task-failed") == 0)
+                state.store(StreamState::kError);
+        }
+        xTaskNotifyGive(worker);
+    });
+    socket->OnDisconnected([&]() { xTaskNotifyGive(worker); });
+
+    bool finish_sent = false;
+    size_t sent_pending = 0;
+    if (socket->Connect(kDuplexUrl) && !cancelled() &&
+        SendAliEvent(*socket, StreamAction::kRun, task_id.c_str(), voice_id_.c_str())) {
+        progress_us.store(esp_timer_get_time());
+        while (!cancelled() && socket->IsConnected()) {
+            const auto current = state.load();
+            if (current == StreamState::kDone || current == StreamState::kError)
+                break;
+            const auto now = esp_timer_get_time();
+            if (!writing_pcm.load() &&
+                now - progress_us.load() >
+                    (current == StreamState::kStarting ? 3500000 : kDuplexIdleUs))
+                break;
+
+            if (current == StreamState::kReady && !finish_sent) {
+                std::string sentence;
+                bool end = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (cancelled())
+                        break;
+                    if (received_bytes.load()) {
+                        while (sent_pending) {
+                            queued_bytes_ -= queue_.front().text.size();
+                            queue_.pop_front();
+                            --sent_pending;
+                        }
+                    }
+                    if (sent_pending < queue_.size())
+                        sentence = queue_[sent_pending++].text;
+                    else
+                        end = finished_;
+                }
+                if (!sentence.empty()) {
+                    if (!SendAliEvent(*socket, StreamAction::kContinue, task_id.c_str(),
+                                      sentence.c_str()))
+                        break;
+                    continue;
+                }
+                if (end) {
+                    finish_sent = SendAliEvent(*socket, StreamAction::kFinish, task_id.c_str());
+                    if (!finish_sent)
+                        break;
+                }
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        }
+    }
+    closing.store(true);
+    socket.reset();
+    const auto bytes = received_bytes.load();
+    if (finish_sent && state == StreamState::kDone && bytes && !(bytes & 1)) {
+        ESP_LOGI(kTag, "Ali duplex stream complete: audio_ms=%u elapsed_ms=%u",
+                 static_cast<unsigned>(bytes / 48),
+                 static_cast<unsigned>((esp_timer_get_time() - started) / 1000));
+        return DuplexResult::kDone;
+    }
+    return bytes ? DuplexResult::kFailed : DuplexResult::kFallback;
 }
 
 void VoiceSession::Run(uint32_t generation) {
     auto cancelled = [this, generation]() { return generation != generation_.load(); };
     auto& audio = Application::GetInstance().GetAudioService();
-    const int64_t turn_started = esp_timer_get_time();
-    const auto turn_output_clock_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    auto playback = std::unique_ptr<AliOpusPlayback>(
-        new (std::nothrow) AliOpusPlayback(audio, playback_generation_, turn_started));
-    if (!playback) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            failed_ = true;
-        }
-        CompleteWorker(generation);
-        return;
-    }
-    const auto initial = audio.GetPlaybackBufferStatus();
-    audio.ConfigureExternalSpeechPlayout(playback_generation_);
+    const int output_rate = Board::GetInstance().GetAudioCodec()->output_sample_rate();
     AliProvider provider;
-    int64_t last_activity = turn_started;
-    int64_t batch_started = 0;
-    bool sent_http_request = false;
-    uint32_t last_header_ms = 0;
-#if CONFIG_WZH_ALI_STREAM_EXPERIMENT
-    bool use_http = true;
-    if (!cancelled()) {
-        StreamRequest stream;
-        stream.api_key = api_key_;
-        stream.voice_id = voice_id_;
-        stream.cancelled = cancelled;
-        stream.next_text = [this, &cancelled](std::string& sentence, bool& done) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (cancelled() || failed_) {
-                done = true;
-            } else if (!queue_.empty()) {
-                sentence = PopTextBatch(queue_, queued_bytes_, true);
-            } else {
-                done = finished_;
-            }
-        };
-        playback->BeginRequest(esp_timer_get_time());
-        stream.opus_sink = [&playback](const uint8_t* bytes, size_t size) {
-            return playback->Write(bytes, size);
-        };
-        StreamResponse response;
-        const Result result = SynthesizeStream(stream, response);
-        if (result == Result::kOk && playback->Complete()) {
-            use_http = false;
-        } else if (response.text_committed || result == Result::kOk) {
-            use_http = false;
-            if (!cancelled()) {
-                ESP_LOGW(kTag, "Duplex synthesis failed after text submission: result=%d",
-                         static_cast<int>(result));
+    const bool cellular = Board::GetInstance().UsesCellularNetwork();
+    std::unique_ptr<OggDemuxer> opus(cellular ? new (std::nothrow) OggDemuxer(true) : nullptr);
+    AliPcmBuffer ali_buffer(audio, playback_generation_, cancelled);
+    const bool ali_started =
+        !cancelled() && output_rate == 24000 && (cellular ? opus != nullptr : ali_buffer.Start());
+    if (!ali_started && !cancelled()) {
+        ESP_LOGW(kTag, "Ali %s playback buffer unavailable", cellular ? "Opus" : "PCM");
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!cancelled())
+            failed_ = true;
+    }
+    auto duplex = DuplexResult::kFallback;
+    if (ali_started && !cellular && esp_timer_get_time() >= retry_duplex_at_us_ &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 6144) {
+        duplex = RunDuplex(cancelled, [&ali_buffer](const uint8_t* data, size_t length,
+                                                    const std::atomic<bool>* closing) {
+            return ali_buffer.Write(data, length, closing);
+        });
+        if (duplex != DuplexResult::kDone && !cancelled()) {
+            retry_duplex_at_us_ = esp_timer_get_time() + 300000000;
+            ESP_LOGW(kTag, "Ali duplex stream unavailable: %s",
+                     duplex == DuplexResult::kFallback ? "retrying over HTTP" : "partial reply");
+            if (duplex == DuplexResult::kFailed) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                failed_ = true;
-                queue_.clear();
-                queued_bytes_ = 0;
+                if (!cancelled())
+                    failed_ = true;
             }
-        } else if (!cancelled()) {
-            ESP_LOGW(kTag, "Duplex synthesis unavailable before text; retrying with HTTP");
         }
     }
-    while (use_http && !cancelled()) {
-#else
-    while (!cancelled()) {
-#endif
+    int64_t last_activity = esp_timer_get_time();
+    while (!cancelled() && ali_started && duplex == DuplexResult::kFallback) {
         std::string sentence;
         bool done = false;
-        int64_t batching_delay_us = 0;
-        const auto buffered_ms = sent_http_request ? audio.GetPlaybackBufferStatus().buffered_ms : 0;
+        int64_t batch_delay_ms = 0;
+        int64_t text_queue_ms = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (cancelled())
@@ -389,19 +633,12 @@ void VoiceSession::Run(uint32_t generation) {
                 queued_bytes_ = 0;
                 done = finished_;
             } else if (!queue_.empty()) {
-                const int64_t now = esp_timer_get_time();
-                // Give the next HTTPS request a head start when the current
-                // audio is nearly depleted. Merge briefly only with enough cover.
-                if (buffered_ms >= std::max<uint32_t>(500, last_header_ms) + 120 &&
-                    !finished_ && queue_.size() == 1 &&
-                    queue_.front().size() < 96) {
-                    if (!batch_started)
-                        batch_started = now;
-                    batching_delay_us = 120000 - (now - batch_started);
-                }
-                if (batching_delay_us <= 0) {
+                const auto now = esp_timer_get_time();
+                text_queue_ms = queue_.front().AgeMs(now);
+                if (cellular)
+                    batch_delay_ms = ShortCellularBatchWaitMs(queue_, finished_, now);
+                if (!batch_delay_ms) {
                     sentence = PopTextBatch(queue_, queued_bytes_, true);
-                    batch_started = 0;
                 }
             } else {
                 done = finished_;
@@ -409,8 +646,8 @@ void VoiceSession::Run(uint32_t generation) {
         }
         if (done)
             break;
-        if (batching_delay_us > 0) {
-            ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(batching_delay_us / 1000)));
+        if (batch_delay_ms) {
+            ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(batch_delay_ms)));
             continue;
         }
         if (sentence.empty()) {
@@ -430,34 +667,76 @@ void VoiceSession::Run(uint32_t generation) {
         request.text = std::move(sentence);
         request.voice_id = voice_id_;
         request.cancelled = cancelled;
-        playback->BeginRequest(request_started);
-        bool first_audio = true;
-        request.opus_sink = [&](const uint8_t* bytes, size_t size) {
-            if (size && first_audio) {
-                first_audio = false;
-                ESP_LOGI(kTag, "Ali first Ogg bytes: elapsed_ms=%lld",
-                         static_cast<long long>((esp_timer_get_time() - request_started) / 1000));
-            }
-            return playback->Write(bytes, size);
-        };
-        Response response;
-        sent_http_request = true;
-        const auto result = provider.Synthesize(request, response);
-        last_header_ms = response.header_ms;
-        last_activity = esp_timer_get_time();
-        const bool played = result == Result::kOk && playback->Complete();
-        if (response.http_status == 200) {
-            ESP_LOGI(kTag,
-                     "Ali Ogg stream: detail=%s eos=%d request_headers_ms=%u elapsed_ms=%lld bytes=%u "
-                     "events=%u read_max_ms=%u process_max_ms=%u",
-                     played ? response.stream_detail
-                            : result == Result::kOk ? "ogg_incomplete" : response.stream_detail,
-                     playback->HasEndOfStream(),
-                     response.header_ms, static_cast<long long>((last_activity - request_started) / 1000),
-                     static_cast<unsigned>(response.stream_bytes),
-                     static_cast<unsigned>(response.stream_events), response.stream_max_read_ms,
-                     response.stream_max_process_ms);
+        bool has_pending_byte = false;
+        bool logged_first_pcm = false;
+        bool opus_ok = true;
+        bool got_opus = false;
+        if (cellular) {
+            opus->Reset();
+            opus->OnOpusPacket([&](const uint8_t* data, size_t size,
+                                   const OpusStreamMetadata& info) {
+                if (!opus_ok || cancelled())
+                    return;
+                if (!got_opus)
+                    ESP_LOGI(
+                        kTag, "Ali first Opus packet: elapsed_ms=%u",
+                        static_cast<unsigned>((esp_timer_get_time() - request_started) / 1000));
+                const int duration = wzh::OpusPacketDurationMs(data, size);
+                if (!duration) {
+                    opus_ok = false;
+                    return;
+                }
+                auto packet = std::make_unique<AudioStreamPacket>();
+                packet->sample_rate = 48000;
+                packet->frame_duration = duration;
+                packet->stream = info;
+                packet->stream.end = false;
+                packet->payload.assign(data, data + size);
+                got_opus = true;
+                opus_ok =
+                    audio.PushPacketToDecodeQueue(std::move(packet), true, playback_generation_);
+            });
+            request.opus_sink = [&](const uint8_t* bytes, size_t size) {
+                return opus_ok && !cancelled() && opus->Process(bytes, size) == size;
+            };
+        } else {
+            request.pcm_sink = [&](const uint8_t* bytes, size_t size) {
+                if (output_rate != 24000)
+                    return false;
+                if (size && !logged_first_pcm) {
+                    ESP_LOGI(
+                        kTag, "Ali first PCM received: elapsed_ms=%u",
+                        static_cast<unsigned>((esp_timer_get_time() - request_started) / 1000));
+                    logged_first_pcm = true;
+                }
+                has_pending_byte = has_pending_byte != ((size & 1) != 0);
+                return ali_buffer.Write(bytes, size);
+            };
         }
+        Response response;
+        ESP_LOGI(kTag, "Requesting speech provider=%s text_queue_ms=%u", provider_.c_str(),
+                 static_cast<unsigned>(text_queue_ms));
+        auto result = provider.Synthesize(request, response);
+        last_activity = esp_timer_get_time();
+        if (result == Result::kOk && !cancelled()) {
+            if (response.streamed) {
+                ESP_LOGI(kTag, "Ali %s stream complete: HTTP=%d elapsed_ms=%u",
+                         cellular ? "Opus" : "PCM", response.http_status,
+                         static_cast<unsigned>((last_activity - request_started) / 1000));
+            } else {
+                ESP_LOGI(kTag, "Speech response: HTTP=%d audio_bytes=%u elapsed_ms=%u",
+                         response.http_status, static_cast<unsigned>(response.wav.size()),
+                         static_cast<unsigned>((last_activity - request_started) / 1000));
+            }
+        }
+        const bool played =
+            result == Result::kOk &&
+            (response.streamed
+                 ? (cellular ? opus_ok && got_opus && opus->AtVerifiedPageBoundary()
+                             : !has_pending_byte)
+                 : PlayWav(audio, response.wav, output_rate, playback_generation_, cancelled));
+        if (played && !cancelled())
+            ESP_LOGI(kTag, "Speech audio queued for playback");
         if (!played && !cancelled()) {
             ESP_LOGW(kTag, "Voice synthesis failed: result=%d HTTP=%d", static_cast<int>(result),
                      response.http_status);
@@ -469,33 +748,17 @@ void VoiceSession::Run(uint32_t generation) {
             }
         }
     }
-    provider.Close();
+    if (ali_started && !cellular && !ali_buffer.Finish() && !cancelled()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!cancelled())
+            failed_ = true;
+    }
     if (!cancelled())
         audio.FinishPlayback(playback_generation_);
     while (!cancelled() && !audio.IsPlaybackIdle())
         vTaskDelay(pdMS_TO_TICKS(20));
-    if (cancelled()) {
+    if (cancelled())
         ESP_LOGI(kTag, "Voice request cancelled");
-    } else {
-        const auto status = audio.GetPlaybackBufferStatus();
-        ESP_LOGI(kTag,
-                 "Ali Ogg playback: first_output_ms=%lld rebuffers=%u gap_ms=%lld "
-                 "long_writes=%u longest_write_ms=%u",
-                 status.first_output_ms >= turn_output_clock_ms && status.first_output_ms > 0
-                     ? static_cast<long long>(status.first_output_ms - turn_output_clock_ms) : -1LL,
-                 static_cast<unsigned>(status.rebuffer_count - initial.rebuffer_count),
-                 static_cast<long long>(status.gap_ms - initial.gap_ms),
-                 static_cast<unsigned>(status.long_write_count),
-                 static_cast<unsigned>(status.longest_write_ms));
-#if CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY
-        ESP_LOGI(kTag, "Ali playout pressure: pcm_starves_with_decode_work=%u late_writes=%u "
-                       "short_writes=%u capture_frames_dropped=%u",
-                 static_cast<unsigned>(status.decode_pending_rebuffers),
-                 static_cast<unsigned>(status.late_write_count),
-                 static_cast<unsigned>(status.short_write_count),
-                 static_cast<unsigned>(status.encode_drop_count - initial.encode_drop_count));
-#endif
-    }
     CompleteWorker(generation);
 }
 
@@ -526,7 +789,14 @@ void VoiceSession::CompleteWorker(uint32_t generation) {
 #if CONFIG_WZH_VOICE_PSRAM_WORKER_EXPERIMENT
             task_ = worker_task_;
 #else
-            if (xTaskCreate(TaskEntry, "voice_tts", 8192, this, 3, &task_) != pdPASS) {
+#if VOICE_EXTERNAL_STACK
+            const auto created = xTaskCreateWithCaps(TaskEntry, "voice_tts", 8192, this, 3, &task_,
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+            const auto created = xTaskCreate(TaskEntry, "voice_tts", 8192, this, 3, &task_);
+#endif
+            if (created != pdPASS) {
+                ESP_LOGE(kTag, "Cannot create queued external speech task");
                 completion = std::move(completion_);
                 ok = false;
                 bypass_next_.store(true);

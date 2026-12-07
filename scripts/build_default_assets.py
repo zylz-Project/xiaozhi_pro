@@ -27,32 +27,38 @@ from datetime import datetime
 
 def wzh_offline_commands(product=None, keyword_barge=False):
     """Pack the same per-product body vocabulary used by firmware/MCP aliases."""
+    # Chinese MultiNet commands use untoned pinyin (e.g. "ni hao"), not
+    # numbered tone variants. Duplicating tones is invalid and wastes slots.
     phrases = [
-        ('kai xin', 'happy'), ('sa jiao', 'affection'),
-        ('chi dong xi', 'eat'), ('shui jiao', 'sleepy'),
-        ('ting xia', 'stop'), ('bie dong', 'stop'),
-        ('an jing', 'quiet'), ('wan an', 'rest'), ('xing xing', 'wake'),
+        ('lai wan ba', 'happy'), ('pei wo wan', 'happy'), ('gen wo da zhao hu', 'happy'),
+        ('kai xin', 'happy'), ('yi qi wan ba', 'happy'),
+        ('bao bao wo', 'affection'), ('guo lai bao bao', 'affection'), ('bao bao', 'affection'),
+        ('chi fan la', 'eat'), ('chi yi kou', 'eat'), ('gei ni chi hao chi de', 'eat'),
+        ('gai chi fan le', 'eat'),
+        ('shui jiao ba', 'sleepy'), ('wan an', 'rest'), ('xiu xi yi xia', 'rest'), ('xiu xi ba', 'rest'),
+        ('an jing', 'quiet'), ('an jing yi dian', 'quiet'), ('xiao sheng yi dian', 'quiet'),
+        ('xing xing', 'wake'), ('qi lai wan ba', 'wake'), ('zan men ji xu wan', 'wake'),
+        ('ji xu wan ba', 'wake'),
+        ('zen me wan', 'offline_help'),
+        ('ting', 'stop'), ('ting xia', 'stop'), ('bie dong', 'stop'), ('xian bie dong', 'stop'),
         ('ting zhi dong zuo', 'stop'), ('bu yao yao wei ba', 'stop'),
         ('bie yao tou', 'stop'), ('bu yao dong', 'stop'),
+        ('bai bai', 'shutdown'), ('guan ji', 'shutdown'), ('qing guan ji', 'shutdown'),
+        ('bai bai guan ji', 'shutdown'),
     ]
     masks = {'crawl': 1, 'tail': 2, 'dinosaur': 4, None: 7}
     if product not in masks:
         raise ValueError(f'Unknown WZH local-command product: {product}')
-    product_wake = {'crawl': 'xiao hua xiao hua', 'tail': 'xiao wu xiao wu',
-                    'dinosaur': 'xiao wei xiao wei'}
+    product_wake = {'crawl': 'xiao hua', 'tail': 'xiao wu', 'dinosaur': 'xiao wei'}
+    if product == 'crawl':
+        phrases.extend((('bie guo lai', 'stop'), ('bu yao guo lai', 'stop')))
     if product in product_wake:
-        phrases.append((product_wake[product], 'chat_wake'))
+        name = product_wake[product]
+        phrases.extend(((name, 'chat_wake'), (f'{name} {name}', 'chat_wake')))
     if product in product_wake and keyword_barge:
+        # The last two aliases are spoken by the bundled onboarding audio.
         phrases.extend((phrase, 'interrupt') for phrase in (
-            'ting', 'ting yi xia', 'deng yi xia', 'bie shuo hua',
-            'bie shuo le', 'xian bie shuo', 'ni hao', 'wo you wen ti',
-            'wo yao shuo hua'))
-        # These commands also match phrases inside MultiNet7 output.
-        phrases.extend((phrase, 'interrupt') for phrase in (
-            'deng', 'bie', 'man', 'zan', 'shou', 'xiu', 'xian ting',
-            'ni deng yi xia', 'man yi dian', 'zan ting', 'shou yi shou',
-            'xiu xi yi xia', 'bie ji', 'xian ting wo shuo',
-            'ting wo shuo', 'rang wo shuo', 'wo lai shuo'))
+            'deng', 'shuo', 'wei', 'ni hao', 'deng yi xia', 'wo yao shuo hua'))
     catalog = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            'main', 'boards', 'common', 'wzh', 'wzh_body_phrases.inc')
     pattern = re.compile(r'WZH_BODY_PHRASE\((\d+), "([a-z_]+)", "([^"]+)", "([a-z ]+)"\)')
@@ -66,18 +72,6 @@ def wzh_offline_commands(product=None, keyword_barge=False):
             mask, action, _, pinyin = row.groups()
             if int(mask) & masks[product]:
                 phrases.append((pinyin, action))
-    if product in product_wake and keyword_barge:
-        alias_path = os.path.join(os.path.dirname(catalog), 'wzh_tail_interrupt_phrases.inc')
-        with open(alias_path, encoding='utf-8') as source:
-            for line in source:
-                match = re.fullmatch(r'WZH_INTERRUPT_PHRASE\("([a-z ]+)"\)', line.strip())
-                if not match:
-                    raise ValueError(f'Invalid WZH interrupt phrase: {line.strip()}')
-                phrase = match[1]
-                if 'xiao wu' in phrase:
-                    phrase = phrase.replace('xiao wu', {'crawl': 'xiao hua', 'tail': 'xiao wu',
-                                                        'dinosaur': 'xiao wei'}[product])
-                phrases.append((phrase, 'interrupt'))
     commands = {}
     for phrase, action in phrases:
         if len(phrase.encode('ascii')) > 63:
@@ -961,6 +955,8 @@ def main():
     parser.add_argument('--esp_sr_model_path', help='Path to ESP-SR model directory')
     parser.add_argument('--noto_fonts_path', help='Path to noto-fonts component directory')
     parser.add_argument('--extra_files', help='Path to extra files directory to be included in assets')
+    parser.add_argument('--wakenet_model',
+                        help='WakeNet model the board requires; overrides CONFIG_SR_WN_* selection')
     
     args = parser.parse_args()
     
@@ -985,12 +981,16 @@ def main():
     # Read wake word type configuration from sdkconfig
     wake_word_config = read_wake_word_type_from_sdkconfig(args.sdkconfig)
     local_command_config = read_local_command_config(args.sdkconfig)
-    if local_command_config and not (wake_word_config['use_afe_wake_word'] or
-                                     wake_word_config['use_custom_wake_word']):
-        raise ValueError('WZH offline commands require AFE WakeNet or custom MultiNet wake-up')
     
     # Read SR models from sdkconfig
     wakenet_model_names = read_wakenet_from_sdkconfig(args.sdkconfig)
+    if args.wakenet_model:
+        # The board decides the wake phrase. Ignore any model left behind in
+        # sdkconfig by another product instead of packaging both.
+        if wakenet_model_names != [args.wakenet_model]:
+            print(f"  board wake model {args.wakenet_model} overrides "
+                  f"sdkconfig selection {wakenet_model_names or 'none'}")
+        wakenet_model_names = [args.wakenet_model]
     multinet_model_names = read_multinet_from_sdkconfig(args.sdkconfig)
     neural_model_paths = get_neural_model_paths(args.sdkconfig, args.esp_sr_model_path)
     
@@ -1009,7 +1009,7 @@ def main():
         print("Error: MultiNet wake-up/local commands enabled without a MultiNet model")
         sys.exit(1)
     
-    # Local commands coexist with AFE WakeNet and need their own MultiNet model.
+    # Offline commands can use MultiNet without a wake-word detector.
     if needs_multinet:
         multinet_model_paths = get_multinet_model_paths(multinet_model_names, args.esp_sr_model_path)
         if len(multinet_model_paths) != len(multinet_model_names):

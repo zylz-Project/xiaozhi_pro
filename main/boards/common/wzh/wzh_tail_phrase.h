@@ -56,8 +56,12 @@ inline std::array<float, 3> TailPhrase(float progress, unsigned variant, float d
     }
     const float accent = variant % 4;
     const float head_role = variant % 4 < 2 ? 1.f : -1.f;
-    // Complete looks to both sides, without the previous 0.72 attenuation.
-    const float head = (58 + accent * (2.f / 3)) * std::sin(tau * p);
+    // One look in each direction while the plume can make several sweeps.
+    // Some phrases linger facing the hand, others take longer to turn toward it.
+    constexpr float gaze_shape[] = {.34f, -.18f, .18f, -.28f};
+    const float gaze = std::sin(tau * p);
+    const float head =
+        (58 + accent * (2.f / 3)) * gaze * (1.f + gaze_shape[variant % 4] * (1.f - gaze * gaze));
     const float vertical_span = 140 + 28 * std::clamp((float(duration_ms) - 2550) / 450, 0.f, 1.f);
     return {std::clamp(90 + direction * head_role * head, kPandaHeadMin, kPandaHeadMax),
             std::clamp(90 + direction * (83 + accent / 3) * lateral, 6.f, 174.f),

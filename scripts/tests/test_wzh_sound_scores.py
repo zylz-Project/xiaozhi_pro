@@ -49,16 +49,36 @@ int main(){
     std::vector<File> files;
     for(int i=0;i<32;++i){File f{};std::snprintf(f.name,64,"file%02d",i);files.push_back(f);}
     wzh::SoundCoverage bag;
+    wzh::SoundCoverage<32> paired;
+    wzh::SoundCoverage<128,32> flash;
     for(int cycle=0;cycle<4;++cycle){
         std::vector<std::string> chosen;
         for(int i=0;i<32;++i){
-            int n=bag.Select(files,17U*i+unsigned(cycle));assert(n>=0);
+            const auto random=17U*i+unsigned(cycle);
+            int n=bag.Select(files,random);assert(n>=0);
+            assert(paired.Select(files,random)==n&&flash.Select(files,random)==n);
             const std::string name=files[n].name;
             assert(std::find(chosen.begin(),chosen.end(),name)==chosen.end());
             assert(bag.Select(files,17U*i+unsigned(cycle))==n); // rejected queue consumes nothing
             bag.Remember(files,files[n].name);chosen.push_back(name);
+            paired.Remember(files,files[n].name);
+            flash.Remember(files,files[n].name);
             std::reverse(files.begin(),files.end());
         }
+    }
+    // Flash replacement can accumulate history beyond the current 32 entries.
+    wzh::SoundCoverage original;
+    wzh::SoundCoverage<128,32> rotating_flash;
+    for(unsigned i=0;i<31;++i){
+        original.Remember(files,files[i].name);
+        rotating_flash.Remember(files,files[i].name);
+    }
+    for(unsigned i=0;i<110;++i){
+        std::snprintf(files.back().name,64,"replacement%03u",i);
+        const auto n=original.Select(files,17U*i);
+        assert(n>=0&&rotating_flash.Select(files,17U*i)==n);
+        original.Remember(files,files[n].name);
+        rotating_flash.Remember(files,files[n].name);
     }
     files={File{"call1"},File{"call2"},File{"long ambience",10,"ambient"}};
     wzh::SoundCoverage panda;
@@ -72,7 +92,7 @@ int main(){
 }
 '''.replace('#include <cstdio>','#include <cstdio>\n#include <string>'))
 
-    def test_every_sensor_has_a_bounded_varied_real_sound_pool(self):
+    def test_every_sensor_has_two_real_pack_files(self):
         manifest = json.loads((ROOT/'docs/wzh/data/sound_pack.json').read_text())
         for product in ['crawling_panda','dinosaur']:
             entries = ['{'+json.dumps(f['name'],ensure_ascii=False)+'}' for f in manifest
@@ -94,7 +114,9 @@ int main(){
             selector.Remember(files[first].name);
             int second=selector.Select(files,interaction,random);assert(second>=0&&second!=first);
         }
-        assert(choices.size()>=2&&choices.size()<=5);
+        // The curated pair still leads, but the pool also admits semantic
+        // matches so repeated touches do not ping-pong between two clips.
+        assert(choices.size()>=2);
     }
 }
 '''.replace('__FILES__',','.join(entries)))
@@ -118,25 +140,74 @@ int main(){
     ++sound.sequence;assert(motion.Update(sound,PetMechanism::kTail,rest,740,out,powered));
     sound.playing=false;
     assert(!motion.Update(sound,PetMechanism::kTail,rest,6000,out,powered)||out==rest);
+    // Start after the interaction finishes, including across tick wraparound.
     AutoplayCadence cadence;uint32_t now=UINT32_MAX-5000;
-    assert(!cadence.Due(now,true,0));
-    cadence.ObservePlayback(now,false);
-    assert(!cadence.Due(now+1999,true,0));assert(cadence.Due(now+2000,true,0));
-    cadence.ObservePlayback(now+2000,true);
-    assert(!cadence.Due(now+8000,true,0));
-    cadence.ObservePlayback(now+8000,false);
-    assert(!cadence.Due(now+9999,true,0));assert(cadence.Due(now+10000,true,0));
-    cadence.SetPaused(now+10000,true);
-    assert(!cadence.Due(now+140000,true,0));
-    cadence.SetPaused(now+150000,false);
-    assert(cadence.InShow());
-    assert(!cadence.Due(now+260000,true,0));
-    assert(!cadence.InShow() && !cadence.Legacy());
-    assert(cadence.Due(now+290000,true,0));
-    cadence.Due(now+440000,true,0);
-    assert(cadence.Legacy());
-    cadence.Engage(now+440000,0,true);
-    assert(cadence.InShow() && !cadence.Due(now+440001,true,0));
+    assert(!cadence.Due(now,true,0)&&cadence.InShow());
+    cadence.ObservePlayback(now,true,0);
+    cadence.ObservePlayback(now+4000,false,0);
+    now+=4000;
+    assert(!cadence.Due(now+1999,true,0)&&cadence.Due(now+2000,true,0));
+    cadence.Busy(now+2000,1000);
+    assert(!cadence.Due(now+4999,true,0)&&cadence.Due(now+5000,true,0));
+
+    // Middle phase starts at minute two and waits a full 30 seconds.
+    const uint32_t spaced=now+120000;
+    assert(!cadence.Due(spaced,true,0)&&!cadence.InShow()&&!cadence.Legacy());
+    assert(!cadence.Due(spaced+29999,true,0));
+    assert(cadence.Due(spaced+30000,true,0));
+    cadence.Busy(spaced+30000,0);
+    cadence.ObservePlayback(spaced+30000,true,0);
+    assert(!cadence.Due(spaced+65000,true,0)); // Audio/motion still owns the lane.
+    cadence.ObservePlayback(spaced+65000,false,0);
+    assert(!cadence.Due(spaced+94999,true,0));
+    assert(!cadence.Due(spaced+95000,false,0));
+    assert(cadence.Due(spaced+95020,true,0)); // A momentary busy tick does not reset the gap.
+    cadence.Busy(spaced+95020,0);
+    cadence.ObservePlayback(spaced+95020,true,0);
+    cadence.ObservePlayback(spaced+100000,false,0);
+    // At minute five, the legacy gap is measured from the last show's end.
+    assert(!cadence.Due(now+299999,false,0)&&!cadence.Legacy());
+    assert(!cadence.Due(now+300000,true,0)&&cadence.Legacy());
+    assert(!cadence.Due(now+339999,true,0)&&cadence.Due(now+340000,true,0));
+
+    // A new interaction resets either phase to the two-minute opening.
+    const uint32_t reengage=now+340000;
+    cadence.Engage(reengage,0);
+    cadence.ObservePlayback(reengage,true,0);
+    cadence.ObservePlayback(reengage+1000,false,0);
+    assert(cadence.InShow()&&cadence.Due(reengage+3000,true,0));
+
+    // Dinosaur counts the interaction itself. A clip that crosses minute two
+    // cannot consume the new 30-second gap even if its audio is already over.
+    AutoplayCadence inclusive;inclusive.Engage(1000,0,true);
+    inclusive.ObservePlayback(1000,true,0);
+    inclusive.ObservePlayback(11000,false,0);
+    assert(inclusive.Due(13000,true,0));
+    inclusive.ObservePlayback(119000,true,0);
+    assert(!inclusive.Due(121000,true,0)&&!inclusive.InShow());
+    inclusive.ObservePlayback(125000,false,0);
+    assert(!inclusive.Due(154999,true,0)&&inclusive.Due(155000,true,0));
+
+    // Conversation and protection pause both the active window and its gap.
+    AutoplayCadence paused;
+    assert(!paused.Due(1000,true,0));
+    paused.ObservePlayback(1000,false,0);
+    paused.SetPaused(2000,true);
+    assert(!paused.Due(202000,true,0));
+    paused.SetPaused(202000,false);
+    paused.Due(320999,true,0);assert(paused.InShow());
+    assert(!paused.Due(321000,true,0)&&!paused.InShow());
+    paused.SetPaused(331000,true);
+    paused.SetPaused(341000,false);
+    assert(!paused.Due(360999,true,0)&&paused.Due(361000,true,0));
+
+    // Busy before the first eligible tick does not engage the show.
+    AutoplayCadence delayed;delayed.Busy(10,0);
+    assert(!delayed.Due(200000,true,0)&&delayed.InShow());
+    delayed.ObservePlayback(200000,false,0);
+    assert(!delayed.Due(201999,true,0)&&delayed.Due(202000,true,0));
+    IdleCadence idle;idle.Busy(now,0);
+    assert(!idle.Due(now+119999,true,0)&&idle.Due(now+120000,true,0));
     uint8_t p60[]={24},p20[]={0x98},p120[]={25},bad[]={3,0};
     assert(OpusPacketDurationMs(p60,1)==60&&OpusPacketDurationMs(p20,1)==20);
     assert(OpusPacketDurationMs(p120,1)==120);
@@ -162,15 +233,17 @@ int main(){
 struct AudioStreamPacket{};
 constexpr unsigned MAX_DECODE_PACKETS_IN_QUEUE=1;
 struct AudioService{
+    enum class PlaybackSource { kRegular,kShutdown };
     std::mutex audio_queue_mutex_;
     std::condition_variable audio_queue_cv_;
     std::deque<std::unique_ptr<AudioStreamPacket>>audio_decode_queue_;
     std::atomic<bool>service_stopped_{false};
-    bool playback_drained_notified_=true;
+    bool playback_drained_notified_=true,shutdown_playback_=false,playback_input_finished_=false;
     uint32_t playback_generation_=7,decode_queue_full_count_=0;
     size_t max_decode_packets_=MAX_DECODE_PACKETS_IN_QUEUE;
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket>,bool,
-        std::optional<uint32_t> expected_generation=std::nullopt);
+        std::optional<uint32_t> expected_generation=std::nullopt,
+        PlaybackSource source=PlaybackSource::kRegular);
 };
 '''+method+r'''
 int main(){
@@ -218,7 +291,7 @@ struct AudioPlayer{
     std::atomic<SoundKind>motion_kind_{SoundKind::kCall};
     std::atomic<int64_t>local_pcm_start_us_{0},tts_updated_us_{0};
     MotionData GetMotionData()const;
-    void FeedTtsLevel(float,float);
+    void FeedTtsLevel(float,float,bool=false);
 };
 '''+methods+r'''
 int main(){
@@ -233,6 +306,8 @@ int main(){
     player.local_pcm_start_us_=0;player.local_packet_ms_=20;player.motion_sequence_=2;
     now+=1000000;player.FeedTtsLevel(.1f,.1f);
     assert(player.GetMotionData().elapsed_ms==20&&player.GetMotionData().sequence==2);
+    player.local_pcm_start_us_=0;player.FeedTtsLevel(.1f,.1f,true);
+    assert(player.GetMotionData().elapsed_ms==0); // Dinosaur publishes at the start of the write.
     player.is_playing_=false;player.local_pcm_start_us_=0;player.FeedTtsLevel(.5f,.5f);
     assert(!player.GetMotionData().audible); // Unrelated TTS cannot start a local score.
 }

@@ -37,9 +37,9 @@ class AliVoiceEnrollment {
 public:
  std::mutex mutex_;std::atomic<int64_t> selection_deadline_us_{0};std::atomic<uint32_t> generation_{1};
  std::atomic<bool> active_{true};bool selection_task_=true;std::string selection_text_;void* task_=(void*)1;
- std::function<void(bool)> complete_;bool answer=true;
+ std::function<void(bool)> complete_;bool answer=true;int cues=0;
  bool Speak(const char* t,uint32_t){spoken.emplace_back(t);return answer;}
- bool PlayLocalCue(uint32_t){return true;}
+ bool PlayLocalCue(uint32_t){++cues;return true;}
  bool SelectionPending()const;void RunSelection(uint32_t,const std::string&);
 };
 ''' + methods + r'''
@@ -48,6 +48,7 @@ int main(){using namespace voice_tts;
  AliVoiceEnrollment a;int finished=0;a.complete_=[&](bool ok){assert(ok);++finished;};
  a.RunSelection(1,"切换音色");assert(finished==1 && a.SelectionPending());
  assert(spoken.size()==1 && spoken[0].find("妈妈")!=std::string::npos && spoken[0].find("龙安欢")!=std::string::npos);
+ assert(spoken[0].find(kNativeVoiceName)!=std::string::npos);
  a.active_=true;a.complete_=[&](bool ok){assert(ok);++finished;};
  a.RunSelection(1,"请使用妈妈的声音");assert(current=="voice-long"&&!a.SelectionPending()&&finished==2);
  assert(spoken.back().find("切换音色完成")!=std::string::npos);
@@ -55,6 +56,9 @@ int main(){using namespace voice_tts;
  now_us+=60000001;assert(!a.SelectionPending());
  a.active_=true;a.complete_=[&](bool ok){assert(!ok);};a.RunSelection(1,"没有这个人");
  assert(current=="voice-long"&&spoken.back().find("没有找到")!=std::string::npos);
+ load_ok=false;const auto previous_spoken=spoken.size();
+ a.active_=true;a.complete_=[&](bool ok){assert(ok);};a.RunSelection(1,"请切回小智原声。");
+ assert(current==kNativeVoiceId&&!a.SelectionPending()&&a.cues==1&&spoken.size()==previous_spoken);
 }
 '''
         with tempfile.TemporaryDirectory() as d:

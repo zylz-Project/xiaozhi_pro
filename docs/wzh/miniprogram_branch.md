@@ -9,7 +9,8 @@
 空闲。可选 `CONFIG_WZH_MEMORY_DIAGNOSTICS` 包含这些数值并增加运行开销；电源键
 异常日志区分采样间隔与 ADC 耗时。BLE 通知保留警告与错误，减少高频 INFO 输出。
 
-音色任务的 PSRAM 栈、Flash 调度器与双向流式 TTS 均为独立实验开关，默认关闭。
+默认的阿里语音合成任务采用参考版 PSRAM 栈。常驻合成任务、供复刻和选音使用的
+Flash 调度器，以及双向流式 TTS 均为独立实验开关，默认关闭。
 开启 Flash 调度器前须验证 NVS、OTA、外部 Flash、断电恢复及低内存失败路径；
 编译通过和模拟测试不等同于三款硬件验收。更详细的方案和实测边界见
 `docs/wzh/audio/voice_memory_latency_strategy.md`。

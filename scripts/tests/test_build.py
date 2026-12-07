@@ -757,27 +757,25 @@ class BuildOptionTests(unittest.TestCase):
             ],
         )
 
-    def test_product_default_wake_word_and_cli_override_reach_configuration(self):
-        for override, expected in [(None, 'WN9_XIAOLONGXIAOLONG_TTS'),
-                                   ('wn9_jarvis_tts', 'WN9_JARVIS_TTS')]:
-            with (
-                self.subTest(override=override),
-                mock.patch.object(build, '_prepare_target'),
-                mock.patch.object(build, '_configure_build') as configure,
-                mock.patch.object(build, '_validate_configured_symbols') as validate,
-                mock.patch.object(build, '_run_idf'),
-                mock.patch.object(build, 'merge_bin'),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                build.build_board('wzh_dinosaur', name_filter='wzh-dinosaur', wake_word=override)
-                options = configure.call_args.args[1]
-                self.assertIn('CONFIG_USE_AFE_WAKE_WORD=y', options)
-                self.assertIn('CONFIG_USE_CUSTOM_WAKE_WORD=n', options)
-                self.assertIn('CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n', options)
-                self.assertEqual([option for option in options
-                                  if option.startswith('CONFIG_SR_WN_') and option.endswith('=y')],
-                                 [f'CONFIG_SR_WN_{expected}=y'])
-                self.assertIn(f'CONFIG_SR_WN_{expected}', validate.call_args.args[0])
+    def test_wzh_build_keeps_offline_commands_without_a_wake_word(self):
+        with (
+            mock.patch.object(build, '_prepare_target'),
+            mock.patch.object(build, '_configure_build') as configure,
+            mock.patch.object(build, '_validate_configured_symbols') as validate,
+            mock.patch.object(build, '_run_idf'),
+            mock.patch.object(build, 'merge_bin'),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            build.build_board('wzh_dinosaur', name_filter='wzh-dinosaur')
+            options = configure.call_args.args[1]
+            self.assertIn('CONFIG_USE_AFE_WAKE_WORD=n', options)
+            self.assertIn('CONFIG_WZH_OFFLINE_COMMANDS=y', options)
+            self.assertIn('CONFIG_WZH_DINO_KEYWORD_BARGE_IN=y', options)
+            self.assertIn('CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n', options)
+            self.assertIn('CONFIG_WAKE_WORD_DISABLED', validate.call_args.args[0])
+            with self.assertRaisesRegex(ValueError, 'offline commands without a wake word'):
+                build.build_board('wzh_dinosaur', name_filter='wzh-dinosaur',
+                                  wake_word='wn9_jarvis_tts')
 
     def test_configured_build_options_are_verified(self):
         previous_cwd = Path.cwd()
@@ -1015,6 +1013,8 @@ class ZipTests(unittest.TestCase):
                 Path("releases").mkdir()
                 output = Path("releases/v1.2.3_test-board.zip")
                 output.write_bytes(b"stale zip")
+                previous = Path("releases/v1.2.2_test-board.zip")
+                previous.write_bytes(b"previous release")
 
                 build.zip_bin("test-board", "1.2.3")
 
@@ -1023,6 +1023,12 @@ class ZipTests(unittest.TestCase):
                         archive.read("merged-binary.bin"),
                         b"new firmware",
                     )
+                self.assertEqual(previous.read_bytes(), b"previous release")
+                published = output.read_bytes()
+                Path("build/merged-binary.bin").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    build.zip_bin("test-board", "1.2.3")
+                self.assertEqual(output.read_bytes(), published)
         finally:
             os.chdir(previous_cwd)
 

@@ -17,28 +17,13 @@ bool Contains(const char* text, const char* token) {
 
 bool PandaAudio::Initialize() {
     if (!store_.Init()) {
-        ESP_LOGI(TAG, "使用预置调校音画配套");
+        ESP_LOGW(TAG, "外部音频 Flash 暂不可用；预置调校音画配套仍可使用");
     }
     if (!wzh::AudioPlayer::Start(&store_)) {
         return false;
     }
     ESP_LOGI(TAG, "已加载 %d 个离线声音", store_.file_count());
     return true;
-}
-
-const char* PandaAudio::SoundName(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? file->name : "???";
-}
-
-int PandaAudio::SoundDurationMs(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? static_cast<int>(file->duration_ms) : 0;
-}
-
-const char* PandaAudio::SoundCategory(int index) const {
-    const auto* file = store_.PeekFile(index);
-    return file != nullptr ? file->category : "???";
 }
 
 int PandaAudio::SelectFile(PandaAction action) const {

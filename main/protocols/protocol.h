@@ -2,14 +2,11 @@
 #define PROTOCOL_H
 
 #include <cJSON.h>
-#include <sdkconfig.h>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
-#if CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY
-#include <cstdlib>
-#include <span>
-#endif
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,18 +18,9 @@ struct AudioStreamPacket {
     uint32_t timestamp = 0;
     std::vector<uint8_t> payload;
     OpusStreamMetadata stream;  // Local-only; default network packets are unchanged.
-#if CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY
-    struct FreeBytes {
-        void operator()(uint8_t* bytes) const { std::free(bytes); }
-    };
-    std::unique_ptr<uint8_t, FreeBytes> external_opus;
-    size_t external_opus_size = 0;
-
-    std::span<const uint8_t> OpusBytes() const {
-        return external_opus ? std::span<const uint8_t>(external_opus.get(), external_opus_size)
-                             : std::span<const uint8_t>(payload);
-    }
-#endif
+    // Number of downlink packets missing immediately before this one. Only the
+    // RTP-style UDP transport can know this; other transports leave it 0.
+    uint8_t missing_before = 0;
 };
 
 struct BinaryProtocol2 {
@@ -65,7 +53,7 @@ public:
 
     inline int server_sample_rate() const { return server_sample_rate_; }
     inline int server_frame_duration() const { return server_frame_duration_; }
-    inline const std::string& session_id() const { return session_id_; }
+    std::string session_id() const;
 
     void OnIncomingAudio(std::function<void(std::unique_ptr<AudioStreamPacket> packet)> callback);
     void SetIncomingAudioFilter(std::function<bool()> filter);
@@ -77,17 +65,27 @@ public:
     void OnDisconnected(std::function<void()> callback);
 
     virtual bool Start() = 0;
+    // Protocols with a persistent control connection can lose it after Start().
+    virtual bool IsReady() const { return true; }
+    virtual void OnNetworkLost() {}
+    virtual void OnNetworkReady() {}
+    // Called on the application task. Returns true when the continuation was queued.
+    virtual bool DeferUntilReconnectFinishes(std::function<void()>) { return false; }
     virtual bool OpenAudioChannel() = 0;
     virtual void CloseAudioChannel(bool send_goodbye = true) = 0;
+    // Close connections before replacing this protocol on a transport switch.
+    virtual void CloseTransport() { CloseAudioChannel(false); }
     virtual bool IsAudioChannelOpened() const = 0;
-    virtual bool SendAudio(const AudioStreamPacket& packet) = 0;
-    virtual bool CanRetryUplinkAudio() const { return false; }
+    virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
     virtual void SendWakeWordDetected(const std::string& wake_word);
     bool SendListenText(const std::string& text);
     virtual void SendStartListening(ListeningMode mode);
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
+    // Bytes added by SendMcpMessage() around the JSON-RPC payload. MCP pages
+    // use this to keep the final modem write inside its payload limit.
+    size_t GetMcpWireOverhead() const;
 
 protected:
     bool WantsIncomingAudio() const;
@@ -102,14 +100,18 @@ protected:
 
     int server_sample_rate_ = 24000;
     int server_frame_duration_ = 60;
-    bool error_occurred_ = false;
-    std::string session_id_;
-    std::chrono::time_point<std::chrono::steady_clock> last_incoming_time_;
+    std::atomic<bool> error_occurred_{false};
+    std::atomic<std::chrono::steady_clock::time_point> last_incoming_time_{};
 
     virtual bool SendText(const std::string& text) = 0;
     virtual void SetError(const std::string& message);
     virtual bool IsTimeout() const;
-    static void AddTextFontCapabilities(cJSON* root);
+    void SetSessionId(std::string id);
+    static std::string BuildHelloMessage(const char* transport, int version, int frame_duration);
+
+private:
+    mutable std::mutex session_mutex_;
+    std::string session_id_;
 };
 
 #endif  // PROTOCOL_H

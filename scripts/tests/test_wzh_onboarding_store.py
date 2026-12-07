@@ -69,6 +69,19 @@ int main(){
  for(int i=6;i<13;++i)reboot.Finish(true);
  assert(SaveOnboardingProgress(reboot));assert(store[key(2,"setup_guide")][0]==1);
  OnboardingProgress again;assert(LoadOnboardingProgress(again)&&again.Done()&&again.step==13);
+ assert(store.at(key(1,"progress"))[0]==3);
+ // Both reference v3 and mini-program v2 records may describe a finished guide.
+ for(uint8_t version:{2,3}){
+  store[key(1,"progress")][0]=version;
+  const int writes=commits;
+  OnboardingProgress saved;
+  assert(PeekOnboardingProgress(saved)&&saved.Done()&&saved.step==13);
+  assert(LoadOnboardingProgress(saved)&&saved.Done()&&saved.step==13&&commits==writes);
+ }
+ // An interrupted online step written by the reference firmware resumes.
+ store[key(1,"progress")]={3,1,9,1,0xff,0x01,0,0};
+ assert(PeekOnboardingProgress(again)&&again.step==9&&again.attempts==1);
+ assert(LoadOnboardingProgress(again)&&again.step==9&&again.attempts==1);
  store.clear();store[key(2,"setup_guide")]={1};OnboardingProgress legacy;
  assert(LoadOnboardingProgress(legacy)&&legacy.Done());
  store.erase(key(2,"setup_guide"));

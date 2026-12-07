@@ -8,6 +8,7 @@ import argparse
 import re
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 # Switch to project root directory
@@ -69,16 +70,16 @@ def merge_bin(preview: bool = False) -> None:
 
 
 def zip_bin(name: str, version: str) -> None:
-    """Zip build/merged-binary.bin to releases/v{version}_{name}.zip"""
+    """Publish a complete flash archive in releases/."""
     out_dir = Path("releases")
     out_dir.mkdir(exist_ok=True)
     output_path = out_dir / f"v{version}_{name}.zip"
 
-    if output_path.exists():
-        output_path.unlink()
-
-    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zipf:
-        zipf.write("build/merged-binary.bin", arcname="merged-binary.bin")
+    with TemporaryDirectory(dir=out_dir) as staging:
+        staged = Path(staging) / "firmware.tmp"
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as zipf:
+            zipf.write("build/merged-binary.bin", arcname="merged-binary.bin")
+        staged.replace(output_path)
     print(f"zip bin to {output_path} done")
 
 
@@ -1109,6 +1110,10 @@ def build_board(
                 wake_word_options,
                 wake_word_symbols,
             ) = _wake_word_sdkconfig_options(variant_wake_word, target)
+            if board_type in {"wzh_crawlPanda", "wzh_tailRedPanda", "wzh_dinosaur"} and (
+                selected_wake_word != "disabled"
+            ):
+                raise ValueError("WZH builds use offline commands without a wake word")
             user_options.extend(wake_word_options)
             validation_symbols.append((wake_word_symbols, "--wake-word/default_wake_word"))
 

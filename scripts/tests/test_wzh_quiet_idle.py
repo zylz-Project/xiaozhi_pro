@@ -128,7 +128,7 @@ int main(){
 #include <mutex>
 #include "wzh_pet_behavior.h"
 #include "wzh_posture_input.h"
-uint32_t now=0;int gestures=0;
+uint32_t now=0;int gestures=0,fall_transitions=0;
 struct Done{};
 template<class... T>void log_stub(const T&...){}
 #define ESP_LOGI(...) log_stub(__VA_ARGS__)
@@ -136,7 +136,10 @@ template<class... T>void log_stub(const T&...){}
 #define ESP_LOGD(...) log_stub(__VA_ARGS__)
 int gpio_get_level(int){return 1;} // Boot-high PIR also must not surprise on recovery.
 int64_t esp_timer_get_time(){return int64_t(now)*1000;}
-void vTaskDelay(uint32_t ms){now+=ms;if(now>35000)throw Done{};}
+void vTaskDelay(uint32_t ms){
+    if(now==3020||now==4520)now+=160;
+    now+=ms;if(now>35000)throw Done{};
+}
 #define pdMS_TO_TICKS(ms) (ms)
 void i2c_master_bus_rm_device(void*){}
 void i2c_del_master_bus(void*){}
@@ -144,8 +147,15 @@ namespace wzh {
 const char* kTag="test";constexpr int kFalling=4;
 int Orientation(int,int,int){return 4;}
 struct Output{
+    bool falling=false;
     bool blocked(){return now<25000;} // Startup/low voltage prevents all gestures.
-    bool powered(){return false;}unsigned faults(){return 0;}void SetFault(int,bool){}
+    bool powered(){return false;}unsigned faults(){return falling?kFalling:0;}
+    void SetFault(int fault,bool enabled){
+        assert(fault==kFalling);
+        if(falling==enabled)return;
+        falling=enabled;++fall_transitions;
+        assert(now==(enabled?4040u:5180u)); // A sample gap resets both confirmation streaks.
+    }
 };
 struct Sensors{
     enum class Event{kHuman,kPickedUp,kShaken,kFlipped,kPutDown};
@@ -160,6 +170,7 @@ struct Sensors{
     bool InitializeAccelerometer(int,int){return true;}
     bool Read(uint8_t,uint8_t* bytes,size_t){
         int x=now>=1000?1000:0,z=now>=1000?0:1000;
+        if(now==3000||now==3020||now==3200||(now>=4000&&now<=4040))x=z=0;
         if(now>=30000&&now<30100)x=now/20%2?1500:-1500;
         const int axes[]={x,0,z};
         for(int i=0;i<3;++i){
@@ -178,7 +189,7 @@ int main(){
         assert(now>=30000&&event==wzh::Sensors::Event::kShaken);++gestures;return true;
     };
     try{sensor.Task();}catch(Done&){}
-    assert(gestures==1&&sensor.status_.accelerometer);
+    assert(gestures==1&&sensor.status_.accelerometer&&fall_transitions==2);
 }
 ''')
 
@@ -194,30 +205,52 @@ template<class... T>void log_stub(const T&...){}
 #define ESP_LOGW(...) log_stub(__VA_ARGS__)
 #define ESP_LOGD(...) log_stub(__VA_ARGS__)
 constexpr int ESP_OK=0,TOUCH_ADC_CHANNEL=4;
+constexpr uint8_t kSw4Mask=0x08;
 const char* TAG="test";
-int voltage=410;bool failed=false;
+int voltage=410;bool failed=false;uint32_t now=0;
 int adc_oneshot_read(int,int,int* sample){*sample=voltage;return failed?-1:ESP_OK;}
 int AdcToMv(int,int raw){return raw;}
+int idle_updates=0;
+namespace wzh { void NotifyIdleInteraction(){++idle_updates;} }
 struct Power{
     int adc_=0,touch_adc_cali_=0;
-    std::atomic<int>touch_voltage_mv_{0},touch_code_{0};
-    std::atomic<bool>touch_valid_{false},touch_hook_ready_{true};
+    std::atomic<int>touch_voltage_mv_{0},touch_code_{-1};
+    std::atomic<bool>touch_hook_ready_{true};
     wzh::TouchInputFilter touch_filter{5};
-    std::function<void(uint8_t,uint8_t,uint8_t)>touch_hook_;
+    bool isolate_sw4=false;
+    bool IsSw4Isolated()const{return isolate_sw4;}
+    std::function<void(uint8_t,bool)>touch_hook_;
     void Step(){__STEP__}
 };
 int main(){
-    Power power;wzh::PetBehavior pet;uint32_t now=0;int replies=0,cancels=0;
-    power.touch_hook_=[&](uint8_t code,uint8_t,uint8_t){pet.Touch(code,now);if(code==0xFF)++cancels;};
+    Power power;wzh::PetBehavior pet;int replies=0,cancels=0;
+    int starts=0;
+    power.touch_hook_=[&](uint8_t code,bool start){pet.Touch(code,now,start);starts+=start;if(code==0xFF)++cancels;};
     auto sample=[&](int mv,int count){voltage=mv;for(int i=0;i<count;++i){
         now+=20;power.Step();if(pet.PollTouch(now)!=wzh::TouchResponse::kNone)++replies;
     }};
-    sample(410,200);assert(replies==0); // Stuck high on boot is status, not a press.
-    sample(0,5);sample(410,5);assert(replies==1);
-    failed=true;sample(410,5);assert(cancels==1&&!power.touch_valid_.load());
-    failed=false;sample(410,200);assert(replies==1); // No phantom held/released event.
-    sample(0,5);sample(410,5);assert(replies==2);
-    sample(0,5);sample(410,2);sample(0,5);assert(replies==2); // Short glitch rejected.
+    assert(power.touch_code_.load()==-1);
+    sample(1629,200);assert(replies==0&&power.touch_code_.load()==8); // SW4 held at boot.
+    sample(0,19);sample(1632,5);assert(replies==0); // 360 ms does not re-arm.
+    sample(0,21);sample(1629,5);assert(replies==1);
+    for (const int dropout_samples : {5,10,15}) {
+        sample(0,dropout_samples);
+        sample(1632,50);
+        assert(power.touch_code_.load()==8&&replies==1);
+    }
+    sample(0,5);now+=200;sample(0,5);
+    sample(1632,5);assert(replies==1&&cancels==1); // A sampling gap cancels the contact.
+    sample(1800,5);sample(1632,5);sample(1632,600);
+    assert(replies==1&&starts==1&&idle_updates==1); // Bit drift and long contact.
+    failed=true;sample(410,5);assert(cancels==2&&power.touch_code_.load()==-1);
+    failed=false;sample(410,4);assert(power.touch_code_.load()==-1);
+    sample(410,200);assert(replies==1); // No phantom held/released event.
+    sample(0,21);sample(410,5);assert(replies==2);
+    sample(0,21);sample(410,2);sample(0,21);assert(replies==2); // Short glitch rejected.
+    sample(950,4);assert(power.touch_code_.load()==0);
+    sample(950,1);assert(power.touch_code_.load()==5); // SW1 and SW3 published together.
+    assert(replies==3&&starts==3&&idle_updates==3);
+    __ISOLATION__
 }
 '''
         for board, stem in BOARDS:
@@ -225,7 +258,17 @@ int main(){
             start = source.index('        // IO5 上')
             end = source.index('        // UI uses rest voltage;', start)
             with self.subTest(board=board):
-                self.run_cpp(harness.replace('__STEP__', source[start:end]))
+                isolation = r'''
+    power.isolate_sw4=true;
+    for (int i=0;i<10;++i) {sample(0,21);sample(1634,50);}
+    assert(power.touch_code_.load()==0&&power.touch_voltage_mv_.load()==1634&&replies==3);
+    sample(1810,5);assert(power.touch_code_.load()==1&&replies==4); // SW1 plus the stuck SW4.
+    sample(210,16);assert(replies==4); // SW4 flicker while SW1 remains pressed.
+    sample(1634,16);power.isolate_sw4=false;
+    sample(1634,40);assert(replies==4); // Enabling under a held contact waits for release.
+    sample(0,21);sample(1634,5);assert(replies==5);
+''' if board == 'wzh_tailRedPanda' else ''
+                self.run_cpp(harness.replace('__STEP__', source[start:end]).replace('__ISOLATION__', isolation))
 
     def test_echo_guard_covers_pending_output_decoder_tail_and_recent_pcm(self):
         source = (COMMON/'wzh_audio_player.cc').read_text()
@@ -268,28 +311,21 @@ int main(){
 #include <cstring>
 #include <string>
 #include "wzh_pet_behavior.h"
+#include "wzh_onboarding.h"
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
-namespace wzh { struct ProductConfig{const char* wake_phrase="test wake";};
-const ProductConfig& Product(){static ProductConfig p;return p;}
-enum class OnboardingEvent{kWake,kCommand};bool guide=false;int guide_events=0;
-bool OnboardingBlocksConversation(){return guide;}
-bool CaptureOnboardingInteraction(OnboardingEvent){return false;}
-void NotifyOnboarding(OnboardingEvent){++guide_events;} }
-struct Application{int wakes=0;std::string last;
- static Application& GetInstance(){static Application app;return app;}
- void WakeWordInvoke(const std::string& phrase){++wakes;last=phrase;}};
 enum class Action{kHappy,kAffection,kEat};using PandaAction=Action;using DinoAction=Action;
 enum class Body{kShakeHead,kLookLeft,kLookRight};using PandaBodyAction=Body;using DinoBodyAction=Body;
 struct Controller{
     int actions=0,bodies=0,controls=0;
+    bool conversation=false;
     wzh::PetControl last=wzh::PetControl::kNone;
     bool HandlePetControl(wzh::PetControl control,bool respond=true){
         (void)respond;
         if(control==wzh::PetControl::kNone)return false;
         last=control;++controls;return true;
     }
-    bool IsConversationActive(){return false;}
+    bool IsConversationActive(){return conversation;}
     void TriggerAction(Action,bool){++actions;}
     void TriggerBodyAction(Body){++bodies;}
     bool HandleBodyCommand(const std::string& name){
@@ -298,13 +334,19 @@ struct Controller{
     }
 };
 struct Audio{bool echo=true;void StopPlayback(){} bool LocalCommandEchoRisk(){return echo;}};
-struct Board{Controller controller_;Audio local_audio_;__ROUTE__};
+namespace wzh {struct ProductInfo{const char* wake_phrase="test";};ProductInfo Product(){return {};}}
+namespace wzh {void NotifyOnboarding(OnboardingEvent){}bool CaptureOnboardingInteraction(OnboardingEvent){return false;}bool OnboardingBlocksConversation(){return false;}void NotifyIdleInteraction(){}}
+struct Application{static Application& GetInstance(){static Application app;return app;}
+    void WakeWordInvoke(const std::string&){} };
+struct Power{int requests=0;void RequestShutdown(){++requests;}};
+struct Board{Controller controller_;Audio local_audio_;Power power_;__ROUTE__};
 int main(){
     Board board;
     for(auto command:{"local:happy","local:affection","local:eat","local:shake_head",
-                      "local:look_left","local:look_right","local:wake"})
+                      "local:look_left","local:look_right","local:wake","local:shutdown"})
         assert(board.HandleLocalVoiceCommand(command));
     assert(board.controller_.actions==0&&board.controller_.bodies==0&&board.controller_.controls==0);
+    assert(board.power_.requests==0);
     for(auto command:{"local:stop","local:quiet","local:rest","local:sleepy"})
         assert(board.HandleLocalVoiceCommand(command));
     assert(board.controller_.controls==4);
@@ -313,15 +355,15 @@ int main(){
         assert(board.controller_.last==wzh::PetControl::kWake);
     }
     board.local_audio_.echo=false;
-    wzh::guide=true;assert(board.HandleLocalVoiceCommand("local:chat_wake"));
-    assert(Application::GetInstance().wakes==0 && wzh::guide_events==1);
-    wzh::guide=false;
-    assert(board.HandleLocalVoiceCommand("local:chat_wake"));
-    assert(Application::GetInstance().wakes==1 && Application::GetInstance().last=="test wake");
     assert(board.HandleLocalVoiceCommand("local:happy"));
     assert(board.HandleLocalVoiceCommand("local:shake_head"));
     assert(board.HandleLocalVoiceCommand("local:wake"));
-    assert(board.controller_.actions==1&&board.controller_.bodies==1&&board.controller_.controls==9);
+    assert(board.controller_.actions==1&&board.controller_.bodies==1&&board.controller_.controls==8);
+    board.controller_.conversation=true;
+    assert(board.HandleLocalVoiceCommand("local:shutdown")&&board.power_.requests==0);
+    board.controller_.conversation=false;
+    assert(board.HandleLocalVoiceCommand("local:shutdown_later")&&board.power_.requests==0);
+    assert(board.HandleLocalVoiceCommand("local:shutdown")&&board.power_.requests==0);
 }
 '''
         for board, _ in BOARDS:

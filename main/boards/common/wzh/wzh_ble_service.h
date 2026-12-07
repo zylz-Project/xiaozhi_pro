@@ -59,6 +59,7 @@ private:
     static const struct ble_gatt_svc_def* ServiceTable();
 
     void StartAdvertising();
+    void OnDisconnected();
     void HandleLine(const char* line);
     void ResetSession();
 
@@ -107,6 +108,11 @@ private:
     std::atomic<uint16_t> conn_handle_{0xFFFF};
     std::atomic<uint16_t> mtu_{23};
     uint8_t own_addr_type_ = 0;
+    bool mini_program_connected_ = false;  // NimBLE host only.
+#if CONFIG_WZH_FACTORY_BLE
+    std::string_view factory_adv_name_;
+    bool factory_adv_next_ = false;
+#endif
     MessageBufferHandle_t rx_messages_ = nullptr;
     char* rx_frame_storage_ = nullptr;
     // NimBLE host tags each write with its connection generation. The worker

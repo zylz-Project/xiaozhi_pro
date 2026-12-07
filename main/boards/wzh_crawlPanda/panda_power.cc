@@ -13,6 +13,7 @@
 #include "assets/lang_config.h"
 #include "config.h"
 #include "wzh_fast_battery_start.h"
+#include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
 #include "wzh_power_startup.h"
 #include "wzh_system_prompts.h"
@@ -140,6 +141,11 @@ void PandaPower::RegisterShutdownHook(ShutdownHook hook) {
     shutdown_hook_ready_.store(true, std::memory_order_release);
 }
 
+void PandaPower::RegisterHoldFeedbackHook(ShutdownHook hook) {
+    hold_feedback_hook_ = std::move(hook);
+    hold_feedback_ready_.store(true, std::memory_order_release);
+}
+
 void PandaPower::RegisterTouchHook(TouchHook hook) {
     touch_hook_ = std::move(hook);
     touch_hook_ready_.store(true, std::memory_order_release);
@@ -179,12 +185,12 @@ void PandaPower::Shutdown() {
 
 void PandaPower::EmergencyShutdown() {
     shutting_down_.store(true);
-    ESP_LOGE(TAG, "Critical battery voltage: immediate shutdown without servo movement");
     if (auto* output = servo_output_.load()) {
         output->SetFault(wzh::kShutdown, true);
     }
     gpio_set_level(SERVO_POWER_GPIO, 0);
     gpio_set_level(POWER_CTRL_GPIO, 0);
+    ESP_LOGE(TAG, "Critical battery voltage: immediate shutdown without servo movement");
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -236,6 +242,10 @@ void PandaPower::ReadBattery(uint32_t now) {
     const bool previous_low = battery_protection_.low();
     battery_protection_.Update(battery_mv, battery_rest_voltage_.RestReady(now), BATTERY_LOW_MV,
                                BATTERY_RECOVER_MV, BATTERY_CRITICAL_MV);
+    if (battery_protection_.critical()) {
+        EmergencyShutdown();
+        return;
+    }
     battery_protection_mv_.store(battery_protection_.millivolts());
     if (previous_low != battery_protection_.low())
         ESP_LOGW(TAG, "Battery protection low=%d live=%dmV stable=%dmV ready=%d",
@@ -245,8 +255,6 @@ void PandaPower::ReadBattery(uint32_t now) {
         output->SetFault(wzh::kLowBattery, battery_protection_.low());
         output->SetFault(wzh::kBatteryPending, !battery_protection_.ready());
     }
-    if (battery_protection_.critical())
-        EmergencyShutdown();
     if (battery_rest_voltage_.Update(battery_mv, now)) {
         const int rest_mv = battery_rest_voltage_.millivolts();
         battery_voltage_mv_.store(rest_mv);
@@ -306,27 +314,17 @@ void PandaPower::Task() {
     wzh::FastBatteryStart fast_battery;
     wzh::TouchInputFilter touch_filter(TOUCH_STABLE_SAMPLES);
 
-    vTaskDelay(pdMS_TO_TICKS(1200));  // 等待音频服务就绪
-    wzh::StartSystemPrompts();
-
-    // 开机提示音：内嵌上行叮咚（不读外部 Flash，硬件就绪即可响，早于
-    // 联网流程）。叮咚先播，控制器 +2s 的 Flash 开机叫声经 IsPlaybackIdle
-    // 门控自动排在叮咚之后，两者不重叠。
-    Application::GetInstance().GetAudioService().PlaySound(Lang::Sounds::OGG_POWER_ON);
-    wzh::MarkPowerOnPromptQueued();
-    ESP_LOGI(TAG, "Power task ready");
+    // Battery and key monitoring run independently of audio initialization.
+    ESP_LOGI(TAG, "Power task ready; monitoring battery and power key");
     uint32_t last_battery_log_ms = 0;
-    uint32_t previous_work_ms = 0;
-    uint32_t delay_started_ms = 0;
 
     while (true) {
-        const uint32_t iteration_start_ms = esp_log_timestamp();
-        const uint32_t sleep_ms = delay_started_ms ? iteration_start_ms - delay_started_ms : 0;
+        if (shutdown_requested_.exchange(false)) {
+            Shutdown();
+        }
         if (auto* output = servo_output_.load()) {
             output->Watchdog();
         }
-        const uint32_t adc_start_ms = esp_log_timestamp();
-        const uint32_t watchdog_ms = adc_start_ms - iteration_start_ms;
         int raw = 4095;
         const esp_err_t power_err = adc_oneshot_read(adc_, POWER_BUTTON_ADC_CHANNEL, &raw);
         const int power_mv = AdcToMv(power_adc_cali_, raw);
@@ -337,26 +335,20 @@ void PandaPower::Task() {
             (power_mv <= POWER_BUTTON_PRESS_MV || power_mv >= POWER_BUTTON_RELEASE_MV);
         const bool pressed = power_mv <= POWER_BUTTON_PRESS_MV;
         const uint32_t now = esp_log_timestamp();
-        const uint32_t sample_interval_ms = last_sample_ms ? now - last_sample_ms : 0;
-        const bool sample_gap = last_sample_ms != 0 && sample_interval_ms > POWER_MAX_SAMPLE_GAP_MS;
+        const bool sample_gap =
+            last_sample_ms != 0 && now - last_sample_ms > POWER_MAX_SAMPLE_GAP_MS;
         last_sample_ms = now;
-        // Tolerate one gray-band transition sample between valid key readings.
+        // The analog key crosses the gray band between pressed and released.
+        // A lone transition sample neither advances the key nor cancels a tap.
         const bool gray_sample = !power_sample_valid && power_err == ESP_OK && !sample_gap;
-        const bool skip_gray_sample = gray_sample && !previous_gray_sample;
+        const bool skip_gray_sample = armed && gray_sample && !previous_gray_sample;
         previous_gray_sample = gray_sample;
         int hold_ms = 0;
 
         if ((!power_sample_valid && !skip_gray_sample) || sample_gap) {
             if (!power_adc_fault)
-                ESP_LOGW(TAG,
-                         "Power key sample invalid: %s raw=%d value=%dmV gap=%lums adc=%lums "
-                         "prev_work=%lums sleep=%lums watchdog=%lums",
-                         esp_err_to_name(power_err), raw, power_mv,
-                         static_cast<unsigned long>(sample_interval_ms),
-                         static_cast<unsigned long>(now - adc_start_ms),
-                         static_cast<unsigned long>(previous_work_ms),
-                         static_cast<unsigned long>(sleep_ms),
-                         static_cast<unsigned long>(watchdog_ms));
+                ESP_LOGW(TAG, "Power key sample invalid: %s raw=%d value=%dmV",
+                         esp_err_to_name(power_err), raw, power_mv);
             power_adc_fault = true;
             state = BtnState::kIdle;
             armed = false;
@@ -368,14 +360,15 @@ void PandaPower::Task() {
             power_adc_fault = false;
             switch (state) {
                 case BtnState::kIdle:
-                    if (pressed) {
+                    if (pressed && armed) {
                         state = BtnState::kDebouncePress;
                         state_since_ms = now;
-                    } else if (!armed) {
-                        // 上电后第一次确认释放 → 武装长按关机。
-                        armed = true;
-                        boot_hold_logged = false;
-                        ESP_LOGI(TAG, "Power key released; long-press shutdown armed");
+                    } else if (!pressed && !armed) {
+                        state = BtnState::kDebounceRelease;
+                        state_since_ms = now;
+                    } else if (pressed && !boot_hold_logged) {
+                        boot_hold_logged = true;
+                        ESP_LOGI(TAG, "Power key held before stable release; press ignored");
                     }
                     break;
 
@@ -383,21 +376,10 @@ void PandaPower::Task() {
                     if (!pressed) {
                         state = BtnState::kIdle;  // 毛刺，复位
                     } else if (now - state_since_ms >= POWER_DEBOUNCE_MS) {
-                        if (!armed) {
-                            // 上电期间一直按着：不进入长按计时，等松开。
-                            if (!boot_hold_logged) {
-                                boot_hold_logged = true;
-                                ESP_LOGI(TAG, "Power key held during boot; long-press ignored");
-                            }
-                            state = BtnState::kIdle;
-                            break;
-                        }
                         state = BtnState::kPressed;  // 消抖确认按下
                         press_start_ms = now;
                         hold_tip = 0;
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-                        wzh::NoteIdlePowerInteraction();
-#endif
+                        wzh::NotifyIdleInteraction();
                         ESP_LOGI(TAG, "Power key pressed (raw=%d)", raw);
                     }
                     break;
@@ -413,6 +395,10 @@ void PandaPower::Task() {
                         }
                         // 长按进度提示（每 500ms 一次），松开可取消。
                         const int tip = hold_ms / 500;
+                        if (hold_tip < 2 && tip >= 2 &&
+                            hold_feedback_ready_.load(std::memory_order_acquire)) {
+                            hold_feedback_hook_();
+                        }
                         if (tip != hold_tip && tip > 0) {
                             hold_tip = tip;
                             ESP_LOGI(TAG, "Long press %d.%d s (need %d s), release to cancel",
@@ -424,12 +410,24 @@ void PandaPower::Task() {
 
                 case BtnState::kDebounceRelease:
                     if (pressed) {
-                        state = BtnState::kPressed;  // 没松干净，回到按住
+                        state = armed ? BtnState::kPressed : BtnState::kIdle;
                     } else if (now - state_since_ms >= POWER_DEBOUNCE_MS) {
+                        if (!armed) {
+                            // 上电或采样故障后，确认稳定释放才允许长按关机。
+                            armed = true;
+                            boot_hold_logged = false;
+                            state = BtnState::kIdle;
+                            ESP_LOGI(TAG, "Power key released; long-press shutdown armed");
+                            break;
+                        }
                         const int dur =
                             press_start_ms != 0 ? static_cast<int>(now - press_start_ms) : 0;
                         ESP_LOGI(TAG, "Power key released (held %d ms)", dur);
-                        if (dur < POWER_LONG_PRESS_MS) {
+                        if (dur >= 1000) {
+                            // A released long hold is not a click and must not complete a double
+                            // click.
+                            click_count = 0;
+                        } else if (dur < POWER_LONG_PRESS_MS) {
                             // 短按只统计双击；对话切换及提示音由主任务串行处理。
                             const TickType_t tick_now = xTaskGetTickCount();
                             if (tick_now - last_click_tick <= pdMS_TO_TICKS(WZH_DOUBLE_CLICK_MS)) {
@@ -440,10 +438,8 @@ void PandaPower::Task() {
                             last_click_tick = tick_now;
                             if (click_count >= 2) {
                                 click_count = 0;
-                                if (wzh::OnboardingBlocksConversation()) {
-                                    wzh::PrepareOnboardingDoubleClick();
-                                } else {
-                                    ESP_LOGI(TAG, "Power key double click: toggle chat");
+                                ESP_LOGI(TAG, "Power key double click: toggle chat");
+                                if (!wzh::OnboardingBlocksConversation()) {
                                     Application::GetInstance().ToggleConversation();
                                 }
                             }
@@ -456,7 +452,7 @@ void PandaPower::Task() {
         }
 
         // IO5 上的 4-bit R-2R 触摸网络：每轮取 3 次 ADC 中值，再进行
-        // 5 样本（100ms）稳定判定，避免手指接触边缘时反复跳码。
+        // 5 样本稳定判定。连续零码满 400ms 才确认松手，防止瞬间掉电平反复触发。
         int touch_raw[3] = {};
         bool touch_read_valid = true;
         for (int& sample : touch_raw) {
@@ -470,17 +466,15 @@ void PandaPower::Task() {
                 : -1;
         touch_voltage_mv_.store(touch_mv);
         wzh::TouchInputFilter::Event touch_event = {};
-        if (touch_filter.Update(touch_mv, touch_event)) {
+        if (touch_filter.Update(touch_mv, now, touch_event)) {
+            touch_code_.store(touch_event.code);
             const bool accept_interaction = touch_filter.AcceptInteraction(touch_event);
             if (touch_event.code < 0) {
-                touch_valid_.store(false);
-                ESP_LOGW(TAG, "[TOUCH] invalid voltage=%dmV; cancel contact until released",
+                ESP_LOGW(TAG, "[TOUCH] contact canceled until released (sample=%dmV)",
                          touch_event.voltage_mv);
                 if (touch_hook_ready_.load(std::memory_order_acquire) && touch_hook_)
-                    touch_hook_(0xFF, 0, 0);
+                    touch_hook_(0xFF, false);
             } else {
-                touch_valid_.store(true);
-                touch_code_.store(touch_event.code);
                 const uint8_t previous =
                     touch_event.previous_code >= 0 ? touch_event.previous_code : 0;
                 const uint8_t code = static_cast<uint8_t>(touch_event.code);
@@ -488,39 +482,33 @@ void PandaPower::Task() {
                 const uint8_t released_mask = previous & static_cast<uint8_t>(~code);
                 ESP_LOGD(TAG, "[TOUCH] code=0x%02X voltage=%dmV pressed=0x%02X released=0x%02X",
                          code, touch_event.voltage_mv, pressed_mask, released_mask);
+                if (code == 0 && previous != 0) {
+                    ESP_LOGI(TAG, "Touch released previous=0x%02X voltage=%dmV stable_ms=%lu",
+                             previous, touch_event.voltage_mv,
+                             static_cast<unsigned long>(touch_event.stable_ms));
+                }
                 if (accept_interaction && touch_hook_ready_.load(std::memory_order_acquire) &&
                     touch_hook_) {
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-                    if (pressed_mask)
-                        wzh::NoteIdlePowerInteraction();
-#endif
-                    if (pressed_mask)
+                    const bool starts_contact = touch_event.StartsContact();
+                    if (starts_contact) {
                         ESP_LOGI(TAG, "Input=touch code=0x%02X voltage=%dmV", code,
                                  touch_event.voltage_mv);
-                    touch_hook_(code, pressed_mask, released_mask);
+                        wzh::NotifyIdleInteraction();
+                    }
+                    touch_hook_(code, starts_contact);
                 }
             }
         }
 
-#if CONFIG_WZH_IDLE_POWER_ENABLE
-        // Sample the key and touch input before honoring an idle request.
-        // The normal shutdown sequence still owns servo parking and the latch.
-        if (state == BtnState::kIdle && !pressed && wzh::IdlePowerMayShutDown()) {
-            ESP_LOGI(TAG, "Automatic shutdown after inactivity");
-            Shutdown();
-        }
-#endif
-
         // UI uses rest voltage; stable live voltage protects even during motion.
         const auto* battery_output = servo_output_.load();
         const bool battery_loaded = battery_output == nullptr || battery_output->powered() ||
-                                    !Application::GetInstance().GetAudioService().IsPlaybackIdleForTelemetry();
+                                    !Application::GetInstance().GetAudioService().IsPlaybackIdle();
         battery_rest_voltage_.ObserveLoad(battery_loaded, now);
         battery_load_active_.store(battery_loaded);
         battery_rest_ready_.store(battery_rest_voltage_.RestReady(now));
-        // Probe early without changing low-voltage state. Only a calibrated,
-        // conservative five-sample qualification can release the startup lock;
-        // otherwise the original 15 s + one-second confirmation path runs.
+        // An initial calibrated battery observation can release startup motion.
+        // Runtime low/critical protection continues using normal sampling.
         if (!battery_settled && now < 15000 &&
             now - last_fast_battery_sample_ms >= wzh::FastBatteryStart::kProbeIntervalMs) {
             last_fast_battery_sample_ms = now;
@@ -536,17 +524,31 @@ void PandaPower::Task() {
                                adc_cali_raw_to_voltage(battery_adc_cali_, raw, &mv) == ESP_OK;
                     },
                     measured_mv);
+            if (valid && measured_mv > 0 && measured_mv <= 4600) {
+                battery_live_mv_.store(measured_mv);
+                // Show a usable estimate early. Servo power still needs the
+                // separate qualification window below.
+                if (measured_mv > BATTERY_LOW_MV) {
+                    const int target = wzh::BatteryLevelFromVoltage(
+                        measured_mv, BATTERY_EMPTY_VOLTAGE_MV, BATTERY_FULL_VOLTAGE_MV);
+                    battery_level_.store(battery_display_level_.Update(target, now, false, false));
+                }
+                battery_sample_valid_.store(true);
+            } else {
+                battery_level_.store(battery_display_level_.OnMissingSample(now));
+                battery_sample_valid_.store(false);
+            }
             if (now - last_fast_battery_log_ms >= 3000) {
                 last_fast_battery_log_ms = now;
                 ESP_LOGI(TAG,
                          "Fast battery probe: %lu ms calibration=%s valid=%s measured=%d mV "
-                         "required=%d mV",
+                         "motion_threshold=%.0f mV",
                          static_cast<unsigned long>(now), battery_adc_cali_ ? "yes" : "no",
                          valid ? "yes" : "no", measured_mv,
-                         static_cast<int>(std::ceil(
-                             wzh::FastBatteryStart::RequiredMillivolts(now, BATTERY_RECOVER_MV))));
+                         wzh::FastBatteryStart::RequiredMillivolts(now, BATTERY_RECOVER_MV));
             }
-            if (fast_battery.Observe(now, valid, measured_mv, BATTERY_RECOVER_MV)) {
+            if (!battery_settled &&
+                fast_battery.Observe(now, valid, measured_mv, BATTERY_RECOVER_MV)) {
                 if (auto* output = servo_output_.load()) {
                     if (wzh::CommitFastBatteryStart(
                             fast_battery, battery_protection_, battery_rest_voltage_.RestReady(now),
@@ -573,13 +575,29 @@ void PandaPower::Task() {
             last_battery_sample_ms = now;
             ReadBattery(now);
 #if CONFIG_WZH_SYSTEM_PROMPTS
-            wzh::ObserveSystemPromptBattery(battery_protection_.ready(),
+            wzh::ObserveSystemPromptBattery(now >= 15000 && battery_protection_.ready(),
                                             battery_protection_.low() || battery_warning_.low());
 #endif
             if (last_battery_log_ms == 0 || now - last_battery_log_ms >= 30000) {
-                ESP_LOGI(TAG, "Battery rest=%dmV live=%dmV level=%d%% valid=%d load=%d",
-                         battery_voltage_mv_.load(), battery_live_mv_.load(), battery_level_.load(),
-                         battery_sample_valid_.load(), battery_loaded);
+                const long rest_age_ms =
+                    battery_voltage_mv_.load() > 0
+                        ? static_cast<long>(now - battery_rest_updated_ms_.load())
+                        : -1;
+                const char* source =
+                    battery_protection_.millivolts() > 0 ? "live_median" : "live_estimate";
+                if (!battery_sample_valid_.load())
+                    source = "pending";
+                else if (battery_protection_.low())
+                    source = "protection_low";
+                else if (battery_rest_voltage_.HasRecentSample(now))
+                    source = "rest_estimate";
+                ESP_LOGI(TAG,
+                         "Battery live=%dmV rest=%dmV rest_age=%ldms level=%d%% source=%s "
+                         "valid=%d load=%d protection=%dmV ready=%d low=%d",
+                         battery_live_mv_.load(), battery_voltage_mv_.load(), rest_age_ms,
+                         battery_level_.load(), source, battery_sample_valid_.load(),
+                         battery_loaded, battery_protection_mv_.load(), battery_protection_.ready(),
+                         battery_protection_.low());
                 last_battery_log_ms = now;
             }
         }
@@ -620,8 +638,6 @@ void PandaPower::Task() {
             if (notice == wzh::StartupProtectionNotice::kNone && wzh::StartupGreetingFinished())
                 startup_protection_monitoring = false;
         }
-        delay_started_ms = esp_log_timestamp();
-        previous_work_ms = delay_started_ms - now;
         vTaskDelay(pdMS_TO_TICKS(kPollMs));
     }
 }

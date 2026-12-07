@@ -32,7 +32,13 @@ int main() {
   assert(id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz")==std::string::npos);
  }
  assert(kBuiltinVoiceCount>=4);
- for(const auto& voice:kBuiltinVoices) assert(*voice.name && *voice.id && *voice.description);
+ bool native=false;
+ for(const auto& voice:kBuiltinVoices) {
+  assert(*voice.name && *voice.id && *voice.description);
+  if (std::string(voice.id)==kNativeVoiceId)
+   native=std::string(voice.name)=="小智原声";
+ }
+ assert(native);
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

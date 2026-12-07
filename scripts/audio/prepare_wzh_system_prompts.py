@@ -12,14 +12,18 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 
+from contextlib import ExitStack
+from getpass import getpass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import volcengine_tts  # noqa: E402  (script-local helper)
 from prepare_product_audio import change_header_gain  # noqa: E402  (script-local helper)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,11 +44,12 @@ def load_manifest(path=MANIFEST):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
     if data.get('schema') != 1:
         raise ValueError('Unsupported prompt manifest')
-    for key, text in data['prompts'].items():
-        if not key or any(c not in 'abcdefghijklmnopqrstuvwxyz_0123456789' for c in key):
-            raise ValueError('Unsafe prompt name')
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError('Empty prompt text')
+    for group in [data['prompts'], *(p.get('extra_prompts', {}) for p in data['profiles'].values())]:
+        for key, text in group.items():
+            if not key or any(c not in 'abcdefghijklmnopqrstuvwxyz_0123456789' for c in key):
+                raise ValueError('Unsafe prompt name')
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError('Empty prompt text')
     return data
 
 
@@ -101,6 +106,22 @@ def verify_web_source(record, voice_label, text):
     return {key: record[key] for key in fields if key in record}
 
 
+def volcengine_source_metadata(voice_id, voice_label, text):
+    return {
+        'provider': 'volcengine-tts-v3',
+        'source_page': volcengine_tts.DOCS,
+        'resource_id': volcengine_tts.RESOURCE,
+        'voice_label': voice_label,
+        'voice_id': voice_id,
+        'text': text,
+        'sample_rate': volcengine_tts.SAMPLE_RATE,
+    }
+
+
+def profile_prompts(manifest, profile):
+    return {**manifest['prompts'], **manifest['profiles'][profile].get('extra_prompts', {})}
+
+
 def validate_pack(directory, profile, allow_alternative=False, manifest=None):
     manifest = manifest or load_manifest()
     directory = Path(directory)
@@ -111,21 +132,39 @@ def validate_pack(directory, profile, allow_alternative=False, manifest=None):
         raise ValueError('Pack requested voice does not match manifest')
     if not isinstance(pack.get('voice_id'), str) or not pack['voice_id'].strip():
         raise ValueError('Missing source voice identity')
-    if (not allow_alternative and pack.get('identity_confirmed') is not True
-            and pack.get('source_identity_verified') is not True):
+    profile_info = manifest['profiles'][profile]
+    required_voice = profile_info.get('required_voice_id')
+    from_volcengine = pack.get('provider') == 'volcengine'
+    if from_volcengine:
+        if (required_voice is not None or pack.get('source_identity_verified') is not True
+                or pack['voice_id'] != profile_info.get('volcengine_voice_id')):
+            raise ValueError('Pack does not match the designated Volcengine voice')
+    elif required_voice is not None:
+        if pack.get('provider') != 'import' or pack['voice_id'] != required_voice:
+            raise ValueError('Pack does not use the designated local model voice')
+    elif (not allow_alternative and pack.get('identity_confirmed') is not True
+          and pack.get('source_identity_verified') is not True):
         raise ValueError('Requested voice has not been confirmed or its official source verified; '
                          'alternative voices require explicit opt-in')
     if pack.get('provider') == 'edge' and (pack.get('identity_confirmed') is True
                                           or pack.get('source_identity_verified') is True):
         raise ValueError('Edge preview cannot be marked as the requested Doubao voice')
-    if set(pack.get('files', {})) != set(manifest['prompts']):
+    if set(pack.get('files', {})) != set(profile_prompts(manifest, profile)):
         raise ValueError('Incomplete prompt pack')
-    if {p.stem for p in directory.glob('*.ogg')} != set(manifest['prompts']):
+    if {p.stem for p in directory.glob('*.ogg')} != set(profile_prompts(manifest, profile)):
         raise ValueError('Missing or unexpected Ogg prompt files')
-    for key, text in manifest['prompts'].items():
+    for key, text in profile_prompts(manifest, profile).items():
         path = directory / (key + '.ogg')
         record = pack['files'][key]
-        if pack.get('source_identity_verified') is True:
+        if from_volcengine:
+            retained_sha = manifest.get('retained_recordings', {}).get(key, {}).get(profile)
+            if retained_sha and record.get('sha256') == retained_sha:
+                verify_web_source(record.get('source_metadata'),
+                                  pack['requested_voice'].removesuffix(' 2.0'), text)
+            elif record.get('source_metadata') != volcengine_source_metadata(
+                    pack['voice_id'], pack['requested_voice'], text):
+                raise ValueError(f'{key}: wrong Volcengine voice, source, or transcript')
+        elif pack.get('source_identity_verified') is True:
             verify_web_source(record.get('source_metadata'), pack['requested_voice'], text)
         if record.get('text') != text or record.get('sha256') != sha256(path):
             raise ValueError(f'{key}: stale transcript or changed audio checksum')
@@ -195,7 +234,7 @@ async def edge_source(text, voice, output):
 
 def prepare_pack(output, profile, provider, source_dir=None, voice_id=None,
                  confirm_identity=False, manifest=None, verify_official_source=False,
-                 keep_masters=False):
+                 keep_masters=False, api_key=None):
     manifest = manifest or load_manifest()
     output = Path(output).resolve()
     if output.exists():
@@ -206,20 +245,31 @@ def prepare_pack(output, profile, provider, source_dir=None, voice_id=None,
         raise ValueError('Import requires --source-dir and --voice-id')
     if verify_official_source and provider != 'import':
         raise ValueError('Official web-source verification requires imported recordings')
+    profile_info = manifest['profiles'][profile]
+    from_volcengine = provider == 'volcengine'
+    if from_volcengine:
+        voice_id = profile_info.get('volcengine_voice_id')
+        if not voice_id or profile_info.get('required_voice_id'):
+            raise ValueError('Manifest does not designate a Volcengine voice for this product')
+        if not api_key:
+            raise ValueError('Volcengine synthesis requires the Doubao Speech API Key')
     output.parent.mkdir(parents=True, exist_ok=True)
     # Sources/downloads and converted output are separate fresh directories.
     with tempfile.TemporaryDirectory(prefix='.wzh-prompt-output-', dir=output.parent) as tmp, \
-            tempfile.TemporaryDirectory(prefix='wzh-prompt-input-') as inputs:
+            tempfile.TemporaryDirectory(prefix='wzh-prompt-input-') as inputs, ExitStack() as resources:
         stage = Path(tmp)
-        profile_info = manifest['profiles'][profile]
+        connection = resources.enter_context(volcengine_tts.connect(api_key)) if from_volcengine else None
         voice = profile_info['edge_preview_voice'] if provider == 'edge' else voice_id
         pack = {'schema': 1, 'profile': profile, 'provider': provider, 'voice_id': voice,
                 'requested_voice': profile_info['requested_voice'],
                 'identity_confirmed': bool(confirm_identity),
-                'source_identity_verified': bool(verify_official_source),
+                'source_identity_verified': bool(verify_official_source or from_volcengine),
                 'listening_confirmed': bool(confirm_identity), 'files': {}}
-        for key, text in manifest['prompts'].items():
-            if provider == 'edge':
+        for key, text in profile_prompts(manifest, profile).items():
+            if from_volcengine:
+                source = Path(inputs) / (key + '.wav')
+                volcengine_tts.synthesize(connection, text, voice, source)
+            elif provider == 'edge':
                 source = Path(inputs) / (key + '.mp3')
                 asyncio.run(edge_source(text, voice, source))
             else:
@@ -230,7 +280,9 @@ def prepare_pack(output, profile, provider, source_dir=None, voice_id=None,
                     raise ValueError(f'{key}: supply exactly one WAV/MP3/Ogg/FLAC master')
                 source = matches[0]
             source_metadata = None
-            if verify_official_source:
+            if from_volcengine:
+                source_metadata = volcengine_source_metadata(voice, profile_info['requested_voice'], text)
+            elif verify_official_source:
                 metadata_path = Path(source_dir) / (key + '.source.json')
                 source_metadata = verify_web_source(
                     json.loads(metadata_path.read_text(encoding='utf-8')),
@@ -253,6 +305,7 @@ def prepare_pack(output, profile, provider, source_dir=None, voice_id=None,
         (stage / 'pack.json').write_text(json.dumps(pack, ensure_ascii=False, indent=2) + '\n',
                                        encoding='utf-8')
         validate_pack(stage, profile, allow_alternative=True, manifest=manifest)
+        resources.close()
         # Re-check to avoid intentionally replacing a pack created while generating.
         if output.exists():
             raise ValueError('Output appeared while generating; refusing to replace it')
@@ -263,9 +316,10 @@ def prepare_pack(output, profile, provider, source_dir=None, voice_id=None,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', required=True, choices=['dinosaur', 'panda'])
-    parser.add_argument('--provider', choices=['edge', 'import'])
+    parser.add_argument('--provider', choices=['edge', 'import', 'volcengine'])
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--source-dir', type=Path)
+    parser.add_argument('--manifest', type=Path, default=MANIFEST)
     parser.add_argument('--voice-id')
     parser.add_argument('--confirm-product-voice', action='store_true',
                         help='Import only: recordings were compared with the real product voice')
@@ -277,15 +331,22 @@ def main():
     parser.add_argument('--allow-alternative', action='store_true')
     args = parser.parse_args()
     try:
+        manifest = load_manifest(args.manifest)
         if args.validate:
-            validate_pack(args.output, args.profile, args.allow_alternative)
+            validate_pack(args.output, args.profile, args.allow_alternative, manifest=manifest)
         else:
             if not args.provider:
                 parser.error('Generation requires --provider')
+            api_key = None
+            if args.provider == 'volcengine':
+                api_key = os.environ.get('WZH_VOLCENGINE_TTS_API_KEY') or getpass('Doubao Speech API Key: ')
+                api_key = api_key.strip()
             prepare_pack(args.output, args.profile, args.provider, args.source_dir,
                          args.voice_id, args.confirm_product_voice,
+                         manifest=manifest,
                          verify_official_source=args.verify_official_web_source,
-                         keep_masters=args.keep_masters)
+                         keep_masters=args.keep_masters,
+                         api_key=api_key)
     except Exception as error:
         # Network exception messages can contain signed URLs; do not log them.
         if isinstance(error, (ValueError, FileNotFoundError)):

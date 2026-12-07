@@ -25,14 +25,17 @@
 class DinosaurPower {
 public:
     using ShutdownHook = std::function<void()>;
-    using TouchHook =
-        std::function<void(uint8_t code, uint8_t pressed_mask, uint8_t released_mask)>;
+    using TouchHook = std::function<void(uint8_t code, bool starts_contact)>;
 
     bool Initialize();
     bool IsShuttingDown() const { return shutting_down_.load(); }
     void RegisterServoOutput(wzh::ServoOutput* output) { servo_output_.store(output); }
+    // Requests from other tasks are handled by the power task.
+    void RequestShutdown() { shutdown_requested_.store(true); }
     // 关机序列中、断电前调用：让板级把舵机放回安全姿态。
     void RegisterShutdownHook(ShutdownHook hook);
+    // Invoked once from the power task; the hook must only enqueue motion.
+    void RegisterHoldFeedbackHook(ShutdownHook hook);
     // 仅在经过稳定判定的有效触摸编码发生变化时调用；回调运行于电源任务，
     // 只能做非阻塞投递。
     void RegisterTouchHook(TouchHook hook);
@@ -43,12 +46,12 @@ public:
     int battery_level() const { return battery_level_.load(); }
     int battery_voltage_mv() const { return battery_voltage_mv_.load(); }
     wzh::BatterySamplingStatus battery_sampling() const;
-    bool touch_valid() const { return touch_valid_.load(); }
     int touch_code() const { return touch_code_.load(); }
     int touch_voltage_mv() const { return touch_voltage_mv_.load(); }
 
 private:
     std::atomic<bool> shutting_down_{false};
+    std::atomic<bool> shutdown_requested_{false};
     std::atomic<wzh::ServoOutput*> servo_output_{nullptr};
     wzh::StableBatteryProtection battery_protection_;
     temperature_sensor_handle_t temperature_ = nullptr;
@@ -62,8 +65,7 @@ private:
     adc_cali_handle_t touch_adc_cali_ = nullptr;
     std::atomic<int> battery_level_{-1};
     std::atomic<int> battery_voltage_mv_{0};
-    std::atomic<bool> touch_valid_{false};
-    std::atomic<int> touch_code_{0};
+    std::atomic<int> touch_code_{-1};  // Invalid until a code is debounced.
     std::atomic<int> touch_voltage_mv_{-1};
     wzh::BatteryRestVoltage battery_rest_voltage_;
     wzh::BatteryDisplayLevel battery_display_level_;
@@ -75,6 +77,8 @@ private:
     std::atomic<bool> battery_rest_ready_{false};
     std::atomic<uint32_t> battery_rest_updated_ms_{0};
     void ReadBattery(uint32_t now);
+    ShutdownHook hold_feedback_hook_;
+    std::atomic<bool> hold_feedback_ready_{false};
     ShutdownHook shutdown_hook_;
     std::atomic<bool> shutdown_hook_ready_{false};
     TouchHook touch_hook_;

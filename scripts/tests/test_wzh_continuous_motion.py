@@ -39,6 +39,29 @@ int main(){
 }
 ''')
 
+    def test_neighbor_poses_and_timing_are_resolved_once_per_frame_and_reset_on_interrupt(self):
+        self.run_cpp(r'''
+#include <cassert>
+#include "wzh_motion_profile.h"
+struct Pose { float head; };
+int main(){
+    wzh::MotionSegment<Pose> segment;
+    unsigned poses=0,durations=0;
+    float shift=0;
+    auto target=[&](int i){++poses;return Pose{30.f*i+shift};};
+    auto duration=[&](int i){++durations;return 400+100*i;};
+    for(unsigned tick=0;tick<=40;++tick){
+        segment.Prepare(2,5,{30},{90},600,target,duration);
+        const float t=tick/40.f;
+        assert(segment.Sample(&Pose::head,t)==wzh::MotionHermite(0,30,60,90,500,600,700,t));
+    }
+    assert(poses==3&&durations==2);
+    // A new performance can interrupt during the same frame number.
+    shift=12;segment.Reset();segment.Prepare(2,5,{38},{90},600,target,duration);
+    assert(segment.Sample(&Pose::head,0)==38&&segment.Sample(&Pose::head,1)==72);
+}
+''')
+
     def test_extreme_unequal_durations_remain_monotone_and_inside_landmarks(self):
         self.run_cpp(r'''
 #include <cassert>
@@ -174,8 +197,8 @@ int main(){
         program=captured[0].split('int main(){')[0]
         program=program.replace('std::vector<std::array<float,5>> samples;',
             'std::vector<std::array<float,5>> samples;std::vector<uint32_t>times;')
-        program=program.replace('samples.push_back({angles[0]',
-            'times.push_back(clock_ms);samples.push_back({angles[0]')
+        program=program.replace('samples.push_back(logical)',
+            'times.push_back(clock_ms);samples.push_back(logical)')
         program+=r'''
 int main(){
  const Keyframe frames[]={
@@ -234,6 +257,7 @@ struct DinosaurController{
  struct Pose{float neck_tilt,neck_lean,head_turn,tail_ud,tail_lr;};
  std::atomic<bool>request_active_{false};std::atomic<wzh::PetPriority>running_priority_{wzh::PetPriority::kEmotion};
  bool servo_test_active_=true,stalled=false;unsigned polls=0;
+ uint8_t active_body_axes_=0;
  uint32_t interrupt_at=UINT32_MAX;std::vector<uint32_t>times;std::vector<Pose>poses;
  void PollInteraction(uint32_t){if(stalled&&++polls==7)clock_ms+=95;}
  bool MotionInterrupted(){return clock_ms>=interrupt_at;}

@@ -269,9 +269,8 @@ int Es8311AudioCodec::Write(const int16_t* data, int samples) {
             }
             return written;
         }
-        const int result = esp_codec_dev_write(dev_, (void*)data, samples * sizeof(int16_t));
-        ESP_ERROR_CHECK_WITHOUT_ABORT(result);
-        return result == ESP_CODEC_DEV_OK ? samples : 0;
+        ESP_ERROR_CHECK_WITHOUT_ABORT(
+            esp_codec_dev_write(dev_, (void*)data, samples * sizeof(int16_t)));
     }
-    return 0;
+    return samples;
 }

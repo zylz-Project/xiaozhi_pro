@@ -16,6 +16,7 @@ using VoiceHttpClient = std::unique_ptr<esp_http_client, VoiceHttpDelete>;
 
 #if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC && CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT
 VoiceHttpClient CreateVoiceHttpClient(const esp_http_client_config_t& config);
+bool VoiceHttpNetworkAvailable();
 #else
 inline VoiceHttpClient CreateVoiceHttpClient(const esp_http_client_config_t& config) {
     return VoiceHttpClient(esp_http_client_init(&config));

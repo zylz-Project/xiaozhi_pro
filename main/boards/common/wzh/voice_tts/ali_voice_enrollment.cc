@@ -269,7 +269,7 @@ bool AliVoiceEnrollment::StartSelection(const std::string& text,
         ESP_LOGW(kTag, "Voice selection unavailable: enrollment worker busy");
         return false;
     }
-    if (LoadAliKey().empty()) {
+    if (!IsNativeVoiceSelection(text, true) && LoadAliKey().empty()) {
         error_.store(Error::kConfig);
         phase_.store(Phase::kFailed);
         ESP_LOGW(kTag, "Voice selection unavailable: Ali key missing");
@@ -314,10 +314,16 @@ void AliVoiceEnrollment::RunSelection(uint32_t generation, const std::string& te
     const auto cancelled = [this, generation]() {
         return generation != generation_.load() || !active_.load();
     };
+    const bool native = IsNativeVoiceSelection(text, true);
     std::vector<VoiceName> names;
-    const bool loaded = LoadVoiceNames(names);
+    const bool loaded = !native && LoadVoiceNames(names);
     bool ok = false;
-    if (!cancelled()) {
+    if (!cancelled() && native) {
+        selection_deadline_us_.store(0);
+        ok = SelectKnownVoice(kNativeVoiceId, cancelled) == VoiceOperation::kOk;
+        if (ok && !cancelled())
+            PlayLocalCue(generation);
+    } else if (!cancelled()) {
         std::string chosen;
         size_t longest = 0;
         bool ambiguous = false;
@@ -356,14 +362,25 @@ void AliVoiceEnrollment::RunSelection(uint32_t generation, const std::string& te
             }
         } else if (IsVoiceSelectionRequest(text)) {
             std::string line = "可以切换的音色有：";
+            bool announced = true;
+            auto append = [&](const std::string& name) {
+                if (!announced || cancelled())
+                    return;
+                if (line.size() + name.size() > 440) {
+                    announced = Speak(line.c_str(), generation);
+                    line = "还有：";
+                }
+                line += name + "，";
+            };
             for (const auto& builtin : kBuiltinVoices)
-                line += std::string(builtin.name) + "、";
+                append(builtin.name);
             if (loaded) {
                 for (const auto& entry : names)
-                    line += entry.name + "、";
+                    if (entry.name != kNativeVoiceName)
+                        append(entry.name);
             }
             line += "你想用哪个音色？";
-            if (!Speak(line.c_str(), generation))
+            if (!cancelled() && (!announced || !Speak(line.c_str(), generation)))
                 PlayLocalCue(generation);
             // A lost readout must not discard the user's spoken selection.
             if (!cancelled()) {
@@ -395,8 +412,8 @@ bool AliVoiceEnrollment::Speak(const char* text, uint32_t generation) {
     // First-time enrollment may have a Key but no selected voice yet. Use a
     // built-in voice only for the prompt without persisting a selection.
     const auto selected = LoadAliVoice();
-    const std::string prompt_voice = (selected.empty() || selected == kNativeVoiceId)
-                                         ? kBuiltinVoices[0].id : "";
+    const std::string prompt_voice =
+        (selected.empty() || selected == kNativeVoiceId) ? kBuiltinVoices[0].id : "";
     if (!external || !active_.load() || !external->ReadyForVoice(prompt_voice) ||
         generation != generation_.load())
         return false;

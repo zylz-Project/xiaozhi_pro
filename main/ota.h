@@ -9,6 +9,8 @@
 #include <esp_err.h>
 #include "board.h"
 
+struct cJSON;
+
 class Ota {
 public:
     Ota();
@@ -56,6 +58,8 @@ private:
     bool IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion);
     std::string GetActivationPayload();
     std::unique_ptr<Http> SetupHttp();
+    esp_err_t FetchVersionResponse(const std::string& url, const std::string& payload,
+                                   cJSON*& response);
 };
 
 #endif  // _OTA_H

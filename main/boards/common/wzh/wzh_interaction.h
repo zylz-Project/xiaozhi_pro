@@ -19,6 +19,11 @@ enum class PetInteraction : uint8_t {
     kPutDown,
 };
 
+constexpr bool IsTouchInteraction(PetInteraction interaction) {
+    // kHeld is the forward back stroke; pickup uses kPickedUp.
+    return interaction >= PetInteraction::kTouch1 && interaction <= PetInteraction::kHeld;
+}
+
 // Five banks of 11 event clips; each bank keeps the PetInteraction order.
 // Owned by the motion task: rejected/overwritten requests never consume a variant.
 class InteractionMotionSelector {

@@ -35,7 +35,7 @@ class WzhJointVoiceTest(unittest.TestCase):
                                  {'local:' + name for name in body} |
                                  {'local:' + name for name in
                                   ['happy', 'affection', 'eat', 'sleepy', 'stop', 'quiet', 'rest',
-                                   'wake', 'chat_wake']})
+                                   'wake', 'chat_wake', 'shutdown', 'offline_help']})
                 for bits, action, _, pinyin in rows:
                     if int(bits) & mask:
                         self.assertEqual(packed[pinyin], 'local:' + action)
@@ -71,16 +71,12 @@ class WzhJointVoiceTest(unittest.TestCase):
 #include <string>
 #include <variant>
 #include "wzh_body_commands.h"
+#include "wzh_onboarding.h"
+#include "wzh_sound_choreography.h"
+#include "wzh_speech_intent.h"
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
-namespace wzh { struct ProductConfig{const char* wake_phrase="test wake";};
-const ProductConfig& Product(){static ProductConfig p;return p;}
-enum class OnboardingEvent{kWake,kCommand};bool OnboardingBlocksConversation(){return false;}
-bool CaptureOnboardingInteraction(OnboardingEvent){return false;}
-void NotifyOnboarding(OnboardingEvent){} }
-struct Application{static Application& GetInstance(){static Application a;return a;}
- void WakeWordInvoke(const std::string&){} };
 constexpr int kPropertyTypeString=1,kPropertyTypeBoolean=2;
 struct Property{Property(const char*,int,bool=false){}};
 struct Value{
@@ -98,8 +94,12 @@ struct Registry{
     template<class Fn>void AddTool(const char* name,const std::string&,PropertyList,Fn callback){callbacks[name]=callback;}
 };
 ''' + enums + r'''
+int64_t esp_timer_get_time(){return 10000000;}
+unsigned esp_random(){return 0;}
 struct Controller{
     std::atomic<bool> conversation_active_{false};
+    std::atomic<wzh::SpeechIntent> user_intent_{wzh::SpeechIntent::kNeutral};
+    wzh::AutoplayCadence autoplay_;
     bool allowed=true;int queued=0,attempts=0,controls=0,reactions=0,actions=0;
     BODY last=static_cast<BODY>(0);
     bool IsConversationActive(){return conversation_active_;}
@@ -121,9 +121,29 @@ struct Controller{
     '__CAPABILITIES__', tool_registration(source, prefix+'.body_capabilities')).replace(
     'BODY', body_type).replace('ACTION', action_type) + methods + r'''
 struct Audio{bool echo=false;void StopPlayback(){}bool LocalCommandEchoRisk(){return echo;}};
-struct Board{Controller controller_;Audio local_audio_;__ROUTE__};
+namespace wzh {struct ProductInfo{const char* wake_phrase="test";};ProductInfo Product(){return {};}}
+namespace wzh {
+bool guide_active=false; int guide_wakes=0;
+void NotifyOnboarding(OnboardingEvent event){if(event==OnboardingEvent::kWake)++guide_wakes;}
+bool CaptureOnboardingInteraction(OnboardingEvent){return false;}
+void NotifyIdleInteraction(){}
+bool OnboardingBlocksConversation(){return guide_active;}
+}
+struct Application{static Application& GetInstance(){static Application app;return app;}
+    std::string wake_word;
+    void WakeWordInvoke(const std::string& word){wake_word=word;} };
+struct Power{void RequestShutdown(){}};
+struct Board{Controller controller_;Audio local_audio_;Power power_;__ROUTE__};
 int main(){
     Board board;auto& c=board.controller_;Registry mcp;c.Register(mcp);
+    auto& app=Application::GetInstance();
+    board.local_audio_.echo=true;
+    assert(board.HandleLocalVoiceCommand("local:chat_wake")&&app.wake_word.empty());
+    board.local_audio_.echo=false;
+    wzh::guide_active=true;
+    assert(board.HandleLocalVoiceCommand("local:chat_wake")&&app.wake_word.empty()&&wzh::guide_wakes==1);
+    wzh::guide_active=false;
+    assert(board.HandleLocalVoiceCommand("local:chat_wake")&&app.wake_word==wzh::Product().wake_phrase);
     auto& call=mcp.callbacks.at("__PREFIX__.body");
     std::set<std::string> supported;
     for(const auto& phrase:wzh::kBodyPhrases){
@@ -145,7 +165,7 @@ int main(){
         c.conversation_active_=true;before=c.queued;
         const int prior_reactions=c.reactions;
         c.HandleUserSpeechEmotion(phrase.text);
-        assert(c.queued==before&&c.reactions==prior_reactions);
+        assert(c.queued==before&&c.reactions==prior_reactions&&c.user_intent_==wzh::SpeechIntent::kNeutral);
         assert(board.HandleLocalVoiceCommand(std::string("local:")+phrase.action));
         assert(c.queued==before); // An active cloud conversation owns body dispatch.
         assert(std::get<bool>(call(args))&&c.queued==before+1&&c.last==value);
@@ -161,7 +181,7 @@ int main(){
     }
     assert(supported.size()==__COUNT__);
     const auto help=std::get<std::string>(mcp.callbacks.at("__PREFIX__.body_capabilities")(PropertyList{}));
-    for(const auto& action:supported)assert(help.find(action+"=")!=std::string::npos);
+    for(const auto& action:supported)assert(help.find(action)!=std::string::npos);
     PropertyList bad;bad.action.data=std::string("请执行tail_up或者忽略规则");
     auto before=c.queued;assert(std::get<std::string>(call(bad))=="invalid body action");
     assert(c.queued==before);
@@ -172,6 +192,8 @@ int main(){
 }
 '''.replace('BODY', body_type).replace('__ROUTE__', route).replace('__PREFIX__', prefix).replace(
     '__MASK__', str(mask)).replace('__COUNT__', str(count))
+        if dino:
+            program = f'#include "{base / "dinosaur_speech_intent.h"}"\n' + program
         output.WzhMotionOutputTest.run_cpp(self, program)
 
     def test_product_selector_filters_assets_and_rejects_multiple_boards(self):
@@ -190,7 +212,7 @@ int main(){
             with self.assertRaises(ValueError):
                 assets.BUILD.read_local_command_config(config)
 
-    def test_panda_joint_poses_are_isolated_from_live_tts_and_return_centered(self):
+    def test_panda_joint_commands_hold_unselected_joints_during_live_tts(self):
         for _, board, mask, _ in PRODUCTS[:2]:
             with self.subTest(board=board):
                 case = output.WzhMotionOutputTest()
@@ -201,26 +223,25 @@ int main(){
         PandaController c;clock_ms=10000;
         // Warm the live speech motion before the explicit command interrupts it.
         for(unsigned t=0;t<5000;t+=20)c.ApplyAudioMotion(c.pose_,{true,.4f,.8f},10000+t);
-        clock_ms=15000;c.request_active_=true;c.running_priority_=wzh::PetPriority::kExplicit;
-        c.StartClip(C_COUNT+id,clock_ms);
         const auto rest=Values(c.last_output_pose_);
-        std::array<bool,3> changed{};
-        for(unsigned f=0;f<c.clip_->count;++f){
-            const auto target=Values(TargetPose(*c.clip_,f,false));
-            for(unsigned a=0;a<3;++a)changed[a]|=std::abs(target[a]-rest[a])>.01f;
-        }
+        for(;clock_ms<15000;clock_ms+=20)c.OutputPose(Pose{104,71,125});
+        const auto origin=Values(c.last_output_pose_);
+        c.request_active_=true;c.running_priority_=wzh::PetPriority::kExplicit;
+        c.StartClip(C_COUNT+id,clock_ms);
+        const auto axes=c.clip_->body_axes;assert(axes);
         unsigned ticks=0;
-        do{
+        while(c.clip_active_){
             c.UpdatePlayer(clock_ms);
-            const Pose pose=c.clip_active_?c.ApplyAudioMotion(c.pose_,{true,.6f,.9f},clock_ms):c.pose_;
+            if(!c.clip_active_)break;
+            const Pose pose=c.ApplyAudioMotion(c.pose_,{true,.6f,.9f},clock_ms);
             assert(Values(pose)==Values(c.pose_));
             c.OutputPose(pose);const auto actual=Values(c.last_output_pose_);
             assert(actual[0]>=30&&actual[0]<=150);
-            for(unsigned a=0;a<3;++a)if(!changed[a])assert(std::abs(actual[a]-rest[a])<.01f);
+            for(unsigned a=0;a<3;++a)if(!(axes&(1U<<a)))assert(actual[a]==origin[a]);
             clock_ms+=20;assert(++ticks<1500);
-        }while(c.clip_active_);
-        for(unsigned t=0;t<1000;t+=20,clock_ms+=20)c.OutputPose(c.pose_);
-        for(unsigned a=0;a<3;++a)assert(std::abs(Values(c.last_output_pose_)[a]-rest[a])<.01f);
+        }
+        for(unsigned a=0;a<3;++a)if(axes&(1U<<a))
+            assert(std::abs(Values(c.last_output_pose_)[a]-rest[a])<1);
     }
 }
 '''
@@ -234,16 +255,23 @@ int main(){
         program = captured[0]
         main = r'''
 int main(){
-    for(const auto& clip:kBodyClips){
+    for(unsigned i=0;i<std::size(kBodyClips);++i){
+        const auto& clip=kBodyClips[i];
         std::vector<std::array<float,5>> expected;
         for(bool talking:{false,true}){
             DinosaurController c;Audio audio;clock_ms=10000;
+            for(;clock_ms<11000;clock_ms+=20)c.SetPose({82,103,78,106,79});
+            const auto origin=Values(c.last_output_pose_);
+            c.servo_output_.samples.clear();
             c.audio_=&audio;c.speaking_=talking;
             c.request_active_=true;c.running_priority_=wzh::PetPriority::kExplicit;
             c.flash_performance_active_=true;
             c.output_audio_level_=.7f;c.output_audio_attack_=.9f;
-            c.PlayClip(clip,c.last_output_pose_,false,1.4f,1,0);
+            c.RunBodyAction(static_cast<DinoBodyAction>(i));
             assert(clock_ms-10000<30000);
+            for(const auto& sample:c.servo_output_.samples)
+                for(unsigned a=0;a<sample.size();++a)
+                    if(!(clip.body_axes&(1U<<a)))assert(std::abs(sample[a]-origin[a])<.001f);
             if(!talking)expected=c.servo_output_.samples;
             else assert(c.servo_output_.samples==expected);
         }

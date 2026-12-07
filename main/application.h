@@ -6,11 +6,13 @@
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "audio_service.h"
@@ -69,16 +71,14 @@ public:
 
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
-    void QueueTouchConversationInput(std::string text);
+    bool HasConversationServiceConfiguration() const { return conversation_configured_.load(); }
+    void RequestConversationServiceRetry();
     bool IsVoiceEnrollmentActive() const { return voice_enrollment_active_.load(); }
-    bool IsConversationReopening() const {
-        return barge_in_reconnecting_.load() || voice_enrollment_reconnecting_.load();
-    }
     bool RequestDeviceVoiceEnrollment(const std::string& name);
+    bool RequestCancelDeviceVoiceEnrollment(uint32_t request);
     uint32_t DeviceVoiceEnrollmentRequest() const {
         return device_voice_enrollment_generation_.load();
     }
-    bool RequestCancelDeviceVoiceEnrollment(uint32_t request);
     const char* DeviceVoiceEnrollmentStatus() const;
     const char* DeviceVoiceEnrollmentFailure() const;
     bool RequestExternalVoicePreview(const std::string& voice = {});
@@ -115,6 +115,10 @@ public:
     void AbortSpeaking(AbortReason reason);
     // Safe from board callbacks: cancel speech/listening on the application task.
     void StopInteraction(bool play_exit_sound = false);
+    void PrepareConversationNetworkSwitch();
+    void PrepareNetworkTransportSwitch(std::function<void(bool)> ready,
+                                       std::function<bool()> still_needed = {});
+    bool IsConversationRecovering() const;
 
     // Complete session toggle: also exits while connecting or speaking.
     // Unlike ToggleChatState(), it never starts provisioning audio tests.
@@ -140,27 +144,27 @@ public:
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
+#if CONFIG_ENABLE_ONLINE_UPDATES
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
-    bool CanEnterSleepMode();
-#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
-    size_t GetMcpWireOverhead() const;
 #endif
+    bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
+    size_t GetMcpWireOverhead() const;
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
+    bool IsCellularServerConnected() const { return cellular_server_connected_.load(); }
+#endif
 
     /**
      * Reset protocol resources (thread-safe)
      * Can be called from any task to release resources allocated after network connected
      * This includes closing audio channel, resetting protocol and ota objects
      */
-    void ResetProtocol();
-#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
-    void PrepareNetworkTransportSwitch(std::function<void(bool)> ready);
-#endif
+    void ResetProtocol(std::function<void()> after_reset = {});
 
 private:
     Application();
@@ -171,6 +175,49 @@ private:
     // A reconnect worker retains the protocol until its pending handshake ends.
     std::shared_ptr<Protocol> protocol_;
     std::atomic<uint32_t> protocol_generation_{0};
+    std::atomic<int64_t> last_listening_voice_edge_us_{0};
+#if CONFIG_WZH_CONVERSATION_WAIT_SOUND
+    ConversationWaitTurn conversation_wait_turn_;
+    void ArmConversationWaitSound();
+#endif
+#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
+    struct CellularAudioSession {
+        uint32_t protocol;
+        uint32_t interaction;
+        uint32_t capture = 0;
+    };
+    struct CellularAudioSend {
+        std::shared_ptr<Protocol> protocol;
+        std::array<std::unique_ptr<AudioStreamPacket>, 3> packets;
+        CellularAudioSession session;
+    };
+    TaskHandle_t cellular_audio_task_ = nullptr;
+    std::mutex cellular_audio_mutex_;
+    CellularAudioSend cellular_audio_send_{};
+    bool cellular_audio_in_flight_ = false;  // Main task only.
+    void QueueCellularAudioSend();
+    bool IsCellularAudioSendCurrent(const CellularAudioSession& session) const;
+    void RunCellularAudioSend();
+    void HandleCellularAudioSendFailure();
+    std::atomic<bool> cellular_server_connected_{false};
+    std::atomic<bool> conversation_transport_disconnected_{false};
+    uint32_t disconnect_recovery_generation_ = 0;
+    bool disconnect_recovery_attempted_ = false;
+    std::atomic<bool> cellular_prewarming_{false};
+    std::atomic<bool> cellular_prewarmed_{false};
+    std::atomic<uint32_t> server_audio_packets_{0};
+    std::atomic<unsigned> cellular_pending_mcp_{0};
+    int64_t cellular_prewarm_next_us_ = 0;
+    bool cellular_prewarm_retired_ = false;  // Main task only.
+    EventBits_t cellular_prewarm_pending_events_ = 0;
+    uint32_t cellular_pending_interaction_generation_ = 0;
+    uint32_t cellular_pending_protocol_generation_ = 0;
+    std::string cellular_prewarm_wake_word_;
+    void MaybePrewarmCellularAudio();
+    void ConsumePrewarmedCellularAudio();
+    void QueueCellularInteraction(EventBits_t event);
+    void ReplayCellularInteraction();
+#endif
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     DeviceStateMachine state_machine_;
@@ -187,19 +234,15 @@ private:
     std::atomic<bool> local_assets_applied_{false};
     std::atomic<bool> interaction_stopped_{false};
     std::atomic<uint32_t> interaction_generation_{0};
-    struct TouchConversationInput {
-        std::string text;
-        uint32_t interaction_generation = 0;
-        uint32_t protocol_generation = 0;
-        int64_t received_us = 0;
-    };
-    std::mutex touch_input_mutex_;
-    TouchConversationInput pending_touch_input_;
-    std::atomic<int64_t> last_listening_voice_edge_us_{0};
-    int64_t next_touch_input_us_ = 0;  // Main task only.
-    void SendPendingTouchConversationInput();
 #if CONFIG_USE_VOICE_BARGE_IN
     std::atomic<uint32_t> pending_voice_interruption_{0};
+#if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
+    uint32_t cellular_recovery_generation_ = 0;
+    bool cellular_recovery_attempted_ = false;
+#endif
+#if CONFIG_WZH_DINO_KEYWORD_BARGE_IN
+    std::atomic<int64_t> keyword_interruption_until_us_{0};
+#endif
     BargeInReplyGate barge_in_reply_gate_;
     void HandleVoiceInterruptionEvent();
 #endif
@@ -225,15 +268,23 @@ private:
     std::atomic<bool> external_tts_selected_{false};
     std::atomic<bool> voice_enrollment_active_{false};
     std::atomic<int> device_voice_enrollment_status_{0};
-    std::atomic<uint32_t> device_voice_enrollment_generation_{0};
-    bool device_voice_enrollment_from_chat_ = false;  // Main task only.
     std::atomic<bool> device_voice_enrollment_attempted_{false};
+    std::atomic<uint32_t> device_voice_enrollment_generation_{0};
+    bool device_voice_enrollment_from_chat_ = false;
     // Block late server speech for a local voice-selection turn until the next user transcript.
     std::atomic<bool> voice_selection_reply_guard_{false};
-    std::atomic<uint32_t> external_voice_preview_request_{0};
     std::atomic<bool> external_voice_preview_active_{false};
-    // 0 idle, 1 requested/playing, 2 complete, 3 failed, 4 cancelled.
+    // 0 idle, 1 queued, 2 complete, 3 failed, 4 cancelled, 5 playing.
     std::atomic<int> external_voice_preview_status_{0};
+    struct VoicePreviewRequest {
+        std::string voice;
+        uint32_t request;
+        uint32_t generation;
+        int64_t deadline_us;
+    };
+    std::atomic<uint32_t> external_voice_preview_request_{0};
+    std::optional<VoicePreviewRequest> pending_voice_preview_;
+    void ServiceExternalVoicePreview();
     std::atomic<bool> voice_enrollment_reconnecting_{false};
     std::atomic<bool> barge_in_reconnecting_{false};
     // A delayed server goodbye may arrive immediately after enrollment ends.
@@ -246,59 +297,57 @@ private:
         false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ =
         false;  // Waiting for playback to drain before starting listening (auto mode)
+    bool wake_word_rearm_pending_ = false;  // Main task only.
     // Double-click entry only: play the ready prompt before opening the mic.
     // Wake-word and other original XiaoZhi entry paths keep their behavior.
     bool entry_prompt_before_listening_ = false;
     int clock_ticks_ = 0;
-    TaskHandle_t activation_task_handle_ = nullptr;
-    std::atomic<bool> network_link_up_{false};
-    int64_t network_resume_deadline_us_ = 0;  // main-task owned
-    uint32_t network_resume_generation_ = 0;  // main-task owned
-    bool network_connected_ = false;          // main-task owned
-    bool activation_retry_pending_ = false;   // main-task owned
-
-    // Main-task-owned transient Wi-Fi UDP retry state.
-    std::unique_ptr<AudioStreamPacket> uplink_retry_;
-    uint32_t uplink_retry_generation_ = 0;
-    uint32_t uplink_retry_protocol_ = 0;
-    unsigned uplink_retry_count_ = 0;
-    int64_t uplink_retry_due_us_ = 0, uplink_retry_expires_us_ = 0;
-    int64_t uplink_failure_started_us_ = 0, uplink_reconnect_after_us_ = 0;
-    uint32_t uplink_failure_generation_ = 0;
-    int64_t first_interrupted_uplink_us_ = 0;
-    uint32_t first_interrupted_uplink_generation_ = 0;
-    void SendQueuedVoice();
-
+    TaskHandle_t reserved_activation_task_ = nullptr;
+    bool activation_running_ = false;
+    int64_t activation_task_retry_us_ = 0;
+    std::atomic<bool> activation_protocol_ready_{false};
+    std::atomic<bool> conversation_configured_{false};
+    std::atomic<uint32_t> network_resume_generation_{0};
+    std::atomic<int64_t> network_resume_deadline_us_{0};
+    bool activation_network_ready_pending_ = false;
 
     // Event handlers
     void HandleStateChangedEvent();
     void HandleToggleChatEvent();
     void HandleToggleConversationEvent();
+    bool HandleConversationUnavailable();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();
     void HandleNetworkConnectedEvent();
-    void HandleNetworkDisconnectedEvent();
+    void SuspendConversationForNetworkLoss(int64_t recovery_us);
     void ServiceConversationNetworkRecovery();
-    void StopInteractionInternal(bool play_exit_sound, bool network_lost);
+    bool IsShuttingDown() const;
+    void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
+    void ServiceWakeWordRearm();
     void ContinueOpenAudioChannel(ListeningMode mode);
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
-    void FlushEarlyAudio();
+    bool FlushEarlyAudio(uint32_t external_turn);
     void ClearEarlyAudio();
     void ConfigureWakeWordForListening();
     void ResumeAfterVoiceEnrollment(uint32_t generation);
-    bool ReopenConversation(uint32_t generation, bool after_network_loss, bool replace_channel = false);
+#if CONFIG_USE_VOICE_BARGE_IN
+    bool ReconnectAfterVoiceInterruption(uint32_t generation, bool close_first = false,
+                                         bool reopen = true, bool resume_listening = false,
+                                         std::optional<ListeningMode> mode = std::nullopt);
+#endif
 
     // Activation task (runs in background)
+    TaskHandle_t CreateActivationTask();
     void ActivationTask();
 
     // Helper methods
     void CheckAssetsVersion();
     void CheckNewVersion();
-    void InitializeProtocol();
+    bool InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
     ListeningMode GetDefaultListeningMode() const;

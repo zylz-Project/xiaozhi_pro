@@ -10,6 +10,7 @@
 #include "external_tts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "voice_text_batch.h"
 
 namespace voice_tts {
 class VoiceSession final : public ExternalTts {
@@ -26,8 +27,12 @@ public:
     void Cancel() override;
 
 private:
+    enum class DuplexResult { kFallback, kDone, kFailed };
     static void TaskEntry(void* context);
     void Run(uint32_t generation);
+    DuplexResult RunDuplex(
+        const std::function<bool()>& cancelled,
+        const std::function<bool(const uint8_t*, size_t, const std::atomic<bool>*)>& sink);
     void CompleteWorker(uint32_t generation);
     struct PendingTurn {
         std::string provider, api_key, voice_id;
@@ -36,14 +41,13 @@ private:
         uint32_t generation = 0;
     };
     std::mutex mutex_;
-    std::deque<std::string> queue_;
+    std::deque<QueuedText> queue_;
     std::function<void(bool)> completion_;
     std::atomic<uint32_t> generation_{0};
     std::atomic<uint32_t> active_generation_{0};
     std::atomic<bool> bypass_next_{false};
     TaskHandle_t task_ = nullptr;
 #if CONFIG_WZH_VOICE_PSRAM_WORKER_EXPERIMENT
-    // Persistent worker is owned by the board singleton and never self-deletes.
     TaskHandle_t worker_task_ = nullptr;
 #endif
     std::unique_ptr<PendingTurn> pending_;
@@ -54,6 +58,7 @@ private:
     bool had_text_ = false;
     bool overflow_ = false;
     size_t queued_bytes_ = 0;
+    int64_t retry_duplex_at_us_ = 0;  // Only accessed by the active worker.
     std::string provider_;
     std::string api_key_;
     std::string voice_id_;

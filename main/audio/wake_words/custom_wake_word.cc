@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <string_view>
 
 #include <esp_log.h>
 #include <esp_mn_iface.h>
@@ -14,29 +13,6 @@
 #include <cJSON.h>
 
 #define TAG "CustomWakeWord"
-
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-namespace {
-bool IsInterruptionToken(std::string_view token) {
-    return token == "local:interrupt" || token == "local:stop" || token == "local:chat_wake";
-}
-
-bool ContainsPinyinPhrase(std::string_view utterance, std::string_view phrase) {
-    if (phrase.empty())
-        return false;
-    // MultiNet7 inserts a space before each recognized syllable.
-    for (auto start = utterance.find(phrase); start != std::string_view::npos;
-         start = utterance.find(phrase, start + 1)) {
-        const auto end = start + phrase.size();
-        if ((start == 0 || utterance[start - 1] == ' ') &&
-            (end == utterance.size() || utterance[end] == ' ')) {
-            return true;
-        }
-    }
-    return false;
-}
-}  // namespace
-#endif
 
 CustomWakeWord::CustomWakeWord() : wake_word_opus_() {}
 
@@ -97,8 +73,8 @@ void CustomWakeWord::ParseWakenetModelConfig() {
                     cJSON* action = cJSON_GetObjectItem(command, "action");
                     if (cJSON_IsString(command_name) && cJSON_IsString(text) &&
                         cJSON_IsString(action)) {
-                        commands_.push_back(
-                            {command_name->valuestring, text->valuestring, action->valuestring});
+                        commands_.push_back({command_name->valuestring, text->valuestring,
+                                             std::strcmp(action->valuestring, "wake") == 0});
                         ESP_LOGI(TAG, "Command: %s, Text: %s, Action: %s",
                                  command_name->valuestring, text->valuestring, action->valuestring);
                     }
@@ -121,47 +97,18 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list,
         owns_models_ = models_ != nullptr;
 #ifdef CONFIG_CUSTOM_WAKE_WORD
         threshold_ = CONFIG_CUSTOM_WAKE_WORD_THRESHOLD / 100.0f;
-        commands_.push_back({CONFIG_CUSTOM_WAKE_WORD, CONFIG_CUSTOM_WAKE_WORD_DISPLAY, "wake"});
+        commands_.push_back({CONFIG_CUSTOM_WAKE_WORD, CONFIG_CUSTOM_WAKE_WORD_DISPLAY, true});
 #endif
     } else {
         models_ = models_list;
         ParseWakenetModelConfig();
     }
 
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-    if (models_list != nullptr) {
-        threshold_ = CONFIG_WZH_OFFLINE_COMMAND_THRESHOLD / 100.0f;
-        // Keep app-only updates compatible with the original model partition.
-        constexpr const char* aliases[] = {
-#define WZH_INTERRUPT_PHRASE(phrase) phrase,
-#include "wzh_tail_interrupt_phrases.inc"
-#undef WZH_INTERRUPT_PHRASE
-        };
-        for (const auto* alias : aliases) {
-            std::string phrase(alias);
-#if CONFIG_BOARD_TYPE_WZH_CRAWLPANDA || CONFIG_BOARD_TYPE_WZH_DINOSAUR
-            if (const auto name = phrase.find("xiao wu"); name != std::string::npos) {
-#if CONFIG_BOARD_TYPE_WZH_CRAWLPANDA
-                phrase.replace(name, 7, "xiao hua");
-#else
-                phrase.replace(name, 7, "xiao wei");
-#endif
-            }
-#endif
-            if (std::none_of(commands_.begin(), commands_.end(), [&phrase](const Command& entry) {
-                    return entry.command == phrase;
-                })) {
-                commands_.push_back({std::move(phrase), "local:interrupt", "wake"});
-            }
-        }
-    }
-#endif
     if (local_commands_only_) {
-        // Accept only explicitly local commands from assets; this includes
-        // the per-product local:chat_wake command used by WZH products.
+        // WZH routes explicit local actions through the application.
         commands_.erase(std::remove_if(commands_.begin(), commands_.end(),
                                        [](const Command& command) {
-                                           return command.action != "wake" ||
+                                           return !command.wake ||
                                                   command.text.rfind("local:", 0) != 0;
                                        }),
                         commands_.end());
@@ -191,16 +138,17 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list,
         return false;
     }
 
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-    supports_phrase_interruption_ = std::string_view(mn_name_).starts_with("mn7_cn");
-#endif
     multinet_ = esp_mn_handle_from_name(mn_name_);
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
     if (multinet_model_data_ == nullptr) {
         ESP_LOGE(TAG, "Failed to allocate MultiNet model");
         return false;
     }
-    multinet_->set_det_threshold(multinet_model_data_, threshold_);
+    // Let the standby router consider borderline multi-syllable motion commands.
+    // Short words, power controls and conversation interruptions keep the configured threshold.
+    const float model_threshold =
+        local_commands_only_ ? std::max(0.01f, threshold_ - 0.05f) : threshold_;
+    multinet_->set_det_threshold(multinet_model_data_, model_threshold);
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
@@ -237,19 +185,21 @@ void CustomWakeWord::Stop() {
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
+    short_command_ = {};
     reset_pending_ = true;
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
-    FeedSamples(data.data(), data.size(), false);
+    FeedSamples(data.data(), data.size(), false, CommandMode::kAll, false);
 }
 
-void CustomWakeWord::FeedMono(const int16_t* data, size_t samples, bool phrase_interruption) {
-    FeedSamples(data, samples, true, phrase_interruption);
+void CustomWakeWord::FeedMono(const int16_t* data, size_t samples, CommandMode mode,
+                              bool vad_silence) {
+    FeedSamples(data, samples, true, mode, vad_silence);
 }
 
-void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono,
-                                 [[maybe_unused]] bool phrase_interruption) {
+void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono, CommandMode mode,
+                                 bool vad_silence) {
     if (multinet_model_data_ == nullptr || data == nullptr || samples == 0) {
         return;
     }
@@ -259,23 +209,44 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono,
     if (!running_) {
         return;
     }
-    bool reset = reset_pending_.exchange(false);
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-    const bool scan_phrases = phrase_interruption && supports_phrase_interruption_;
-    if (scan_phrases != phrase_interruption_) {
-        phrase_interruption_ = scan_phrases;
-        input_buffer_.clear();
-        reset = true;
-    }
-#else
-    constexpr bool scan_phrases = false;
-#endif
-    if (reset) {
+    if (reset_pending_.exchange(false)) {
         multinet_->clean(multinet_model_data_);
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-        poll_raw_phrase_ = true;
-#endif
     }
+
+    constexpr size_t kQuietTailSamples = 16 * 192;
+    constexpr size_t kMaxTailSamples = 16 * 448;
+    const bool standby = mode == CommandMode::kStandby;
+    if (short_command_.token && !standby) {
+        short_command_ = {};
+        input_buffer_.clear();
+        multinet_->clean(multinet_model_data_);
+    }
+    if (short_command_.token) {
+        if (!short_command_.cancelled) {
+            short_command_.elapsed_samples += samples;
+            // Fresh speech after a gap or a long voiced tail may complete a
+            // longer command. Suppress repeated prefix matches until quiet.
+            short_command_.cancelled =
+                short_command_.elapsed_samples > kMaxTailSamples ||
+                (!vad_silence && (short_command_.quiet_samples != 0 ||
+                                  short_command_.elapsed_samples >= kQuietTailSamples));
+        }
+        short_command_.quiet_samples =
+            vad_silence ? std::min(kQuietTailSamples, short_command_.quiet_samples + samples) : 0;
+    }
+
+    auto dispatch = [&](const std::string& text) {
+        last_detected_wake_word_ = text;
+        running_ = false;
+        input_buffer_.clear();
+        short_command_ = {};
+        multinet_->clean(multinet_model_data_);
+        // The application can stop or re-arm the detector in its callback.
+        lock.unlock();
+        if (wake_word_detected_callback_) {
+            wake_word_detected_callback_(last_detected_wake_word_);
+        }
+    };
 
     // If input channels is 2, we need to fetch the left channel data
     if (!mono && codec_->input_channels() > 1) {
@@ -294,73 +265,99 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono,
         }
 #endif
 
-        const auto mn_state = multinet_->detect(multinet_model_data_, input_buffer_.data());
-        bool query = mn_state == ESP_MN_STATE_DETECTED;
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-        if (scan_phrases) {
-            // Poll a partial utterance every other frame, and always check
-            // the final frame before MultiNet discards its phrase history.
-            query = query || poll_raw_phrase_ || mn_state == ESP_MN_STATE_TIMEOUT;
-            poll_raw_phrase_ = !query || mn_state == ESP_MN_STATE_TIMEOUT;
-        }
-#endif
-        const auto* mn_result = query ? multinet_->get_results(multinet_model_data_) : nullptr;
-        const Command* detected = nullptr;
-        if (mn_result != nullptr && mn_state == ESP_MN_STATE_DETECTED) {
-            const int result_count = std::min(mn_result->num, ESP_MN_RESULT_MAX_NUM);
-            for (int i = 0; i < result_count && running_; ++i) {
+        esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, input_buffer_.data());
+
+        if (mn_state == ESP_MN_STATE_DETECTED) {
+            esp_mn_results_t* mn_result = multinet_->get_results(multinet_model_data_);
+            for (int i = 0; i < mn_result->num && running_; i++) {
                 const int command_id = mn_result->command_id[i];
                 if (command_id <= 0 || static_cast<size_t>(command_id) > commands_.size()) {
                     ESP_LOGW(TAG, "Ignoring unknown command ID %d", command_id);
                     continue;
                 }
                 const auto& command = commands_[command_id - 1];
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-                if (scan_phrases && !IsInterruptionToken(command.text))
-                    continue;
-#endif
-                if (command.action == "wake") {
-                    ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
-                             command_id, mn_result->string, mn_result->prob[i]);
-                    detected = &command;
-                    break;
-                }
-            }
-        }
-#if (CONFIG_BOARD_TYPE_WZH_TAILREDPANDA || CONFIG_WZH_DIALOGUE_PARITY) && CONFIG_WZH_DINO_KEYWORD_BARGE_IN
-        if (!detected && scan_phrases && mn_result != nullptr && running_) {
-            const auto* raw = mn_result->raw_string;
-            const auto* end = static_cast<const char*>(
-                std::memchr(raw, '\0', sizeof(mn_result->raw_string)));
-            if (end && end != raw) {
-                const std::string_view utterance(raw, end - raw);
-                for (const auto& command : commands_) {
-                    if (command.action == "wake" && IsInterruptionToken(command.text) &&
-                        ContainsPinyinPhrase(utterance, command.command)) {
-                        detected = &command;
-                        ESP_LOGI(TAG, "Interruption keyword in speech: %s", command.command.c_str());
+                if (command.wake) {
+                    const bool interruption = command.text == "local:interrupt" ||
+                                              command.text == "local:stop" ||
+                                              command.text == "local:chat_wake";
+                    // Keep the best match authoritative even when its action is
+                    // unavailable in the current capture mode.
+                    if ((standby && command.text == "local:interrupt") ||
+                        (mode == CommandMode::kInterruption && !interruption)) {
                         break;
                     }
+                    if (local_commands_only_ && !(mn_result->prob[i] >= threshold_)) {
+                        const bool motion =
+                            command.text == "local:crawl" || command.text == "local:wave_both" ||
+                            command.text == "local:look_left" ||
+                            command.text == "local:look_right" ||
+                            command.text == "local:wag_tail" || command.text == "local:tail_up";
+                        if (!standby || i != 0 || !motion ||
+                            !(mn_result->prob[i] >= threshold_ - 0.05f) ||
+                            std::count(command.command.begin(), command.command.end(), ' ') < 2)
+                            break;
+                        bool ambiguous = false;
+                        for (int alt = 1; alt < mn_result->num; ++alt) {
+                            const int id = mn_result->command_id[alt];
+                            if (id > 0 && static_cast<size_t>(id) <= commands_.size() &&
+                                commands_[id - 1].text != command.text &&
+                                mn_result->prob[alt] + 0.10f >= mn_result->prob[i]) {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                        if (ambiguous)
+                            break;
+                    }
+                    const bool goodbye =
+                        command.command == "bai bai" && command.text == "local:shutdown";
+                    const bool approach =
+                        command.command == "guo lai" && command.text == "local:crawl";
+                    if (standby && (goodbye || approach)) {
+                        if (!(mn_result->prob[i] >= threshold_))
+                            break;
+                        for (int alt = i + 1; alt < mn_result->num; ++alt) {
+                            const int id = mn_result->command_id[alt];
+                            if (id <= 0 || static_cast<size_t>(id) > commands_.size() ||
+                                !(mn_result->prob[alt] >= threshold_)) {
+                                continue;
+                            }
+                            const auto& alternative = commands_[id - 1];
+                            const bool wag = goodbye && alternative.command == "bai bai wei ba" &&
+                                             alternative.text == "local:wag_tail";
+                            const bool hug = approach && alternative.command == "guo lai bao bao" &&
+                                             alternative.text == "local:affection";
+                            const bool stop = approach && alternative.text == "local:stop" &&
+                                              (alternative.command == "bie guo lai" ||
+                                               alternative.command == "bu yao guo lai");
+                            if (wag || hug || stop) {
+                                dispatch(alternative.text);
+                                return;
+                            }
+                        }
+                        // Continue feeding MultiNet while the short match waits
+                        // for silence so a later full phrase can take priority.
+                        const char* token = goodbye ? "local:shutdown" : "local:crawl";
+                        if (!short_command_.token)
+                            short_command_.token = token;
+                        else if (command.text != short_command_.token)
+                            short_command_.cancelled = true;
+                        break;
+                    }
+                    ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
+                             command_id, mn_result->string, mn_result->prob[i]);
+                    dispatch(command.text);
+                    return;
                 }
             }
-        }
-#endif
-        if (detected && running_) {
-            last_detected_wake_word_ = detected->text;
-            running_ = false;
-            input_buffer_.clear();
-            multinet_->clean(multinet_model_data_);
-
-            // The callback may stop or re-arm recognition.
-            lock.unlock();
-            if (wake_word_detected_callback_)
-                wake_word_detected_callback_(last_detected_wake_word_);
-            return;
-        }
-        if (mn_state == ESP_MN_STATE_TIMEOUT) {
+            if (!short_command_.token) {
+                multinet_->clean(multinet_model_data_);
+            }
+        } else if (mn_state == ESP_MN_STATE_TIMEOUT) {
             ESP_LOGD(TAG, "Command word detection timeout, cleaning state");
-            multinet_->clean(multinet_model_data_);
-        } else if (!scan_phrases && mn_state == ESP_MN_STATE_DETECTED) {
+            if (short_command_.token) {
+                short_command_.cancelled = true;
+            }
             multinet_->clean(multinet_model_data_);
         }
 
@@ -368,6 +365,15 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono,
             break;
         }
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunksize);
+    }
+    if (running_ && short_command_.token && short_command_.quiet_samples >= kQuietTailSamples) {
+        if (!short_command_.cancelled) {
+            ESP_LOGI(TAG, "Short offline command confirmed: %s", short_command_.token);
+            dispatch(short_command_.token);
+        } else {
+            short_command_ = {};
+            multinet_->clean(multinet_model_data_);
+        }
     }
 }
 

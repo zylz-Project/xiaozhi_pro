@@ -35,15 +35,13 @@ inline void FeedBargeReference(VoiceBargeIn&detector,int64_t now,float rms=1000,
 class VoiceBargeInTest(unittest.TestCase):
     run_cpp = runtime_tests.FirmwareRuntimeOptimizationsTest.run_cpp
 
-    def test_dinosaur_vadnet_trial_uses_one_neural_model_and_no_audio_debugger(self):
+    def test_dinosaur_release_uses_webrtc_without_experimental_vadnet(self):
         builds = json.loads((ROOT/'main/boards/wzh_dinosaur/config.json').read_text())['builds']
-        trial = next(b for b in builds if b['name'] == 'wzh-dinosaur-vadnet-test')
-        options = set(trial['sdkconfig_append'])
-        for setting in ('CONFIG_USE_VOICE_BARGE_IN=y', 'CONFIG_SR_VADN_VADNET1_MEDIUM=y',
-                        'CONFIG_VOICE_BARGE_IN_VADNET_EXPERIMENT=y', 'CONFIG_SR_NSN_NSNET2=n',
-                        'CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND=n', 'CONFIG_USE_AUDIO_DEBUGGER=n',
-                        'CONFIG_VOICE_BARGE_IN_SHADOW=n'):
+        options = set(builds[0]['sdkconfig_append'])
+        for setting in ('CONFIG_USE_VOICE_BARGE_IN=y', 'CONFIG_SR_VADN_WEBRTC=y',
+                        'CONFIG_SR_VADN_VADNET1_MEDIUM=n', 'CONFIG_USE_AUDIO_DEBUGGER=n'):
             self.assertIn(setting, options)
+        self.assertNotIn('CONFIG_VOICE_BARGE_IN_VADNET_EXPERIMENT=y', options)
 
     def test_motion_guard_requires_five_frames_without_changing_default(self):
         self.run_cpp(HEADER + r'''
@@ -65,22 +63,6 @@ int main(){
 }
 ''')
 
-    def test_keyword_near_end_keeps_one_short_syllable_gap(self):
-        self.run_cpp('#define CONFIG_WZH_DINO_KEYWORD_BARGE_IN 1\n' + HEADER + r'''
-#include <cassert>
-int main(){
- VoiceBargeIn detector;auto speech=BargeWave(1500);int64_t now=0;
- auto frame=[&](bool vad){now+=60000;FeedBargeReference(detector,now);
-   return detector.Observe(speech.data(),speech.size(),vad,now);};
- auto settle=[&]{detector.Begin();for(int i=0;i<5;++i)assert(!frame(false));};
- settle();assert(!frame(true));assert(!frame(false));assert(frame(true));
- assert(detector.required_speech_ms()==120);
- detector.Cancel();settle();assert(!frame(true));
- for(int i=0;i<3;++i)assert(!frame(false));
- assert(!frame(true));assert(frame(true));
-}
-''')
-
     def test_dinosaur_motion_guard_uses_recent_powered_command_only(self):
         source=(ROOT/'main/boards/wzh_dinosaur/wzh_dinosaur.cc').read_text()
         method=queue_function(source,'size_t GetBargeInMinimumSpeechSamples() const')
@@ -95,7 +77,7 @@ struct Controller {
  int64_t LastServoCommandMovementUs()const{return last;}
  bool ServoPoweredForBargeIn()const{return powered;}
 };
-struct Base{virtual size_t GetBargeInMinimumSpeechSamples()const{return 2880;}};
+struct Base{virtual size_t GetBargeInMinimumSpeechSamples()const{return 0;}};
 struct Dinosaur : Base {Controller controller_;
 ''' + method + r'''
 };
@@ -295,8 +277,10 @@ int main(){
 #include <vector>
 #define CONFIG_USE_AUDIO_DEBUGGER 0
 constexpr int TAG=0,AUDIO_POWER_CHECK_INTERVAL_MS=1000;
+constexpr int kRealtimeInputSamples=160;
 template<class...T>void Log(T...){ }
 #define ESP_LOGI(...) Log(__VA_ARGS__)
+#define ESP_LOGD(...) Log(__VA_ARGS__)
 int64_t clock_us=10000000;int64_t esp_timer_get_time(){return clock_us;}
 void esp_timer_stop(int){}void esp_timer_start_periodic(int,int){}
 using esp_ae_sample_t=int16_t*;
@@ -317,11 +301,14 @@ struct Codec{
 struct AudioService{
  Codec codec;Codec*codec_=&codec;int audio_power_timer_=0;
  void*input_resampler_=this;std::mutex input_resampler_mutex_,audio_queue_mutex_;
+ std::vector<int16_t>input_resample_scratch_;
  VoiceBargeIn voice_barge_in_;
  std::atomic<bool>voice_detected_{false};
  uint32_t reference_log_frames_=0,reference_active_frames_=0,reference_clipped_frames_=0;
  float reference_peak_rms_=0,microphone_peak_rms_=0;
- std::chrono::steady_clock::time_point last_input_time_;struct{int input_count=0;}debug_statistics_;
+ bool output_in_flight_=false;
+ std::chrono::steady_clock::time_point last_input_time_,last_output_time_;
+ struct{int input_count=0;}debug_statistics_;
  bool ReadAudioData(std::vector<int16_t>&,int,int);
 };
 '''+queue_function(source,'bool AudioService::ReadAudioData(')+r'''
@@ -434,6 +421,8 @@ int main(){
             'bool AudioService::IsVoiceInterruptionPending(',
             'bool AudioService::CommitVoiceInterruption(',
             'void AudioService::ReleaseVoiceInterruptionBuffer(',
+            'size_t AudioService::PopPacketsFromSendQueue(',
+            'void AudioService::DiscardQueuedSendPackets(',
             'void AudioService::QueueVoicePacket(',
             'void AudioService::PushTaskToEncodeQueue('))
         self.run_cpp('#define CONFIG_USE_VOICE_BARGE_IN 1\n' + HEADER + r'''
@@ -442,6 +431,7 @@ int main(){
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include "fixed_queue.h"
 constexpr int MAX_ENCODE_TASKS_IN_QUEUE=2,MAX_TIMESTAMPS_IN_QUEUE=3;
@@ -453,13 +443,13 @@ struct AudioStreamPacket{int number=0;};
 struct Codec{bool reference=true;bool input_reference(){return reference;}int output_volume(){return 70;}};
 struct Engine{bool ready=true;bool CanMonitorVoiceInterruption(){return ready;}};
 struct Board{static Board& GetInstance(){static Board board;return board;}
- size_t GetBargeInMinimumSpeechSamples() const{return 2880;}
- size_t GetBargeInSpeechGapSamples() const{return 1920;}};
+ size_t GetBargeInMinimumSpeechSamples() const{return 0;}};
 struct AudioService{
  Engine engine;Engine*audio_engine_=&engine;
- Codec codec;Codec*codec_=&codec;bool device_aec_enabled_=true,capture_enabled_=true,running=true,retain_interruption_prefix_=false;
+ Codec codec;Codec*codec_=&codec;bool device_aec_enabled_=true,capture_enabled_=true,running=true;
+ std::optional<size_t> interruption_prefix_remaining_;
  bool IsAudioProcessorRunning(){return running;}
- std::mutex audio_queue_mutex_;VoiceBargeIn voice_barge_in_;uint32_t capture_generation_=0;
+ std::mutex audio_queue_mutex_;VoiceBargeIn voice_barge_in_;std::atomic<uint32_t> capture_generation_{0};
  FixedQueue<AudioTask,2>audio_encode_queue_;
  FixedQueue<uint32_t,3>timestamp_queue_;std::condition_variable audio_queue_cv_;
  std::atomic<bool>voice_detected_{true};
@@ -471,6 +461,8 @@ struct AudioService{
  bool BeginVoiceInterruption();bool IsVoiceInterruptionMonitoring();
  bool IsVoiceInterruptionPending(uint32_t);bool CommitVoiceInterruption(uint32_t,bool=false);
  void ReleaseVoiceInterruptionBuffer();
+ size_t PopPacketsFromSendQueue(std::unique_ptr<AudioStreamPacket>*,size_t,uint32_t*);
+ void DiscardQueuedSendPackets();
  void QueueVoicePacket(std::unique_ptr<AudioStreamPacket>,uint32_t);
 };
 ''' + methods + r'''
@@ -482,7 +474,7 @@ int main(){
  service.codec.reference=false;assert(!service.BeginVoiceInterruption());service.codec.reference=true;
  service.running=false;assert(!service.BeginVoiceInterruption());service.running=true;
  service.engine.ready=false;assert(!service.BeginVoiceInterruption());service.engine.ready=true;
- assert(service.BeginVoiceInterruption());auto generation=service.capture_generation_;
+ assert(service.BeginVoiceInterruption());auto generation=service.capture_generation_.load();
  auto token=service.voice_barge_in_.token();assert(service.BeginVoiceInterruption());
  assert(service.capture_generation_==generation&&service.voice_barge_in_.token()==token);
  for(int i=0;i<20;++i){auto packet=std::make_unique<AudioStreamPacket>();packet->number=i;
@@ -511,11 +503,22 @@ int main(){
  for(int i=21;i<60;++i){auto p=std::make_unique<AudioStreamPacket>();p->number=i;
   service.QueueVoicePacket(std::move(p),generation);}
  assert(service.audio_send_queue_.size()==40&&service.audio_send_queue_.front()->number==8);
- service.ReleaseVoiceInterruptionBuffer();
- auto last=std::make_unique<AudioStreamPacket>();last->number=99;
- service.QueueVoicePacket(std::move(last),generation);
- for(int i=9;i<=47;++i){assert(service.audio_send_queue_.front()->number==i);service.audio_send_queue_.pop_front();}
- assert(service.audio_send_queue_.front()->number==99);service.audio_send_queue_.pop_front();
+ // Keep capturing faster than the modem drains. Every frame held at resume survives.
+ auto capture=[&](int number){auto p=std::make_unique<AudioStreamPacket>();p->number=number;
+  service.QueueVoicePacket(std::move(p),generation);};
+ std::unique_ptr<AudioStreamPacket> batch[3];
+ uint32_t snapshot=0;
+ for(int next=8;next<=47;){
+  size_t count=std::min(3,48-next);
+  assert(service.PopPacketsFromSendQueue(batch,count,&snapshot)==count&&snapshot==generation);
+  for(size_t i=0;i<count;++i){assert(batch[i]->number==next);capture(100+next++);}
+  capture(999);
+ }
+ // Freshness takes priority as soon as the original forty frames are handed off.
+ assert(!service.interruption_prefix_remaining_&&service.audio_send_queue_.size()==40);
+ assert(service.audio_send_queue_.front()->number==109);
+ service.DiscardQueuedSendPackets();
+ assert(service.capture_generation_!=snapshot);
  assert(service.audio_send_queue_.empty());
  assert(service.BeginVoiceInterruption());assert(!service.IsVoiceInterruptionPending(token));
  service.QueueVoicePacket(std::make_unique<AudioStreamPacket>(),generation); // Old encoder completion.
@@ -525,48 +528,6 @@ int main(){
  assert(service.barge_preroll_.empty()&&!service.CommitVoiceInterruption(token));
 }
 ''')
-
-    def test_default_and_barge_in_variants_enable_interruption_on_the_same_board(self):
-        for board, identity, wake_word in [
-            ('wzh_crawlPanda', 'wzh-crawlpanda', 'wn9_nihaoxiaoan_tts2'),
-            ('wzh_dinosaur', 'wzh-dinosaur', 'wn9_xiaolongxiaolong_tts'),
-            ('wzh_tailRedPanda', 'wzh-tailredpanda', 'wn9l_ni3hao3xing1bao3_tts3'),
-        ]:
-            with self.subTest(board=board):
-                config=json.loads((ROOT/'main/boards'/board/'config.json').read_text())
-                builds={b['name']:b for b in config['builds']}
-                ordinary=builds[identity];trial=builds[identity+'-barge-in']
-                self.assertEqual(config['type'],identity)
-                self.assertEqual(config['target'],'esp32s3')
-                for build in [ordinary,trial]:
-                    self.assertEqual(build['default_wake_word'],wake_word)
-                    settings=build['sdkconfig_append']
-                    self.assertEqual(len(settings),len({s.split('=',1)[0] for s in settings}))
-                    for setting in ['CONFIG_WZH_OFFLINE_COMMANDS=y',
-                                    'CONFIG_USE_AFE_WAKE_WORD=y',
-                                    'CONFIG_USE_AUDIO_DEBUGGER=n',
-                                    'CONFIG_VOICE_BARGE_IN_SHADOW=n']:
-                        self.assertIn(setting,settings)
-                for build in [ordinary, trial]:
-                    for setting in ['CONFIG_USE_VOICE_BARGE_IN=y',
-                                    'CONFIG_SR_VADN_WEBRTC=y',
-                                    'CONFIG_SR_VADN_VADNET1_MEDIUM=n',
-                                    'CONFIG_USE_SERVER_AEC=n',
-                                    'CONFIG_WAKE_WORD_DETECTION_IN_LISTENING=y']:
-                        self.assertIn(setting,build['sdkconfig_append'])
-                    expected = ['CONFIG_WZH_DINO_KEYWORD_BARGE_IN=y',
-                                'CONFIG_VOICE_BARGE_IN_NEURAL_FRONTEND=n',
-                                'CONFIG_SR_NSN_NSNET2=n', 'CONFIG_SR_NSN_WEBRTC=y']
-                    for setting in expected:
-                        self.assertIn(setting, build['sdkconfig_append'])
-                for setting in ['CONFIG_USE_VOICE_BARGE_IN=y',
-                                'CONFIG_SR_VADN_WEBRTC=y',
-                                'CONFIG_SR_VADN_VADNET1_MEDIUM=n',
-                                'CONFIG_USE_SERVER_AEC=n',
-                                'CONFIG_WAKE_WORD_DETECTION_IN_LISTENING=y',
-                                'CONFIG_ESP_CONSOLE_NONE=n',
-                                'CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y']:
-                    self.assertIn(setting,trial['sdkconfig_append'])
 
     def test_all_product_codecs_enable_reference_only_for_barge_in(self):
         for board in ['wzh_crawlPanda','wzh_dinosaur','wzh_tailRedPanda']:
@@ -640,15 +601,14 @@ int main(){
         program=program.replace('void EnableVoiceProcessing(bool enabled){voice=enabled;if(enabled)ResetDecoder();}',
             'void EnableVoiceProcessing(bool enabled){voice=processor_running=enabled;if(enabled)ResetDecoder();else monitoring=interruption_pending=false;}')
         program=program.replace('std::atomic<bool>interaction_stopped_{false};','''
-    uint32_t first_interrupted_uplink_generation_ = 0;
-    int64_t first_interrupted_uplink_us_ = 0;
     BargeInReplyGate barge_in_reply_gate_;
     std::atomic<uint32_t>pending_voice_interruption_{0};
+    std::atomic<int64_t>keyword_interruption_until_us_{0};
     void HandleVoiceInterruptionEvent();
-    bool ReopenConversation(uint32_t, bool, bool = false){return false;}
+    bool ReconnectAfterVoiceInterruption(uint32_t, bool = false, bool = true, bool = false, std::optional<ListeningMode> = std::nullopt){return false;}
     std::atomic<bool>interaction_stopped_{false};''')
         program=program.replace('void SendStartListening(int){++listens;}',
-            'bool CanRetryUplinkAudio(){return false;} void SendStartListening(int){++listens;events.push_back("listen");}')
+            'void SendStartListening(int){++listens;events.push_back("listen");}')
         program=program.replace('void AbortSpeaking(int){++aborts;}',
             'void AbortSpeaking(int){++aborts;aborted_=true;events.push_back("abort");}')
         program=program.replace('enum DeviceState{kDeviceStateIdle',
@@ -701,38 +661,6 @@ int main(){
 }
 ''',use_json=True)
 
-    def test_dinosaur_keyword_runs_real_abort_and_reply_fence(self):
-        source = (ROOT/'main/application.cc').read_text()
-        wake = queue_function(source, 'void Application::HandleWakeWordDetectedEvent(')
-        wake = wake[:wake.index('    if (!protocol_)')] + '}\n'
-        program = self.application()
-        program = program.replace('bool BeginVoiceInterruption(){',
-                                  'std::string keyword;std::string GetLastWakeWord(){return keyword;}\n    bool BeginVoiceInterruption(){')
-        program = program.replace('ExternalTts* GetExternalTts(){return nullptr;}',
-                                  'bool HandleLocalVoiceCommand(const std::string&){return true;}\n    bool SupportsLocalInteraction(){return true;}\n    ExternalTts* GetExternalTts(){return nullptr;}')
-        program = program.replace('void HandleVoiceInterruptionEvent();',
-                                  'void HandleVoiceInterruptionEvent();void HandleWakeWordDetectedEvent();')
-        self.run_cpp('#define CONFIG_WZH_DINO_KEYWORD_BARGE_IN 1\n'+program+wake+r'''
-int main(){
- Application app;app.Install();app.protocol.opened=true;app.state=kDeviceStateSpeaking;
- app.audio_service_.voice=true;app.audio_service_.monitoring=true;
- app.audio_service_.interruption_pending=true;
- app.pending_voice_interruption_=app.audio_service_.interruption_token;
- app.audio_service_.keyword="local:happy";app.HandleWakeWordDetectedEvent();
- assert(app.aborts==0&&app.audio_service_.monitoring&&!app.barge_in_reply_gate_.blocked());
- app.audio_service_.interruption_pending=false;app.audio_service_.keyword="local:interrupt";
- app.HandleWakeWordDetectedEvent();assert(app.aborts==0&&app.audio_service_.monitoring);
- app.audio_service_.interruption_pending=true;
- app.audio_service_.keyword="local:interrupt";events.clear();
- app.HandleWakeWordDetectedEvent();
- assert(app.aborts==1&&app.state==kDeviceStateListening&&app.barge_in_reply_gate_.blocked());
- assert(!app.audio_service_.monitoring&&app.audio_service_.send_packets==3);
- assert(events.size()>=4&&events.front()=="commit"&&events[1]=="reset"&&events.back()=="listen");
- app.Tts(R"({"type":"stt","text":"我有问题"})");
- assert(!app.barge_in_reply_gate_.blocked());
-}
-''', use_json=True)
-
     def test_wake_word_cannot_bypass_near_end_checks_or_clear_reply_gate_in_conversation(self):
         source=(ROOT/'main/application.cc').read_text()
         program=HEADER+r'''
@@ -740,6 +668,7 @@ int main(){
 #include <memory>
 #include <string>
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
 enum DeviceState{kDeviceStateIdle,kDeviceStateConnecting,kDeviceStateListening,kDeviceStateSpeaking,
  kDeviceStateStarting,kDeviceStateWifiConfiguring,kDeviceStateActivating};
 constexpr int kAbortReasonWakeWordDetected=1;
@@ -752,9 +681,7 @@ struct Audio{
  void EnableWakeWordDetection(bool value){wake=value;++enables;}
  void EnableVoiceProcessing(bool value){voice=value;monitoring=value;}
  void ResetDecoder(){++resets;}
- std::unique_ptr<int>PopPacketFromSendQueue(){
-  if(send_packets){--send_packets;return std::make_unique<int>(1);}return nullptr;
- }
+ void DiscardQueuedSendPackets(){send_packets=0;}
  void PlaySound(int){}
 };
 struct Board{
@@ -770,6 +697,7 @@ struct Application{
  BargeInReplyGate barge_in_reply_gate_;std::atomic<bool>interaction_stopped_{false},local_assets_applied_{true},voice_enrollment_active_{false};
  std::atomic<uint32_t>interaction_generation_{17};
  bool entry_prompt_before_listening_=true,play_popup_on_listening_=false,pending_listening_start_=false;
+ bool wake_word_rearm_pending_=false;
  int aborts=0,invokes=0,mode_changes=0;
  DeviceState GetDeviceState(){return state;}void SetDeviceState(DeviceState next){state=next;}
  void ConfigureWakeWordForListening(){}int GetDefaultListeningMode(){return 0;}
@@ -806,7 +734,8 @@ int main(){
  Application local;board.consume_local=true;local.HandleWakeWordDetectedEvent();
  assert(local.invokes==0&&local.audio_service_.wake);board.consume_local=false;
  Application maintenance;board.maintenance=true;maintenance.HandleWakeWordDetectedEvent();
- assert(maintenance.invokes==0&&maintenance.audio_service_.enables==0);board.maintenance=false;
+ assert(maintenance.invokes==0&&maintenance.audio_service_.enables==0&&maintenance.wake_word_rearm_pending_);
+ board.maintenance=false;
 }
 '''
         for enabled in [0,1]:
@@ -858,14 +787,13 @@ int main(){unsigned bits=MAIN_EVENT_VOICE_INTERRUPTION|MAIN_EVENT_WAKE_WORD_DETE
 assert(interrupted==1&&woken==1);}
 ''')
 
-    def reconnect_application(self):
+    def test_closed_channel_reconnect_preserves_prefix_and_cancellation(self):
         source=(ROOT/'main/application.cc').read_text()
         program=self.application().replace(
             'Protocol*protocol_=&protocol;',
-            'std::shared_ptr<Protocol> protocol_{&protocol, [](Protocol*){}}; '
-            'std::atomic<bool> network_link_up_{true};')
-        program=program.replace('bool ReopenConversation(uint32_t, bool, bool = false){return false;}',
-                                'bool ReopenConversation(uint32_t, bool, bool replace_channel = false);')
+            'std::shared_ptr<Protocol> protocol_{&protocol, [](Protocol*){}};')
+        program=program.replace('bool ReconnectAfterVoiceInterruption(uint32_t, bool = false, bool = true, bool = false, std::optional<ListeningMode> = std::nullopt){return false;}',
+                                'bool ReconnectAfterVoiceInterruption(uint32_t, bool = false, bool = true, bool = false, std::optional<ListeningMode> = std::nullopt);')
         program=program.replace('class Application;', r'''
 constexpr unsigned MAIN_EVENT_SEND_AUDIO=2;
 constexpr int pdPASS=1;
@@ -875,12 +803,14 @@ int xTaskCreate(void(*fn)(void*),const char*,int,void*arg,int,void*){
 }
 void vTaskDelete(void*){}
 class Application;''')
-        return program + queue_function(source,'bool Application::ReopenConversation(')
-
-    def test_closed_channel_reconnect_preserves_prefix_and_cancellation(self):
-        program = self.reconnect_application()
+        program += queue_function(source,'bool Application::ReconnectAfterVoiceInterruption(')
         self.run_cpp(program+r'''
 int main(){
+ Application network;network.Install();network.state=kDeviceStateConnecting;
+ network.barge_in_reconnecting_=true;network.protocol.opened=false;
+ assert(network.ReconnectAfterVoiceInterruption(network.interaction_generation_,false,true,true));
+ worker();worker=nullptr;network.Drain();
+ assert(network.state==kDeviceStateListening&&network.protocol.opened&&!network.barge_in_reconnecting_);
  Application app;app.Install();app.state=kDeviceStateSpeaking;app.protocol.opened=false;
  app.audio_service_.voice=true;app.audio_service_.processor_running=true;
  app.audio_service_.monitoring=true;app.audio_service_.interruption_pending=true;
@@ -905,56 +835,16 @@ int main(){
  failed.HandleVoiceInterruptionEvent();worker();worker=nullptr;failed.Drain();
  assert(!failed.barge_in_reconnecting_&&failed.state==kDeviceStateIdle);
  assert(!failed.audio_service_.voice&&failed.audio_service_.send_packets==0);
+ Application recovered;recovered.Install();recovered.state=kDeviceStateListening;
+ recovered.barge_in_reconnecting_=true;recovered.audio_service_.playback_idle=false;
+ assert(recovered.ReconnectAfterVoiceInterruption(recovered.interaction_generation_,false,true,true));
+ worker();worker=nullptr;recovered.Drain();
+ assert(recovered.protocol.opened&&!recovered.barge_in_reconnecting_);
+ assert(recovered.pending_listening_start_&&recovered.protocol.listens==0);
+ recovered.audio_service_.playback_idle=true;recovered.StartListeningAudio();
+ assert(recovered.protocol.listens==1);
 }
 ''',use_json=True)
-
-    def test_wifi_loss_recovers_once_and_respects_exit_and_expiry(self):
-        source = (ROOT/'main/application.cc').read_text()
-        program = self.reconnect_application()
-        program = program.replace('int64_t esp_timer_get_time(){return 10000000;}',
-                                  'int64_t now=10000000;int64_t esp_timer_get_time(){return now;}')
-        program = program.replace('struct Display{', 'struct Display{void UpdateStatusBar(bool){}')
-        program = program.replace('struct Board{', 'struct Board{bool SupportsLocalInteraction(){return true;}')
-        program = program.replace('void StopInteractionInternal(bool, bool);', r"""
-    void StopInteractionInternal(bool, bool);
-    bool network_connected_=true, activation_retry_pending_=false;
-    void* activation_task_handle_=nullptr;
-    int64_t network_resume_deadline_us_=0;
-    uint32_t network_resume_generation_=0;
-    void HandleNetworkDisconnectedEvent();
-    void ServiceConversationNetworkRecovery();
-""")
-        program += '\n'.join(queue_function(source, 'void Application::' + name + '(') for name in (
-            'HandleNetworkDisconnectedEvent', 'ServiceConversationNetworkRecovery'))
-        self.run_cpp(program + r"""
-int main() {
-    const auto lose = [](Application& app) {
-        app.Install(); app.state = kDeviceStateSpeaking; app.protocol.opened = true;
-        app.audio_service_.voice = true; app.audio_service_.send_packets = 2;
-        app.network_link_up_.store(false);
-        app.HandleNetworkDisconnectedEvent(); app.Drain();
-        assert(app.state == kDeviceStateIdle && !app.audio_service_.voice);
-        assert(!app.protocol.opened && app.audio_service_.send_packets == 0);
-        app.ServiceConversationNetworkRecovery(); assert(!worker);
-        app.network_connected_ = true; app.network_link_up_.store(true);
-    };
-    Application short_loss; lose(short_loss);
-    short_loss.ServiceConversationNetworkRecovery(); assert(worker);
-    assert(short_loss.state == kDeviceStateConnecting);
-    worker(); worker = nullptr; short_loss.Drain();
-    assert(short_loss.state == kDeviceStateListening && short_loss.protocol.opened);
-    short_loss.ServiceConversationNetworkRecovery(); assert(!worker);
-    Application expired; lose(expired); now += 20000000;
-    expired.ServiceConversationNetworkRecovery(); assert(!worker);
-    Application cancelled; lose(cancelled); cancelled.StopInteraction(); cancelled.Drain();
-    cancelled.ServiceConversationNetworkRecovery(); assert(!worker);
-    Application late; lose(late); late.ServiceConversationNetworkRecovery(); assert(worker);
-    late.protocol.during_open = [&] { late.StopInteraction(); };
-    worker(); worker = nullptr; late.Drain();
-    assert(late.state == kDeviceStateIdle && !late.protocol.opened);
-    assert(late.protocol.listens == 0);
-}
-""", use_json=True)
 
     def test_monitor_survives_short_reply_and_physical_tail_then_returns_to_auto_listening(self):
         self.run_cpp(self.application()+r'''
@@ -992,6 +882,7 @@ constexpr int kAbortReasonNone=0,kAbortReasonWakeWordDetected=1;
 constexpr int kListeningModeRealtime=2,kListeningModeAutoStop=1;
 struct Protocol{
  std::string session_id_="session";std::vector<std::string>messages;
+ std::string session_id()const{return session_id_;}
  bool SendText(const std::string&s){messages.push_back(s);return true;}
  void SendAbortSpeaking(AbortReason);void SendStartListening(ListeningMode);
 };
@@ -1040,6 +931,7 @@ int mux=0,writes=0;
 int esp_codec_dev_write_reg(void*,int reg,int value){assert(reg==0x44);mux=value;++writes;return 0;}
 int esp_codec_dev_read_reg(void*,int reg,int*value){*value=reg==0x44?mux:0x0c;return 0;}
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
 void gpio_set_level(int,int){}
 struct Es8311AudioCodec{
  bool input_enabled_=true,output_enabled_=true,pa_inverted_=false,input_reference_=false;
@@ -1102,55 +994,5 @@ int main(){
  current=true;engine.HandleVoiceResult(&silence,0);assert(states==4&&!current);
  engine.control_generation_=1;engine.HandleVoiceResult(&speech,0);
  assert(states==4&&packets==3); // Old fetch generation cannot publish fresh-session PCM/VAD.
-}
-''')
-
-    def test_tail_vad_represents_the_whole_encoded_frame(self):
-        source = (AUDIO/'engines/afe_audio_engine.cc').read_text()
-        self.run_cpp(r'''
-#define CONFIG_USE_VOICE_BARGE_IN 1
-#define CONFIG_BOARD_TYPE_WZH_TAILREDPANDA 1
-#define CONFIG_WZH_DINO_KEYWORD_BARGE_IN 1
-#include <algorithm>
-#include <atomic>
-#include <cassert>
-#include <cstdint>
-#include <functional>
-#include <vector>
-constexpr int VAD_SPEECH=1,VAD_SILENCE=0;
-struct afe_fetch_result_t{int16_t*data;int data_size;int vad_state;};
-struct AfeAudioEngine{
- std::atomic<bool> output_reset_pending_{false};
- std::atomic<uint32_t> control_generation_{0};
- std::vector<int16_t> output_buffer_;
- size_t output_vad_samples_=0;
- int frame_samples_=960;
- std::function<void(bool)> vad_state_change_callback_;
- std::function<void(std::vector<int16_t>&&)> output_callback_;
- void HandleVoiceResult(const afe_fetch_result_t*,uint32_t);
-};
-''' + queue_function(source, 'void AfeAudioEngine::HandleVoiceResult(') + r'''
-int main(){
- AfeAudioEngine engine;
- bool current=false;
- std::vector<bool> detected;
- std::vector<int16_t> pcm(960, 1000);
- engine.vad_state_change_callback_=[&](bool speaking){current=speaking;};
- engine.output_callback_=[&](std::vector<int16_t>&& frame){
-  assert(frame.size()==960);
-  detected.push_back(current);
- };
- auto feed=[&](int samples,int vad,uint32_t generation){
-  const afe_fetch_result_t result{pcm.data(),samples*2,vad};
-  engine.HandleVoiceResult(&result,generation);
- };
- feed(640,VAD_SPEECH,0);feed(480,VAD_SILENCE,0);
- assert(detected==std::vector<bool>{true});
- feed(400,VAD_SILENCE,0);feed(400,VAD_SPEECH,0);
- assert((detected==std::vector<bool>{true,false}));
- feed(640,VAD_SPEECH,0);
- engine.control_generation_=1;engine.output_reset_pending_=true;
- feed(960,VAD_SPEECH,0);feed(960,VAD_SILENCE,1);
- assert((detected==std::vector<bool>{true,false,false}));
 }
 ''')

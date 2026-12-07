@@ -17,6 +17,7 @@ class EnrollmentWorkerTest(unittest.TestCase):
         methods = '\n'.join(queue_function(source, 'bool AliVoiceEnrollment::' + name + '(')
                             for name in ['StartNamed', 'StartSelection', 'EnsureWorker'])
         code = r'''
+#include "voice_enrollment.h"
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -79,5 +80,6 @@ int main(){using voice_tts::AliVoiceEnrollment;
             p = Path(directory)
             (p / 'test.cc').write_text(code)
             subprocess.run(['g++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror',
+                            '-I', str(ROOT / 'main/audio'),
                             str(p / 'test.cc'), '-o', str(p / 'test')], check=True)
             subprocess.run([str(p / 'test')], check=True, timeout=10)

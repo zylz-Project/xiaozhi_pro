@@ -50,7 +50,7 @@ int xTaskCreateWithCaps(void(*)(void*),const char*,int size,void*,int,void*,int 
     ++external_creates;return external_fail?0:pdPASS;
 }
 int xTaskCreate(void(*)(void*),const char*,int size,void*,int,void*){
-    assert(size==14336);++internal_creates;return internal_fail?0:pdPASS;
+    assert(size==12288);++internal_creates;return internal_fail?0:pdPASS;
 }
 struct AudioStore {};
 struct AudioPlayer {

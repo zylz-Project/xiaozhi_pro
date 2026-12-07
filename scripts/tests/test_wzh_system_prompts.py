@@ -1,11 +1,15 @@
 """Offline prompt-pack validation, CMake symbol selection and production worker tests."""
 import importlib.util
 import json
+import math
+import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,6 +89,69 @@ class PromptPackTest(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg required')
+    def test_volcengine_session_routes_the_named_voice_and_stages_a_valid_pack(self):
+        manifest = prompts.load_manifest()
+        manifest['prompts'] = {'success': '我准备好啦！'}
+        voice = manifest['profiles']['panda']['volcengine_voice_id']
+        protocol = prompts.volcengine_tts
+        wav_pcm = b''.join(struct.pack('<h', int(5000 * math.sin(2 * math.pi * 440 * i / 24000)))
+                           for i in range(7200))
+
+        class Session:
+            session_id = None
+
+            def __init__(self):
+                self.events = []
+                self.responses = []
+
+            def reply(self, event, payload=b'{}', kind=0x94):
+                identifier = self.session_id
+                header = b'\x11' + bytes([kind]) + b'\x00\x00'
+                self.responses.append(header + struct.pack('>II', event, len(identifier)) +
+                                      identifier + struct.pack('>I', len(payload)) + payload)
+
+            def send(self, packet):
+                assert packet[:4] == b'\x11\x14\x10\x00'
+                event, length = struct.unpack_from('>II', packet, 4)
+                self.events.append(event)
+                identifier = packet[12:12 + length]
+                (size,) = struct.unpack_from('>I', packet, 12 + length)
+                data = json.loads(packet[16 + length:])
+                assert size == len(packet) - 16 - length
+                if event == protocol.START_SESSION:
+                    self.session_id = identifier
+                    assert data['req_params']['speaker'] == voice
+                    assert data['req_params']['audio_params'] == {'format': 'pcm', 'sample_rate': 24000}
+                    self.reply(protocol.SESSION_STARTED)
+                elif event == protocol.TASK_REQUEST:
+                    assert identifier == self.session_id
+                    assert data['req_params']['text'] == manifest['prompts']['success']
+                    self.reply(protocol.TTS_AUDIO, wav_pcm, kind=0xb4)
+                elif event == protocol.FINISH_SESSION:
+                    self.reply(protocol.SESSION_FINISHED, b'{"status_code":20000000}')
+
+            def recv(self, *, timeout):
+                assert timeout > 0
+                return self.responses.pop(0)
+
+        session = Session()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                protocol, 'connect', return_value=nullcontext(session)):
+            output = Path(tmp)/'volcengine'
+            pack = prompts.prepare_pack(output, 'panda', 'volcengine', manifest=manifest,
+                                        api_key='fixture-credential')
+            self.assertEqual(session.events, [100, 200, 102])
+            self.assertEqual(pack['files']['success']['source_metadata']['voice_id'], voice)
+            self.assertEqual(prompts.validate_pack(output, 'panda', manifest=manifest), pack)
+            self.assertNotIn('fixture-credential', (output/'pack.json').read_text())
+            pack['files']['success']['source_metadata']['resource_id'] = 'different-resource'
+            (output/'pack.json').write_text(json.dumps(pack))
+            with self.assertRaisesRegex(ValueError, 'wrong Volcengine'):
+                prompts.validate_pack(output, 'panda', manifest=manifest)
+        with self.assertRaisesRegex(ValueError, 'invalid protocol frame'):
+            protocol.response_frame(b'\x11\x94')
+
     def test_generated_pack_levels_must_match_the_unified_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)/'pack'
@@ -131,11 +198,16 @@ class PromptPackTest(unittest.TestCase):
     def test_cmake_embeds_only_selected_profile_without_duplicate_symbols(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            interactions = prompts.load_manifest(ROOT/'main/assets/wzh_interaction_prompts.json')
             for profile in ['dinosaur', 'panda']:
                 self.fixture(root/profile, profile)
             for board, profile in [('DINOSAUR', 'dinosaur'), ('CRAWLPANDA', 'panda'), ('TAILREDPANDA', 'panda')]:
                 project = root/board
                 project.mkdir()
+                assets = project/'main/assets'
+                assets.mkdir(parents=True)
+                for name in ('common', 'locales'):
+                    (assets/name).symlink_to(ROOT/'main/assets'/name, target_is_directory=True)
                 (project/'CMakeLists.txt').write_text(f'''
 cmake_minimum_required(VERSION 3.20)
 project(prompt_selection NONE)
@@ -146,7 +218,11 @@ set(CONFIG_WZH_SYSTEM_PROMPT_ALLOW_ALTERNATIVE TRUE)
 file(GLOB LANG_SOUNDS "{ROOT}/main/assets/locales/zh-CN/*.ogg")
 file(GLOB COMMON_SOUNDS "{ROOT}/main/assets/common/*.ogg")
 include("{ROOT}/scripts/cmake/wzh_system_prompts.cmake")
+execute_process(COMMAND python3 "{ROOT}/scripts/gen_lang.py" --language zh-CN
+    --output "{assets}/lang_config.h" ${{WZH_EXTRA_COMMON_ARGS}}
+    COMMAND_ERROR_IS_FATAL ANY)
 set(NAMES "")
+file(WRITE "${{CMAKE_BINARY_DIR}}/selected.txt" "")
 foreach(SOUND IN LISTS LANG_SOUNDS COMMON_SOUNDS)
     get_filename_component(NAME "${{SOUND}}" NAME)
     if(NAME IN_LIST NAMES)
@@ -156,15 +232,41 @@ foreach(SOUND IN LISTS LANG_SOUNDS COMMON_SOUNDS)
     file(APPEND "${{CMAKE_BINARY_DIR}}/selected.txt" "${{SOUND}}\\n")
 endforeach()
 ''')
-                result = subprocess.run(['cmake', '-S', str(project), '-B', str(project/'host-config')],
+                output = project/'host-config'
+                result = subprocess.run(['cmake', '-S', str(project), '-B', str(output)],
                                         capture_output=True, text=True, timeout=90)
                 self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
                 selected = (project/'host-config/selected.txt').read_text().splitlines()
+                staged = output/'wzh_voice_assets'
                 for key in prompts.load_manifest()['prompts']:
-                    self.assertIn(str(root/profile/(key+'.ogg')), selected)
+                    path = staged/(key+'.ogg')
+                    self.assertIn(str(path), selected)
+                    self.assertEqual(path.read_bytes(), (root/profile/path.name).read_bytes())
+                header = (assets/'lang_config.h').read_text()
+                for key in prompts.profile_prompts(interactions, profile):
+                    path = staged/(key+'.ogg')
+                    self.assertIn(str(path), selected)
+                    self.assertEqual(path.read_bytes(),
+                                     (ROOT/'main/assets/wzh_interaction_voices'/profile/path.name).read_bytes())
+                    self.assertEqual(header.count(f'OGG_{key.upper()} {{'), 1)
                 self.assertIn(str(ROOT/'main/assets/common/popup.ogg'), selected)
                 self.assertFalse(any('/'+('panda' if profile=='dinosaur' else 'dinosaur')+'/' in p
                                      for p in selected))
+                if board == 'CRAWLPANDA':
+                    source = root/profile/'power_off.ogg'
+                    restored = (ROOT/'main/assets/wzh_system_voices'/profile/source.name).read_bytes()
+                    self.assertNotEqual((staged/source.name).read_bytes(), restored)
+                    source.write_bytes(restored)
+                    os.utime(source, (1, 1))
+                    pack_path = source.with_name('pack.json')
+                    pack = json.loads(pack_path.read_text())
+                    pack['files']['power_off']['sha256'] = prompts.sha256(source)
+                    pack_path.write_text(json.dumps(pack))
+                    result = subprocess.run(['cmake', '-S', str(project), '-B', str(output)],
+                                            capture_output=True, text=True, timeout=90)
+                    self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                    self.assertEqual((staged/source.name).read_bytes(), restored)
+                    self.assertGreater((staged/source.name).stat().st_mtime, source.stat().st_mtime)
 
 
 class PromptWorkerTest(unittest.TestCase):
@@ -186,6 +288,24 @@ class PromptWorkerTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_touch_prompts_match_each_panda_sensor_layout(self):
+        self.compile_run(r'''
+#include "wzh_system_prompts.h"
+using wzh::TouchPromptFor;
+using P = wzh::PetInteraction;
+using Cue = wzh::InteractionPrompt;
+static_assert(TouchPromptFor(P::kTouch1) == Cue::kTouchHead);
+static_assert(TouchPromptFor(P::kTouch1, true) == Cue::kTouchHead);
+static_assert(TouchPromptFor(P::kTouch2) == Cue::kTouchPlay);
+static_assert(TouchPromptFor(P::kTouch2, true) == Cue::kTouchBack);
+static_assert(TouchPromptFor(P::kTouch3) == Cue::kTouchBack);
+static_assert(TouchPromptFor(P::kTouch3, true) == Cue::kTouchPlay);
+static_assert(TouchPromptFor(P::kTouch4) == Cue::kTouchBack);
+static_assert(TouchPromptFor(P::kTouch4, true) == Cue::kTouchPlay);
+static_assert(TouchPromptFor(P::kHeld, true) == Cue::kTouchBack);
+int main(){}
+''')
 
     def test_low_battery_repeats_after_ten_minutes_and_handles_recovery(self):
         self.compile_run(r'''
@@ -216,10 +336,17 @@ int main(){
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <string>
 #include <string_view>
+#include <thread>
 #define CONFIG_WZH_SYSTEM_PROMPTS 1
-#define CONFIG_BOARD_TYPE_WZH_CRAWLPANDA 1
+#define CONFIG_BOARD_TYPE_WZH_DINOSAUR 1
+#define CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC 1
+asm(".pushsection .rodata\n"
+    ".global _binary_cellular_to_wifi_ogg_start, _binary_cellular_to_wifi_ogg_end\n"
+    "_binary_cellular_to_wifi_ogg_start:\n"
+    ".ascii \"cellular\"\n"
+    "_binary_cellular_to_wifi_ogg_end:\n"
+    ".popsection\n");
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)
@@ -233,9 +360,11 @@ void (*entry)(void*)=nullptr;
 uint32_t esp_log_timestamp(){return clock_ms;}
 int xTaskCreate(void(*callback)(void*),const char*,int,void*,int,void*){entry=callback;return pdPASS;}
 void vTaskDelay(unsigned);
-constexpr int kDeviceStateIdle=0;
+constexpr int kDeviceStateIdle=0,kDeviceStateWifiConfiguring=2;
 struct Audio {
- uint32_t generation=0,until=0,drained=0;int low=0,off=0,wifi=0,alert=0,resets=0;bool stalled=false;
+ enum class PlaybackSource { kRegular,kShutdown };
+ uint32_t generation=0,until=0,drained=0;int low=0,off=0,wifi=0,warning=0,resets=0,help=0,offline=0,connecting=0,touch=0,cellular=0;bool stalled=false;
+ std::string_view last_sound;
  void settle(){if(!stalled&&until&&clock_ms>=until){++drained;until=0;}}
  void EnableWakeWordDetection(bool){}
  void EnableVoiceProcessing(bool){}
@@ -243,31 +372,57 @@ struct Audio {
  uint32_t GetPlaybackDrainedCount(){settle();return drained;}
  bool IsPlaybackIdle(){settle();return until==0;}
  bool IsAudioProcessorRunning(){return false;}
- void ResetDecoder(){settle();++generation;++resets;until=0;}
- void PlaySound(std::string_view sound,std::optional<uint32_t> expected={}){
+ void ResetDecoder(std::optional<uint32_t> expected={},PlaybackSource =PlaybackSource::kRegular){
   if(expected&&*expected!=generation)return;
+  settle();++generation;++resets;until=0;
+ }
+ void PlaySound(std::string_view sound,std::optional<uint32_t> expected={},PlaybackSource =PlaybackSource::kRegular){
+  if(expected&&*expected!=generation)return;
+  last_sound=sound;
   if(sound=="wifi"){++wifi;until=clock_ms+500;}
-  else if(sound=="alert"){++alert;until=clock_ms+500;}
   else if(sound=="off"){
    ++off;until=clock_ms+1200;
    // Simulate an application-side reset landing right after enqueue.
    if(cancel_shutdown_after_play){cancel_shutdown_after_play=false;++generation;++resets;until=0;}
-  }else{++low;until=clock_ms+500;}
+  }else if(sound=="warning"){++warning;until=clock_ms+500;}
+  else if(sound=="help"){++help;until=clock_ms+500;}
+  else if(sound=="offline"){++offline;until=clock_ms+500;}
+  else if(sound=="cellular"){++cellular;until=clock_ms+500;}
+  else if(sound=="connecting"){++connecting;until=clock_ms+500;}
+  else if(sound=="touch"||sound=="close"||sound=="nuzzle"||sound=="more"||sound=="back"||sound=="tickle"){++touch;until=clock_ms+500;}
+  else{++low;until=clock_ms+500;}
  }
 };
+using AudioService=Audio;
 struct Application {
- int state=0;Audio audio;
+ int state=0;Audio audio;bool configured=true;
  static Application& GetInstance(){static Application app;return app;}
  Audio& GetAudioService(){return audio;}int GetDeviceState(){return state;}
+ bool HasConversationServiceConfiguration(){return configured;}
+ bool IsVoiceEnrollmentActive(){return false;}
+ bool IsExternalVoicePreviewActive(){return false;}
+ bool IsConversationRecovering(){return false;}
  void Schedule(std::function<void()> callback){callback();}
 };
 struct Board {
- bool maintenance=false;
+ bool maintenance=false,network=false,cellular=false,local_pending=false;
  static Board& GetInstance(){static Board board;return board;}
  bool IsAudioMaintenanceActive(){return maintenance;}
+ bool IsNetworkAvailable(){return network;}
+ bool IsLocalPlaybackPending(){return local_pending;}
+ bool UsesCellularNetwork(){return cellular;}
 };
-namespace Lang{namespace Sounds{constexpr std::string_view OGG_POWER_OFF="off",OGG_LOW_BATTERY="low",OGG_WIFICONFIG="wifi",OGG_EXCLAMATION="alert";}}
-namespace wzh {int guide_starts=0;void StartOnboarding(){++guide_starts;}void TryResumeOnboarding(){}void StopOnboarding(){}}
+namespace Lang{namespace Sounds{constexpr std::string_view
+ OGG_BOOT_HELLO="on",OGG_BOOT_PLAY="on",OGG_WELCOME="on",OGG_POWER_ON="on",OGG_POWER_OFF="off",OGG_LOW_BATTERY="low",OGG_WIFICONFIG="wifi",
+ OGG_OVERHEAT="warning",OGG_MOTION_BLOCKED="warning",OGG_OFFLINE_HELP="help",
+ OGG_OFFLINE_CHAT="offline",OGG_SERVICE_CONNECTING="connecting",OGG_TOUCH_NUZZLE="nuzzle",OGG_TOUCH_CLOSE="close",OGG_TOUCH_BACK="back",
+ OGG_TOUCH_MORE="more",OGG_TOUCH_TICKLE="tickle",OGG_TOUCH_ACK="touch";}}
+inline unsigned esp_random(){return 1;}
+#include "wzh_onboarding_store.h"
+namespace wzh {bool PeekOnboardingProgress(OnboardingProgress&){return true;} int onboarding_starts=0;bool IsOnboardingActive(){return false;}
+bool OnboardingBlocksConversation(){return false;}
+ void StartOnboarding(){++onboarding_starts;}void StopOnboarding(){}
+ void StartIdlePower(std::function<void()>){}void StopIdlePower(){}}
 #include "''' + str(ROOT/'main/boards/common/wzh/wzh_system_prompts.cc') + r'''"
 void run_worker(unsigned turns=1){
  worker_turns=turns;inside_worker=true;try{entry(nullptr);}catch(StopWorker&){}inside_worker=false;
@@ -283,27 +438,102 @@ void vTaskDelay(unsigned ms){
 }
 int main(){
  auto& app=Application::GetInstance();auto& audio=app.audio;
- wzh::StartSystemPrompts();assert(entry);
- assert(std::string(wzh::StartupProtectionMessage()).empty());
- wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kOverheat);
- assert(!std::string(wzh::StartupProtectionMessage()).empty());
- run_worker();assert(audio.alert==1);
+ wzh::StartSystemPrompts();assert(entry&&wzh::onboarding_starts==0);
+ // A normal startup voltage check is visible but does not occupy the speaker.
+ wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kCheckingBattery);
+ run_worker();
+ assert(wzh::StartupProtectionMessage()[0] && audio.low==0 && audio.warning==0);
+ // A confirmed fault waits for its audio turn and only plays once.
+ wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kLowBattery);
+ app.state=1;run_worker();assert(audio.low==0);app.state=0;
+ run_worker();assert(audio.low==1);clock_ms+=1000;run_worker();assert(audio.low==1);
  wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kNone);
- assert(std::string(wzh::StartupProtectionMessage()).empty());
- audio.until=0;
- wzh::MarkPowerOnPromptQueued();assert(wzh::guide_starts==0);
+ wzh::ObserveSystemPromptBattery(true,false);
+ wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kOverheat);
+ run_worker();assert(audio.warning==1);clock_ms+=1000;run_worker();assert(audio.warning==1);
+ wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kMotionBlocked);
+ wzh::ObserveStartupProtection(wzh::StartupProtectionNotice::kNone);run_worker();
+ assert(audio.warning==1);audio.low=0;audio.until=0;clock_ms=0;
  // Startup audio and asynchronous queue resets must finish before the prompt.
  audio.until=1000;wzh::RequestWifiSetupPrompt();clock_ms=700;run_worker();assert(audio.wifi==0);
  audio.ResetDecoder();clock_ms=1100;run_worker();assert(audio.wifi==0);
- wzh::MarkStartupGreetingComplete();assert(wzh::guide_starts==1);run_worker();assert(audio.wifi==1);
+ wzh::MarkPowerOnPromptQueued();
+ wzh::MarkStartupGreetingComplete();wzh::MarkStartupGreetingComplete();
+ assert(wzh::onboarding_starts==1);run_worker();assert(audio.wifi==1);
  clock_ms=1700;run_worker();assert(audio.wifi==1);
- wzh::RequestWifiSetupPrompt();app.state=1;run_worker();app.state=0;
- clock_ms=2500;run_worker();assert(audio.wifi==1);
+ // A provisioning request that arrives while activation or a conversation
+ // owns the device must survive until the worker can obtain an idle window.
+ wzh::RequestWifiSetupPrompt();app.state=1;run_worker(3);assert(audio.wifi==1);
+ app.state=0;clock_ms=2500;run_worker();assert(audio.wifi==2);
+ clock_ms=3100;run_worker();assert(audio.wifi==2);
+ // The same request is still bounded: a stale startup prompt must not fire
+ // minutes later after the user has already started using the device.
+ audio.until=0;wzh::RequestWifiSetupPrompt();app.state=1;clock_ms+=46000;run_worker();
+ app.state=0;clock_ms+=600;run_worker();assert(audio.wifi==2);
+ // Selected 4G becoming ready cancels a queued prompt even while busy.
+ auto& board=Board::GetInstance();board.cellular=true;
+ wzh::RequestWifiSetupPrompt();app.state=1;board.network=true;run_worker();
+ board.network=false;app.state=0;clock_ms+=600;run_worker();assert(audio.wifi==2);
+ // A request received while already online also stays silent on both transports.
+ for(bool cellular:{false,true}){
+  board.cellular=cellular;board.network=true;wzh::RequestWifiSetupPrompt();
+  clock_ms+=600;run_worker();assert(audio.wifi==2);
+ }
+ // Offline Wi-Fi still gets the setup instruction.
+ board.cellular=false;board.network=false;wzh::RequestWifiSetupPrompt();
+ board.local_pending=true;clock_ms+=600;run_worker();assert(audio.wifi==2);
+ board.local_pending=false;run_worker();assert(audio.wifi==3);
+ using Prompt=wzh::InteractionPrompt;
+ clock_ms+=600;
+ wzh::RequestInteractionPrompt(Prompt::kOfflineHelp);
+ wzh::RequestInteractionPrompt(Prompt::kTouchAck);
+ app.state=1;run_worker();assert(audio.help==0);
+ app.state=0;run_worker();assert(audio.help==1&&audio.touch==0);
+ // A channel-opening transition cancels the active hint's playback generation.
+ const auto help_generation=audio.generation;
+ wzh::CancelInteractionPrompt();assert(audio.IsPlaybackIdle()&&audio.generation==help_generation+1);
+ wzh::RequestInteractionPrompt(Prompt::kOfflineHelp);
+ run_worker();assert(audio.help==1);
+ // An explicit offline chat attempt gets feedback even when DHCP wins the race.
+ wzh::RequestInteractionPrompt(Prompt::kOfflineChat);
+ board.local_pending=true;board.network=true;clock_ms+=2500;
+ run_worker();assert(audio.offline==0);
+ board.local_pending=false;run_worker();assert(audio.offline==1);
+ clock_ms+=6000;board.network=false;
+ wzh::RequestInteractionPrompt(Prompt::kOfflineChat);
+ wzh::CancelInteractionPrompt();run_worker();assert(audio.offline==1);
+ wzh::RequestInteractionPrompt(Prompt::kCellularToWifi);
+ board.local_pending=true;clock_ms+=2500;run_worker();assert(audio.cellular==0);
+ board.local_pending=false;run_worker();assert(audio.cellular==1);
+ clock_ms+=600;run_worker();
+ wzh::RequestInteractionPrompt(Prompt::kTouchAck);
+ app.state=1;clock_ms+=2001;run_worker();
+ app.state=0;run_worker();assert(audio.touch==0);
+ wzh::RequestInteractionPrompt(Prompt::kTouchAck);
+ run_worker();assert(audio.touch==1);
+ clock_ms+=1000;
+ wzh::RequestInteractionPrompt(Prompt::kTouchHead);run_worker();assert(audio.touch==1);
+ clock_ms+=5000;
+ wzh::RequestInteractionPrompt(Prompt::kTouchHead);run_worker();assert(audio.touch==2);
+ const auto first_head=audio.last_sound;
+ assert(first_head=="close"||first_head=="nuzzle");
+ clock_ms+=6000;wzh::RequestInteractionPrompt(Prompt::kTouchHead);run_worker();
+ assert(audio.touch==3&&audio.last_sound!=first_head);
+ clock_ms+=6000;wzh::RequestInteractionPrompt(Prompt::kTouchBack);run_worker();
+ assert(audio.touch==4&&(audio.last_sound=="back"||audio.last_sound=="more"));
+ clock_ms+=600;run_worker();
  clock_ms=0;audio.until=0;
  wzh::ObserveSystemPromptBattery(true,true);
  app.state=1;run_worker();assert(audio.low==0);
  app.state=0;Board::GetInstance().maintenance=true;run_worker();assert(audio.low==0);
- Board::GetInstance().maintenance=false;run_worker();assert(audio.low==1);
+ Board::GetInstance().maintenance=false;
+ board.local_pending=true;run_worker();assert(audio.low==0);board.local_pending=false;
+ std::atomic<bool> held{false},release{false};
+ std::thread other([&]{std::lock_guard<std::mutex> lock(wzh::PromptAudioGate());
+  held=true;while(!release.load())std::this_thread::yield();});
+ while(!held.load())std::this_thread::yield();
+ run_worker();assert(audio.low==0);release=true;other.join();
+ run_worker();assert(audio.low==1);
  clock_ms=1000;run_worker();assert(audio.low==1);
  // Real worker loop: cancellation after the producer returned must re-arm the
  // reminder, not silently consume the episode. The second loop retries it.
@@ -340,13 +570,13 @@ int main(){
  const int off_before=audio.off;run_worker();assert(audio.off==off_before);
 }
 ''', {name: '' for name in ['application.h', 'board.h', 'assets/lang_config.h',
-                            'esp_log.h', 'freertos/FreeRTOS.h', 'freertos/task.h']})
+                            'esp_random.h', 'esp_log.h', 'freertos/FreeRTOS.h', 'freertos/task.h']})
 
     def test_all_product_power_paths_keep_critical_cutoff_silent(self):
         for board, stem in [('wzh_crawlPanda', 'panda'), ('wzh_tailRedPanda', 'panda'),
                             ('wzh_dinosaur', 'dinosaur')]:
             source = (ROOT/'main/boards'/board/(stem+'_power.cc')).read_text()
-            self.assertIn('ObserveSystemPromptBattery(battery_protection_.ready()', source)
+            self.assertIn('ObserveSystemPromptBattery(now >= 15000 && battery_protection_.ready()', source)
             self.assertIn('PlayShutdownPromptAndWait([this]() { ReadBattery(', source)
             emergency = source.split('::EmergencyShutdown() {', 1)[1].split('battery_sampling()', 1)[0]
             self.assertNotIn('PlaySound', emergency)

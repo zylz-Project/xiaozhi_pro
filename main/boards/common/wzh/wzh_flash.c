@@ -38,33 +38,19 @@ static gpio_num_t s_cs_pin = GPIO_NUM_NC;
 static wzh_flash_type_t s_type = WZH_FLASH_UNKNOWN;
 static uint8_t s_jedec[3] = {0};
 
-bool wzh_spi_lock(void)
-{
+bool wzh_spi_lock(void) {
     return s_mutex && xSemaphoreTakeRecursive(s_mutex, portMAX_DELAY) == pdTRUE;
 }
 
-void wzh_spi_unlock(void)
-{
-    xSemaphoreGiveRecursive(s_mutex);
-}
+void wzh_spi_unlock(void) { xSemaphoreGiveRecursive(s_mutex); }
 
-void wzh_cs_low(void)
-{
-    gpio_set_level(s_cs_pin, 0);
-}
+void wzh_cs_low(void) { gpio_set_level(s_cs_pin, 0); }
 
-void wzh_cs_high(void)
-{
-    gpio_set_level(s_cs_pin, 1);
-}
+void wzh_cs_high(void) { gpio_set_level(s_cs_pin, 1); }
 
-spi_device_handle_t wzh_spi_device(void)
-{
-    return s_dev;
-}
+spi_device_handle_t wzh_spi_device(void) { return s_dev; }
 
-esp_err_t wzh_spi_transmit(const void* tx, size_t len, void* rx, size_t rx_len)
-{
+esp_err_t wzh_spi_transmit(const void* tx, size_t len, void* rx, size_t rx_len) {
     if (rx == NULL) {
         spi_transaction_t t = {
             .length = len * 8,
@@ -81,13 +67,9 @@ esp_err_t wzh_spi_transmit(const void* tx, size_t len, void* rx, size_t rx_len)
     return spi_device_polling_transmit(s_dev, &t);
 }
 
-esp_err_t wzh_spi_tx(const void* data, size_t len)
-{
-    return wzh_spi_transmit(data, len, NULL, 0);
-}
+esp_err_t wzh_spi_tx(const void* data, size_t len) { return wzh_spi_transmit(data, len, NULL, 0); }
 
-esp_err_t wzh_spi_rx(void* data, size_t len)
-{
+esp_err_t wzh_spi_rx(void* data, size_t len) {
     spi_transaction_t t = {
         .length = len * 8,
         .rxlength = len * 8,
@@ -96,8 +78,7 @@ esp_err_t wzh_spi_rx(void* data, size_t len)
     return spi_device_polling_transmit(s_dev, &t);
 }
 
-esp_err_t wzh_spi_setup(const wzh_flash_pins_t* pins)
-{
+esp_err_t wzh_spi_setup(const wzh_flash_pins_t* pins) {
     s_cs_pin = pins->cs_pin;
     s_host = pins->host;
 
@@ -147,8 +128,7 @@ esp_err_t wzh_spi_setup(const wzh_flash_pins_t* pins)
     return ESP_OK;
 }
 
-void wzh_spi_teardown(void)
-{
+void wzh_spi_teardown(void) {
     if (s_dev != NULL) {
         spi_bus_remove_device(s_dev);
         s_dev = NULL;
@@ -157,8 +137,7 @@ void wzh_spi_teardown(void)
 }
 
 /** 全双工读 5 字节：NOR 在命令后立即输出（rx[1..3]），NAND 先输出一个哑字节（rx[2..4]）。 */
-static esp_err_t probe_jedec(uint8_t* rx5)
-{
+static esp_err_t probe_jedec(uint8_t* rx5) {
     if (!wzh_spi_lock()) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -170,8 +149,7 @@ static esp_err_t probe_jedec(uint8_t* rx5)
     return ret;
 }
 
-esp_err_t wzh_flash_init(const wzh_flash_pins_t* pins)
-{
+esp_err_t wzh_flash_init(const wzh_flash_pins_t* pins) {
     if (s_type != WZH_FLASH_UNKNOWN) {
         return ESP_OK;
     }
@@ -215,8 +193,8 @@ esp_err_t wzh_flash_init(const wzh_flash_pins_t* pins)
         s_jedec[1] = rx[2];
         s_jedec[2] = rx[3];
     } else {
-        ESP_LOGE(TAG, "未知 Flash 芯片，JEDEC 原始值: %02X %02X %02X %02X %02X",
-                 rx[0], rx[1], rx[2], rx[3], rx[4]);
+        ESP_LOGE(TAG, "未知 Flash 芯片，JEDEC 原始值: %02X %02X %02X %02X %02X", rx[0], rx[1],
+                 rx[2], rx[3], rx[4]);
         wzh_spi_teardown();
         return ESP_ERR_NOT_FOUND;
     }
@@ -244,8 +222,7 @@ esp_err_t wzh_flash_init(const wzh_flash_pins_t* pins)
     return ESP_OK;
 }
 
-void wzh_flash_deinit(void)
-{
+void wzh_flash_deinit(void) {
     if (s_type == WZH_FLASH_UNKNOWN) {
         return;
     }
@@ -257,13 +234,9 @@ void wzh_flash_deinit(void)
     }
 }
 
-wzh_flash_type_t wzh_flash_type(void)
-{
-    return s_type;
-}
+wzh_flash_type_t wzh_flash_type(void) { return s_type; }
 
-const char* wzh_flash_type_name(void)
-{
+const char* wzh_flash_type_name(void) {
     switch (s_type) {
         case WZH_FLASH_NOR_W25Q256:
             return "W25Q256 (SPI NOR)";
@@ -274,8 +247,7 @@ const char* wzh_flash_type_name(void)
     }
 }
 
-uint64_t wzh_flash_capacity(void)
-{
+uint64_t wzh_flash_capacity(void) {
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         return w25n01gv_get_capacity();
     }
@@ -285,23 +257,17 @@ uint64_t wzh_flash_capacity(void)
     return 0;
 }
 
-uint32_t wzh_flash_erase_size(void)
-{
+uint32_t wzh_flash_erase_size(void) {
     return (s_type == WZH_FLASH_NAND_W25N01GV) ? W25N01GV_BLOCK_SIZE : W25Q256_SECTOR_SIZE;
 }
 
-uint32_t wzh_flash_program_size(void)
-{
+uint32_t wzh_flash_program_size(void) {
     return (s_type == WZH_FLASH_NAND_W25N01GV) ? W25N01GV_PAGE_SIZE : W25Q256_PAGE_SIZE;
 }
 
-const uint8_t* wzh_flash_jedec_id(void)
-{
-    return s_jedec;
-}
+const uint8_t* wzh_flash_jedec_id(void) { return s_jedec; }
 
-esp_err_t wzh_flash_read(uint32_t addr, void* buf, size_t len)
-{
+esp_err_t wzh_flash_read(uint32_t addr, void* buf, size_t len) {
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         return w25n01gv_read(addr, (uint8_t*)buf, len);
     }
@@ -311,8 +277,7 @@ esp_err_t wzh_flash_read(uint32_t addr, void* buf, size_t len)
     return ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t wzh_flash_write(uint32_t addr, const uint8_t* buf, size_t len)
-{
+esp_err_t wzh_flash_write(uint32_t addr, const uint8_t* buf, size_t len) {
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         return w25n01gv_write(addr, buf, len);
     }
@@ -322,8 +287,7 @@ esp_err_t wzh_flash_write(uint32_t addr, const uint8_t* buf, size_t len)
     return ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t wzh_flash_erase_unit(uint32_t addr)
-{
+esp_err_t wzh_flash_erase_unit(uint32_t addr) {
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         return w25n01gv_erase_block(addr);
     }
@@ -333,8 +297,7 @@ esp_err_t wzh_flash_erase_unit(uint32_t addr)
     return ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t wzh_flash_erase_all(void)
-{
+esp_err_t wzh_flash_erase_all(void) {
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         return w25n01gv_erase_chip();
     }
@@ -344,14 +307,16 @@ esp_err_t wzh_flash_erase_all(void)
     return ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t wzh_flash_unit_ok(uint32_t addr, bool* ok)
-{
+esp_err_t wzh_flash_unit_ok(uint32_t addr, bool* ok) {
     if (ok == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_type == WZH_FLASH_NAND_W25N01GV) {
         uint32_t block = addr / W25N01GV_BLOCK_SIZE;
-        return w25n01gv_is_bad_block(block, ok);
+        bool bad = false;
+        esp_err_t ret = w25n01gv_is_bad_block(block, &bad);
+        *ok = ret == ESP_OK && !bad;
+        return ret;
     }
     *ok = true;
     return ESP_OK;

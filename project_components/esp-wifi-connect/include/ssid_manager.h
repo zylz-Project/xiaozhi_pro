@@ -28,6 +28,10 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return !ssid_list_.empty();
     }
+    size_t SavedNetworkCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ssid_list_.size();
+    }
     std::vector<SsidItem> GetSsidList() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return ssid_list_;

@@ -12,6 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "scripts/tests"
+sys.path.insert(0, str(ROOT))
 WZH = "main/boards/common/wzh/"
 BOARDS = "main/boards/wzh_*/"
 
@@ -19,30 +20,72 @@ BOARDS = "main/boards/wzh_*/"
 # where a change crosses a subsystem boundary. Test module names omit '.py'.
 RULES = (
     (
+        ("main/application.*", "main/protocols/*", "main/ota.*", "main/assets.*",
+         "main/boards/common/board.h",
+         BOARDS + "dinosaur_cellular.*", BOARDS + "dinosaur_ml307_*",
+         WZH + "wzh_network_board.*"),
+        ("test_ota_network_retry", "test_wzh_mqtt_reconnect", "test_wzh_cellular_prewarm",
+         "test_wzh_wifi_startup", "test_wzh_dinosaur_ml307_http", "test_dino_cellular_mcp"),
+    ),
+    (
+        ("main/application.*", "main/audio/voice_barge_in.h", "main/audio/engines/*",
+         "main/audio/wake_words/*", "main/Kconfig.projbuild", BOARDS + "config*.json",
+         "scripts/build_default_assets.py"),
+        ("test_dino_keyword_barge",),
+    ),
+    (
+        ("main/audio/audio_service.*", "main/application.*", "main/audio/audio_packet_conceal.h",
+         "main/audio/conversation_wait_sound.h", WZH + "wzh_conversation_sounds.*",
+         "main/assets/wzh_sounds/*", "scripts/audio/build_wzh_wait_sounds.py"),
+        ("test_audio_packet_concealment", "test_conversation_wait_sound"),
+    ),
+    (
+        (BOARDS + "dinosaur_speech_*.h", BOARDS + "dinosaur_controller.*"),
+        ("test_dinosaur_speech_motion",),
+    ),
+    (
+        (WZH + "wzh_idle_power.*", WZH + "wzh_system_prompts.*", BOARDS + "*_power.*"),
+        ("test_wzh_idle_countdown",),
+    ),
+    (
+        (WZH + "wzh_factory_reset.*", WZH + "wzh_onboarding_store.*"),
+        ("test_wzh_factory_reset_policy", "test_miniprogram_device_lifecycle"),
+    ),
+    (
+        (WZH + "wzh_audio_store.*", WZH + "wzh_flash*", WZH + "wzh_audio_hub.*"),
+        ("test_wzh_audio_store",),
+    ),
+    (
         ("scripts/build.py", "scripts/versions.py", "docker/*", "partitions/*",
          "sdkconfig.defaults*", "main/idf_component.yml", "CMakeLists.txt",
          "main/CMakeLists.txt", "main/Kconfig.projbuild", BOARDS + "config*.json",
          WZH + "wake_model_check.cmake"),
-        ("test_build", "test_build_default_assets", "test_wzh_wake_model_check",
+        ("test_build", "test_build_default_assets",
          "test_wzh_product_identity", "test_wzh_joint_voice", "test_official_asr_probe",
-         "test_dino_keyword_barge", "test_voice_barge_in"),
+         "test_voice_barge_in"),
     ),
     (
         ("scripts/build_default_assets.py", "scripts/gen_lang.py", "main/assets.*",
          "main/assets/locales/*", WZH + "wzh_tail_interrupt_phrases.inc"),
-        ("test_build", "test_build_default_assets", "test_wzh_wake_model_check",
-         "test_wzh_joint_voice", "test_wzh_onboarding_audio", "test_dino_keyword_barge"),
+        ("test_build", "test_build_default_assets",
+         "test_wzh_joint_voice", "test_wzh_onboarding_audio"),
     ),
     (
         ("scripts/test.py", ".github/workflows/build.yml"),
         ("test_test_selection", "test_build"),
     ),
     (
+        ("scripts/flash_prebuilt.py", "scripts/enroll_ble_factory.py",
+         "scripts/wzh_firmware_image.py", "scripts/wzh_factory_registry.py",
+         ".vscode/tasks.json", "partitions/v2/16m_wzh*.csv"),
+        ("test_flash_prebuilt", "test_enroll_ble_factory"),
+    ),
+    (
         ("main/application.*", "main/device_state*", "main/boards/common/board.*",
          WZH + "wzh_conversation_*", WZH + "wzh_speech_intent.h"),
         ("test_activation_task_recovery", "test_wzh_application_interaction",
          "test_wzh_conversation_toggle", "test_wzh_ble_parity", "test_voice_barge_in",
-         "test_dino_keyword_barge", "test_official_asr_probe", "test_voice_enrollment_command",
+         "test_official_asr_probe", "test_voice_enrollment_command",
          "test_wzh_voice_preview_abort", "test_wzh_quiet_idle", "test_wzh_feedback",
          "test_wzh_product_readiness", "test_wzh_device_voice_enrollment",
          "test_wzh_miniprogram_voice_record", "test_firmware_runtime_optimizations"),
@@ -53,7 +96,7 @@ RULES = (
          "test_wzh_system_prompts", "test_wzh_voice_web"),
     ),
     (
-        ("main/protocols/*", "main/ota.*", "main/assets.*", "main/mcp_server.*",
+        ("main/protocols/*", "main/ota.*", "main/assets.*", "main/mcp_server.*", "main/system_info.*",
          WZH + "wzh_mcp_tools.*"),
         ("test_firmware_runtime_optimizations", "test_voice_barge_in",
          "test_wzh_application_interaction", "test_wzh_conversation_toggle",
@@ -85,7 +128,7 @@ RULES = (
         ("main/audio/audio_service.*", "main/audio/audio_engine.h", "main/audio/engines/*",
          "main/audio/wake_word*", "main/audio/echo_reference_guard.h", "main/audio/voice_barge_in.h"),
         ("test_afe_*", "test_neural_audio_frontend", "test_voice_barge_in",
-         "test_dino_keyword_barge", "test_official_asr_probe", "test_wzh_joint_voice",
+         "test_official_asr_probe", "test_wzh_joint_voice",
          "test_wzh_quiet_idle"),
     ),
     (
@@ -118,6 +161,10 @@ RULES = (
          "test_wzh_factory_reset_policy", "test_wzh_startup_notice",
          "test_wzh_selection_memory_status", "test_wzh_device_voice_enrollment",
          "test_wzh_onboarding_progress", "test_wzh_power_telemetry"),
+    ),
+    (
+        (WZH + "wzh_factory_ble.*", WZH + "wzh_audio_hub.*"),
+        ("test_wzh_ble_parity", "test_wzh_product_readiness", "test_wzh_audio_store"),
     ),
     (
         ("wzh-miniprogram/*", WZH + "wzh_ble_service.*", WZH + "wzh_product.h"),
@@ -153,7 +200,7 @@ RULES = (
     (
         (WZH + "wzh_audio_hub.*", WZH + "wzh_audio_store.*", WZH + "wzh_flash*", WZH + "w25*",
          WZH + "wzh_mcp_tools.*", "main/settings.*"),
-        ("test_wzh_product_readiness", "test_wzh_audio_parser_memory", "test_wzh_hub_lazy_task",
+        ("test_wzh_product_readiness", "test_wzh_audio_parser_memory",
          "test_wzh_offline_psram_worker", "test_wzh_voice_flash_dispatcher",
          "test_wzh_console_memory_retry", "test_wzh_factory_reset_policy"),
     ),
@@ -165,8 +212,10 @@ RULES = (
     (
         (WZH + "wzh_onboarding*", WZH + "wzh_system_prompt*", WZH + "wzh_startup*", WZH + "wzh_prompt_audio_gate.h",
          "scripts/cmake/*", "scripts/audio/*onboarding.py", "scripts/audio/prepare_*audio.py",
-         "scripts/audio/prepare_wzh_system_prompts.py", "scripts/audio/build_wzh_conversation_sound.py",
+         "scripts/audio/prepare_wzh_system_prompts.py", "scripts/audio/volcengine_tts.py",
+         "scripts/audio/build_wzh_conversation_sound.py",
          "main/assets/*prompt*", "main/assets/*onboarding*", "main/assets/wzh_system_voices/*",
+         "main/assets/wzh_interaction_voices/*",
          "main/assets/wzh_sounds/*", "main/assets/common/*", "docs/wzh/product/onboarding_voice_plan*"),
         ("test_wzh_onboarding_*", "test_wzh_system_prompts", "test_prepare_product_audio",
          "test_wzh_startup_greeting", "test_wzh_startup_notice", "test_wzh_feedback",
@@ -181,6 +230,7 @@ RULES = (
          BOARDS + "assets/*", "scripts/motion/*", "scripts/audio/*_wzh_sound_scores.py",
          "scripts/audio/*wzh_choreography.py", "scripts/audio/import_wzh_user_pairs.py",
          "scripts/audio/audit_wzh_tail_balance.py", "scripts/audio/audit_wzh_vitality.py",
+         "scripts/audio/audit_wzh_user_pairs.py",
          "scripts/audio/build_wzh_motion_preview.py", "docs/wzh/data/reference_motion_manifest.json",
          "docs/wzh/data/sound_pack.json", "docs/wzh/data/user_pairs.json"),
         ("test_wzh_action_queue", "test_wzh_continuous_motion", "test_wzh_crawl_personality",
@@ -226,7 +276,8 @@ RULES = (
         ("test_build", "test_es8311_output_gain", "test_wzh_product_identity",
          "test_wzh_action_queue", "test_wzh_feedback", "test_wzh_power_telemetry",
          "test_wzh_product_readiness", "test_wzh_startup_notice", "test_wzh_memory_profile",
-         "test_wzh_device_voice_enrollment", "test_wzh_wifi_startup", "test_voice_barge_in"),
+         "test_wzh_device_voice_enrollment", "test_wzh_wifi_startup", "test_voice_barge_in",
+         "test_wzh_developer_console"),
     ),
     (
         ("main/Kconfig.projbuild", BOARDS + "config*.json", WZH + "wzh_audio_hub.*",
@@ -289,7 +340,9 @@ def select_tests(paths, test_paths):
         if Path(path).parent == Path("scripts/tests") and path.endswith(".py"):
             changed_tests.add(Path(path).stem)
             continue
-        if path.endswith((".md", ".rst")) or path.startswith(("docs/wzh/archive/", "tmp/")):
+        if path.endswith((".md", ".rst", "/XIAOZHI_RUNTIME.html")) or path.startswith(
+            ("docs/wzh/archive/", "tmp/")
+        ):
             continue
         patterns = {pattern for sources, tests in RULES if matches(path, sources) for pattern in tests}
         if patterns:

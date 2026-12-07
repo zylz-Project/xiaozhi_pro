@@ -18,7 +18,7 @@ public:
         expression_.SetReferenceClip(clip);
     }
     void Begin(const UserPair* pair, const Pose& origin, const Pose& rest, unsigned variant = 0,
-               uint32_t seed = 0, SoundKind kind = SoundKind::kCall) {
+               uint32_t seed = 0, SoundKind kind = SoundKind::kCall, bool authored_roar = false) {
         pair_ = pair;
         tail_motion_.Cancel();
         origin_ = origin;
@@ -26,6 +26,7 @@ public:
         if (!pair_)
             return;
         kind_ = pair_->score ? pair_->score->kind : kind;
+        authored_roar_ = authored_roar;
         // Sparse cumulative index: avoid replaying all historical recorder
         // frames on every 20 ms tick. 128 bytes, no allocation on the audio path.
         block_stride_ = (pair_->frame_count + block_ends_.size() - 1) / block_ends_.size();
@@ -55,7 +56,7 @@ public:
         entry_ms_ = std::min<uint32_t>(
             body_ms_ / 2, std::clamp<uint32_t>(std::ceil(entry_travel * (tail ? 8 : 10)),
                                                tail ? 750 : 600, 1200));
-        if (pair_->axes == 5 && kind_ == SoundKind::kRoar) {
+        if (pair_->axes == 5 && kind_ == SoundKind::kRoar && !authored_roar_) {
             const Pose sky{0, 90, 90, 150, 90};
             float travel = 0;
             for (unsigned a = 0; a < 5; ++a)
@@ -66,10 +67,7 @@ public:
             entry_ms_ = std::max<uint32_t>(650, std::ceil(travel * 7.5f));
             body_ms_ = std::max(body_ms_, entry_ms_ + 1150);
         }
-        const float speed = kind_ == SoundKind::kSleep ? 65.f
-                            : pair_->axes == 5         ? 100.f
-                            : rest[2] == 150           ? 90.f
-                                                       : 115.f;
+        const float speed = kind_ == SoundKind::kSleep || pair_->axes == 5 ? 65.f : 100.f;
         exit_ms_ = SettlingDuration(exit_travel, speed);
         window_ms_ = std::min<uint32_t>(
             pair_->axes == 5
@@ -91,7 +89,7 @@ public:
                 }
             }
             tail_motion_.Begin(std::max(pair_->audio_ms, pair_->motion_ms), origin, kind_, variant,
-                               seed);
+                               seed, false, 75.f);
             tail_motion_.SetRecordedRange(low, high);
         }
     }
@@ -117,7 +115,8 @@ public:
             return last;
         }
         Pose out = Filtered(time);
-        out = expression_.Apply(out, time);
+        if (!authored_roar_)
+            out = expression_.Apply(out, time);
         // End at the user's final landmark with zero velocity/acceleration,
         // so the separate return never starts with a position discontinuity.
         const uint32_t end_window =
@@ -129,7 +128,7 @@ public:
             for (unsigned a = 0; a < pair_->axes; ++a)
                 out[a] += (last[a] - out[a]) * blend;
         }
-        if (pair_->axes == 5 && kind_ == SoundKind::kRoar) {
+        if (pair_->axes == 5 && kind_ == SoundKind::kRoar && !authored_roar_) {
             // Match the reference's front-facing skyward onset before the
             // recorded neck/head/tail lateral details unfold. One shared
             // progress owns all changing axes; no staggered servo clocks.
@@ -154,11 +153,13 @@ private:
             pose[a] = pair_->frames[index].angles[a];
         if (pair_->axes == 3)
             pose[0] = PandaHeadTarget(pose[0]);
-        if (pair_->axes == 5)
+        if (pair_->axes == 5 && !authored_roar_)
             pose[0] = DinosaurContentTilt(pose[0], kind_);
         if (kind_ != SoundKind::kSleep && kind_ != SoundKind::kAmbient) {
             const bool dino = pair_->axes == 5, tail = !dino && rest_[2] == 150;
-            for (unsigned a = 1; a < pair_->axes; ++a)
+            for (unsigned a = 1; a < pair_->axes; ++a) {
+                const bool preserve =
+                    authored_roar_ || kind_ == SoundKind::kSteps || (dino && a == 2);
                 pose[a] = StoryAngle(pose[a], rest_[a],
                                      dino   ? (a == 3 ? 55 : 0)
                                      : tail ? (a == 1 ? 6 : 10)
@@ -166,7 +167,10 @@ private:
                                      dino   ? 180
                                      : tail ? (a == 1 ? 174 : 178)
                                             : 172,
-                                     dino ? 1.10f : 1.10f);
+                                     preserve ? 1.10f
+                                     : dino   ? 1.20f
+                                              : 1.24f);
+            }
         }
         if (pair_->axes == 5 && kind_ == SoundKind::kSteps) {
             // Walking/listening needs an alert neck, not the ground-feeding
@@ -254,6 +258,7 @@ private:
     }
     const UserPair* pair_ = nullptr;
     SoundKind kind_ = SoundKind::kCall;
+    bool authored_roar_ = false;
     SoundExpression expression_;
     std::array<uint32_t, 32> block_ends_{};
     unsigned block_stride_ = 1, block_count_ = 0;

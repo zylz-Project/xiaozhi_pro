@@ -45,6 +45,10 @@
 #include "wifi_manager.h"
 #include "wzh_ble_frame.h"
 #include "wzh_ble_rx_stream.h"
+#if CONFIG_WZH_FACTORY_BLE
+#include "wzh_factory_ble.h"
+#endif
+#include "wzh_idle_power.h"
 #include "wzh_onboarding.h"
 #include "wzh_onboarding_store.h"
 #include "wzh_system_prompts.h"
@@ -328,6 +332,15 @@ bool BleService::Prepare() {
     const struct ble_gatt_svc_def* services = ServiceTable();
     ble_gatts_count_cfg(services);
     ble_gatts_add_svcs(services);
+#if CONFIG_WZH_FACTORY_BLE
+    factory_adv_name_ = RegisterFactoryBle();
+    if (!factory_adv_name_.empty()) {
+        ble_hs_cfg.sm_bonding = 1;
+        ble_hs_cfg.sm_sc = 1;
+        ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+        ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    }
+#endif
     ble_svc_gap_device_name_set(adv_name_.c_str());
     ble_att_set_preferred_mtu(kPreferredMtu);
     ble_store_config_init();
@@ -338,6 +351,10 @@ bool BleService::Prepare() {
         ESP_LOGE(kTag, "NimBLE 主机任务创建失败 (internal=%u internal_largest=%u)",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+#if CONFIG_WZH_FACTORY_BLE
+        StopFactoryBleBeforeHost();
+        factory_adv_name_ = {};
+#endif
         nimble_port_deinit();
         g_instance = nullptr;
         vTaskDelete(worker_);
@@ -384,7 +401,11 @@ void BleService::HostTask(void*) {
     vTaskDelete(nullptr);
 }
 
-void BleService::OnReset(int reason) { ESP_LOGW(kTag, "NimBLE 复位，reason=%d", reason); }
+void BleService::OnReset(int reason) {
+    ESP_LOGW(kTag, "NimBLE 复位，reason=%d", reason);
+    if (g_instance && g_instance->conn_handle_.load() != 0xFFFF)
+        g_instance->OnDisconnected();
+}
 
 void BleService::OnSync() {
     auto* self = g_instance;
@@ -409,11 +430,28 @@ void BleService::StartAdvertising() {
 
     ble_hs_adv_fields fields = {};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    // A 128-bit UUID plus the product name exceeds the 31-byte legacy
-    // advertising payload, so the name is the only discovery key. The mini
-    // program filters by name prefix and then discovers the NUS service.
-    fields.name = reinterpret_cast<const uint8_t*>(adv_name_.c_str());
-    fields.name_len = static_cast<uint8_t>(adv_name_.size());
+    std::string_view name = adv_name_;
+    int duration = BLE_HS_FOREVER;
+#if CONFIG_WZH_FACTORY_BLE
+    if (!factory_adv_name_.empty()) {
+        // Both scanners expect their full product name in the primary packet.
+        // Alternate names on the same address; either client uses the same GATT host.
+        duration = 1500;
+        if (factory_adv_next_)
+            name = factory_adv_name_;
+        ble_hs_adv_fields response = {};
+        if (factory_adv_next_) {
+            response.uuids128 = &FactoryBleUuid();
+            response.num_uuids128 = 1;
+            response.uuids128_is_complete = 1;
+        }
+        const int rc = ble_gap_adv_rsp_set_fields(&response);
+        if (rc != 0)
+            ESP_LOGW(kTag, "BLE 扫描响应设置失败: %d", rc);
+    }
+#endif
+    fields.name = reinterpret_cast<const uint8_t*>(name.data());
+    fields.name_len = static_cast<uint8_t>(name.size());
     fields.name_is_complete = 1;
     fields.tx_pwr_lvl_is_present = 1;
     fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
@@ -426,12 +464,32 @@ void BleService::StartAdvertising() {
     ble_gap_adv_params params = {};
     params.conn_mode = BLE_GAP_CONN_MODE_UND;
     params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    rc = ble_gap_adv_start(own_addr_type_, nullptr, BLE_HS_FOREVER, &params, GapEvent, this);
+    rc = ble_gap_adv_start(own_addr_type_, nullptr, duration, &params, GapEvent, this);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGW(kTag, "BLE 广播启动失败: %d", rc);
     } else if (rc == 0) {
+#if CONFIG_WZH_FACTORY_BLE
+        if (!factory_adv_name_.empty()) {
+            factory_adv_next_ = !factory_adv_next_;
+            return;
+        }
+#endif
         ESP_LOGI(kTag, "BLE 广播已启动，名称=%s", adv_name_.c_str());
     }
+}
+
+void BleService::OnDisconnected() {
+#if CONFIG_WZH_FACTORY_BLE
+    ResetFactoryBleConnection();
+    factory_adv_next_ = false;
+#endif
+    conn_handle_.store(0xFFFF);
+    rx_generation_.fetch_add(1);
+    if (mini_program_connected_) {
+        mini_program_connected_ = false;
+        NotifyOnboarding(OnboardingEvent::kBleDisconnected);
+    }
+    ResetSession();
 }
 
 int BleService::GapEvent(struct ble_gap_event* event, void* arg) {
@@ -444,7 +502,6 @@ int BleService::GapEvent(struct ble_gap_event* event, void* arg) {
             if (event->connect.status == 0) {
                 self->mtu_.store(23);
                 self->conn_handle_.store(event->connect.conn_handle);
-                NotifyOnboarding(OnboardingEvent::kBleConnected);
                 ESP_LOGI(kTag, "手机已连接，conn=%u", event->connect.conn_handle);
             } else {
                 self->StartAdvertising();
@@ -452,10 +509,7 @@ int BleService::GapEvent(struct ble_gap_event* event, void* arg) {
             break;
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGI(kTag, "手机断开，reason=%d", event->disconnect.reason);
-            self->conn_handle_.store(0xFFFF);
-            self->rx_generation_.fetch_add(1);
-            NotifyOnboarding(OnboardingEvent::kBleDisconnected);
-            self->ResetSession();
+            self->OnDisconnected();
             self->StartAdvertising();
             break;
         case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -466,9 +520,27 @@ int BleService::GapEvent(struct ble_gap_event* event, void* arg) {
             ESP_LOGI(kTag, "MTU=%u", event->mtu.value);
             break;
         case BLE_GAP_EVENT_SUBSCRIBE:
+            if (event->subscribe.conn_handle == self->conn_handle_.load() &&
+                event->subscribe.attr_handle == g_tx_value_handle && event->subscribe.cur_notify &&
+                !self->mini_program_connected_) {
+                self->mini_program_connected_ = true;
+                NotifyOnboarding(OnboardingEvent::kBleConnected);
+            }
             ESP_LOGI(kTag, "通知订阅=%d handle=%u", event->subscribe.cur_notify,
                      event->subscribe.attr_handle);
             break;
+#if CONFIG_WZH_FACTORY_BLE
+        case BLE_GAP_EVENT_REPEAT_PAIRING: {
+            // BlueZ may have removed its local bond and need to pair again.
+            ble_gap_conn_desc desc{};
+            if (!self->factory_adv_name_.empty() &&
+                ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0 &&
+                ble_store_util_delete_peer(&desc.peer_id_addr) == 0) {
+                return BLE_GAP_REPEAT_PAIRING_RETRY;
+            }
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+#endif
         default:
             break;
     }
@@ -644,7 +716,7 @@ void BleService::HandleLine(const char* line) {
         op == "voice_record" || op == "voice_upload_begin" || op == "voice_upload_chunk" ||
         op == "wifi_scan" || op == "wifi_connect" || op == "cellular_connect" ||
         op == "reset_factory") {
-        NoteIdlePowerInteraction();
+        NotifyIdleInteraction();
     }
 #endif
     if (op.empty()) {
@@ -750,7 +822,8 @@ void BleService::HandleLine(const char* line) {
             SendError(id, 1005, "设备未检测到 4G 模块");
     } else if (op == "guide_complete") {
         const auto* epoch = cJSON_GetObjectItemCaseSensitive(data, "epoch");
-        if (!cJSON_IsNumber(epoch) || !(epoch->valuedouble >= 0 && epoch->valuedouble <= UINT32_MAX) ||
+        if (!cJSON_IsNumber(epoch) ||
+            !(epoch->valuedouble >= 0 && epoch->valuedouble <= UINT32_MAX) ||
             epoch->valuedouble != static_cast<uint32_t>(epoch->valuedouble)) {
             SendError(id, 1003, "引导会话无效，请重新连接设备");
         } else if (!MarkMiniProgramGuideDone(static_cast<uint32_t>(epoch->valuedouble))) {
@@ -1067,14 +1140,15 @@ void BleService::HandleUploadEnd(int id) {
         upload_name_.clear();
     }
 
-    bool accepted = VoiceManagement().Upload(buffer, size);
-    if (!accepted) {
+    const uint32_t request = VoiceManagement().Upload(buffer, size);
+    if (request == 0) {
         free(buffer);
         SendError(id, 1010, "声音服务正在处理，请稍后重试");
         return;
     }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "accepted", 1);
+    cJSON_AddNumberToObject(out, "request", request);
     SendResponse(id, out);
 }
 
@@ -1171,13 +1245,14 @@ void BleService::HandleWifiConnect(int id, cJSON* data) {
     StartNetworkConnect(id, std::move(ssid), std::move(password), false);
 }
 
-void BleService::StartNetworkConnect(int id, std::string ssid, std::string password, bool cellular) {
+void BleService::StartNetworkConnect(int id, std::string ssid, std::string password,
+                                     bool cellular) {
     if (Board::GetInstance().IsAudioMaintenanceActive() || wifi_connecting_.exchange(true)) {
         SendError(id, 1010, "设备正在配网或维护，请稍后重试");
         return;
     }
-    auto* args =
-        new (std::nothrow) WifiConnectArgs{this, ssid, std::move(password), request_generation_, cellular};
+    auto* args = new (std::nothrow)
+        WifiConnectArgs{this, ssid, std::move(password), request_generation_, cellular};
     if (!args || xTaskCreate(WifiConnectTask, "wzh_ble_wifi", 5120, args, 3, nullptr) != pdPASS) {
         delete args;
         wifi_connecting_.store(false);
@@ -1354,8 +1429,8 @@ cJSON* BleService::BuildStatusObject() {
     cJSON_AddStringToObject(status, "transport", cellular ? "cellular" : "wifi");
     cJSON_AddBoolToObject(status, "cellular_available", board.HasCellularModem());
     cJSON_AddBoolToObject(status, "network_configured",
-                         (cellular && board.HasSavedCellularNetwork()) ||
-                             SsidManager::GetInstance().HasSavedNetwork());
+                          (cellular && board.HasSavedCellularNetwork()) ||
+                              SsidManager::GetInstance().HasSavedNetwork());
 #else
     const bool online = connected;
 #endif
@@ -1482,8 +1557,8 @@ void BleService::WifiConnectTask(void* arg) {
             error = board.ConnectCellularNetwork();
             saved = error == nullptr;
         } else if (board.BeginWifiNetworkTrial()) {
-            saved = WifiManager::GetInstance().TestAndSaveStationNetwork(
-                job->ssid, job->password, 20000, &failure);
+            saved = WifiManager::GetInstance().TestAndSaveStationNetwork(job->ssid, job->password,
+                                                                         20000, &failure);
             if (!board.FinishWifiNetworkTrial(saved)) {
                 saved = false;
                 failure = WifiTrialFailure::Save;

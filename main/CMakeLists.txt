@@ -142,8 +142,6 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION AND NOT BOARD_TYPE MATCHES "^[a-z0-9.-]+$")
     )
 endif()
 
-include(${CMAKE_CURRENT_LIST_DIR}/boards/common/wzh/wake_model_check.cmake)
-
 file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.c
@@ -186,6 +184,20 @@ if(CONFIG_BOARD_TYPE_WZH_CRAWLPANDA OR CONFIG_BOARD_TYPE_WZH_DINOSAUR OR CONFIG_
     list(APPEND INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}")
     set(WZH_CONSOLE_FILES "${CMAKE_CURRENT_BINARY_DIR}/wzh_ui_pack.bin")
     set(WZH_CONVERSATION_SOUNDS "assets/wzh_sounds/conversation_exit.ogg")
+    if(CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC)
+        list(APPEND WZH_CONVERSATION_SOUNDS "assets/wzh_sounds/cellular_to_wifi.ogg")
+    endif()
+    if(CONFIG_WZH_CONVERSATION_WAIT_SOUND)
+        if(CONFIG_BOARD_TYPE_WZH_DINOSAUR)
+            set(WZH_WAIT_SOUND_DIR "assets/wzh_sounds/wait_dinosaur")
+        else()
+            set(WZH_WAIT_SOUND_DIR "assets/wzh_sounds/wait_panda")
+        endif()
+        list(APPEND WZH_CONVERSATION_SOUNDS
+            "${WZH_WAIT_SOUND_DIR}/conversation_wait_1.pcm"
+            "${WZH_WAIT_SOUND_DIR}/conversation_wait_2.pcm"
+            "${WZH_WAIT_SOUND_DIR}/conversation_wait_3.pcm")
+    endif()
 endif()
 
 # Select one audio engine for each chip family
@@ -316,6 +328,7 @@ endif()
 # 脚本模式下该选项报错。新增音效文件后重新构建（重新 configure）即可生效。
 file(GLOB COMMON_SOUNDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/common/*.ogg)
 set(WZH_EXCLUDED_COMMON_ARGS "")
+set(WZH_EXTRA_COMMON_ARGS "")
 
 if(CONFIG_WZH_SYSTEM_PROMPTS AND (CONFIG_BOARD_TYPE_WZH_CRAWLPANDA OR CONFIG_BOARD_TYPE_WZH_DINOSAUR OR CONFIG_BOARD_TYPE_WZH_TAILREDPANDA))
     include("${PROJECT_DIR}/scripts/cmake/wzh_system_prompts.cmake")
@@ -404,6 +417,7 @@ idf_component_register(SRCS ${SOURCES}
                         esp_app_format
                         app_update
                         esp_http_client
+                        tcp_transport
                         spi_flash
                         mbedtls
                         console
@@ -446,6 +460,7 @@ add_custom_command(
             --language "${LANG_DIR}"
             --output "${LANG_HEADER}"
             ${WZH_EXCLUDED_COMMON_ARGS}
+            ${WZH_EXTRA_COMMON_ARGS}
     DEPENDS
         ${LANG_JSON}
         ${SDKCONFIG}
@@ -485,8 +500,7 @@ function(build_default_assets_bin)
 
     if(CONFIG_WZH_OFFLINE_COMMANDS)
         list(APPEND DEFAULT_ASSETS_DEPENDENCIES
-            "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/wzh/wzh_body_phrases.inc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/wzh/wzh_tail_interrupt_phrases.inc")
+            "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/wzh/wzh_body_phrases.inc")
     endif()
 
     # Prepare arguments for build script

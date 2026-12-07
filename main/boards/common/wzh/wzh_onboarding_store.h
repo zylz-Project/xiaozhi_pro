@@ -6,10 +6,10 @@
 namespace wzh {
 
 // A single versioned NVS record keeps progress coherent across power loss.
+// Readers accept versions 1 through 3, including existing mini-program records.
 // Old installations with wzh_web/setup_guide=1 migrate as already complete.
 bool LoadOnboardingProgress(OnboardingProgress& progress);
-// Read-only variant for HTTP handlers and other polling callers: never migrates,
-// never writes NVS. A missing record simply reports "nothing done".
+// Read-only variant for status polling, including the legacy completion flag.
 bool PeekOnboardingProgress(OnboardingProgress& progress);
 bool SaveOnboardingProgress(const OnboardingProgress& progress);
 uint32_t GetOnboardingEpoch();

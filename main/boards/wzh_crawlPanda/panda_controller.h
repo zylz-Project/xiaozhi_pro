@@ -11,6 +11,7 @@
 
 #include "panda_motion_style.h"
 #include "wzh_audio_player.h"
+#include "wzh_motion_profile.h"
 #include "wzh_pet_behavior.h"
 #include "wzh_quiet_center.h"
 #include "wzh_servo_output.h"
@@ -78,12 +79,17 @@ struct Keyframe {
     int16_t right_arm;
 };
 
+constexpr uint8_t kHeadAxis = 1 << 0, kLeftPawAxis = 1 << 1, kRightPawAxis = 1 << 2;
+constexpr uint8_t kPawAxes = kLeftPawAxis | kRightPawAxis;
+constexpr uint8_t kAllAxes = kHeadAxis | kPawAxes;
+
 struct Clip {
     const char* name;
     const Keyframe* frames;
     uint8_t count;
     bool mirrorable;
     bool authored_dynamics = false;
+    uint8_t body_axes = 0;
 };
 
 // 行为族与旧工程 crawlPanda 保持一致。PandaAction 会先映射到行为族，
@@ -179,11 +185,12 @@ private:
         wzh::PetPriority priority = wzh::PetPriority::kExplicit;
         bool speech_bound = false;
         wzh::PetInteraction interaction = wzh::PetInteraction::kNone;
-        bool tutorial_shake_head = false;
+        uint8_t tutorial_step = 0;
     };
 
     bool QueueRequest(ActionRequest request, wzh::PetPriority priority);
-    bool QueueInteraction(wzh::PetInteraction interaction, bool tutorial_shake_head = false);
+    bool QueueInteraction(wzh::PetInteraction interaction, uint8_t tutorial_step = 0,
+                          wzh::PetPriority priority = wzh::PetPriority::kExplicit);
     bool React(wzh::PetReaction reaction, wzh::PetPriority priority, bool speech_bound = false);
 
     PandaAudio* audio_ = nullptr;
@@ -212,9 +219,9 @@ private:
     uint8_t frame_ = 0;
     uint32_t frame_started_ms_ = 0;
     uint32_t frame_duration_ms_ = 1;
+    wzh::MotionSegment<wzh_panda::Pose> segment_;
     int crawl_mode_ = 0;
     wzh_panda::Pose clip_origin_{90, 90, 90};
-    float clip_gain_ = 1.0f;
     wzh_crawl::VoiceGesture voice_gesture_;
     uint32_t motion_seed_ = 0;
     float tempo_ = 1.0f;

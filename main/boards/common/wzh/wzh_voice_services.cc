@@ -48,8 +48,7 @@ void ConfigureVoiceConsole(WebConsole::Options& options) {
         return Management().Command(action, id, name);
     };
     options.voice_upload = [](uint8_t* data, size_t length) {
-        return !Application::GetInstance().IsVoiceEnrollmentActive() &&
-               Management().Upload(data, length);
+        return Management().Upload(data, length);
     };
     options.voice_device_record = [](const std::string& name) {
         return !Management().Busy() && voice_tts::IsValidVoiceName(name) &&

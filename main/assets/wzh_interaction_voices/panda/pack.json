@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "profile": "panda",
+  "provider": "volcengine",
+  "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+  "requested_voice": "樱桃丸子 2.0",
+  "identity_confirmed": false,
+  "source_identity_verified": true,
+  "listening_confirmed": false,
+  "files": {
+    "offline_chat": {
+      "text": "我还没有连接网络。帮我连上网，就能聊天啦。",
+      "sha256": "869d19f3fa3f234836ad0c8a736b20c5f6da555e7534c0bf3cbf443eb1213cbf",
+      "source_sha256": "7877527b662a0527337866774aeaa1d993d296d138528d7bc097384cd2909a07",
+      "duration_seconds": 4.387583,
+      "rms_dbfs": -19.6,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "我还没有连接网络。帮我连上网，就能聊天啦。",
+        "sample_rate": 24000
+      }
+    },
+    "service_connecting": {
+      "text": "我在准备聊天，稍等一下哦。",
+      "sha256": "5e6c8565067bb0ac8b6bcc5d181af4871350967d2b83e0a885453603a7fe790f",
+      "source_sha256": "ab4516f27935789e306ed70a5b787f4f2206f1818626f092862f0dda0bc2fc5a",
+      "duration_seconds": 2.783375,
+      "rms_dbfs": -19.58,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "我在准备聊天，稍等一下哦。",
+        "sample_rate": 24000
+      }
+    },
+    "offline_help": {
+      "text": "试着对我说“摇摇头”，看我怎么动！",
+      "sha256": "c39ad4135eaf1f722cf320bfa19222b9baca7aff339a6db81531f01297da7713",
+      "source_sha256": "ebddce5c24d75a4297a2921be6ace37c87b1a5527e634512d0bdaa0166137b1f",
+      "duration_seconds": 3.588292,
+      "rms_dbfs": -19.5,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "试着对我说“摇摇头”，看我怎么动！",
+        "sample_rate": 24000
+      }
+    },
+    "touch_ack": {
+      "text": "嘿嘿，有点痒！",
+      "sha256": "00bce7e3e29679cc1bfddb54f3ba501b96fa4331fcc23a9aee8ae39275e83259",
+      "source_sha256": "d9119d1f5b916753755952e2e532127d06f0bb887f954fd6704bb9b0630ce01d",
+      "duration_seconds": 2.19925,
+      "rms_dbfs": -19.64,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "嘿嘿，有点痒！",
+        "sample_rate": 24000
+      }
+    },
+    "overheat": {
+      "text": "我有点热，让我凉一会儿吧。",
+      "sha256": "9b703bbc2a38f811f816fdaa0d3c2dd5976dd4ee19db07bd098a48b66798fefc",
+      "source_sha256": "424ed9eb47e9812dad8637378ecf300529b8b5287b9551ebddabb5aaf349712f",
+      "duration_seconds": 2.787958,
+      "rms_dbfs": -19.62,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "我有点热，让我凉一会儿吧。",
+        "sample_rate": 24000
+      }
+    },
+    "motion_blocked": {
+      "text": "把我放稳，让我歇一会儿吧。",
+      "sha256": "cddf9f0c9242be05fc48673c2996d4b6d0f9c865fa8de75d31132503d73953be",
+      "source_sha256": "25f9055ec689ef66fc686cab9a1cd6fe51ddda34f31ac99ee481aabf440a77aa",
+      "duration_seconds": 2.795167,
+      "rms_dbfs": -19.57,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "把我放稳，让我歇一会儿吧。",
+        "sample_rate": 24000
+      }
+    },
+    "boot_hello": {
+      "text": "我醒啦！",
+      "sha256": "c4bebbed990825586b7660903a0c951be9b67622e3766bf54d7576346d9746e0",
+      "source_sha256": "fa804fdcd4085802e2cf0766ee4d56a6559f928ec9526dec7282a1b9991a7caf",
+      "duration_seconds": 1.188208,
+      "rms_dbfs": -19.51,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "我醒啦！",
+        "sample_rate": 24000
+      }
+    },
+    "boot_play": {
+      "text": "今天玩点什么呀？",
+      "sha256": "77395650e6f05abc2889d513e97c5dc53acd9bb9bd3c4e97719049b66bfa69e0",
+      "source_sha256": "4020872cbac9028b04c77c6ace44235c12cc62cc7e8b2de49425cf6b888d1825",
+      "duration_seconds": 1.578667,
+      "rms_dbfs": -19.6,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "今天玩点什么呀？",
+        "sample_rate": 24000
+      }
+    },
+    "touch_nuzzle": {
+      "text": "再摸摸我的头嘛。",
+      "sha256": "6303a0e2340da12bc7d6b703e20a763b83f45be1bdf49ee5c01607abd22763cc",
+      "source_sha256": "0b22ca98c87fc60e3353e058dc3c72a745efc855259de3da91079e13a96fe208",
+      "duration_seconds": 2.20775,
+      "rms_dbfs": -19.64,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "再摸摸我的头嘛。",
+        "sample_rate": 24000
+      }
+    },
+    "touch_close": {
+      "text": "嘿，跟你贴贴！",
+      "sha256": "af954a346c56c1a49ffded869d46a1c3141c356fd231af490fc3ed160d859271",
+      "source_sha256": "3fda83a081fbae72e6835c453465b7c0a81d6c2b80e0f436329f500cbb62c82c",
+      "duration_seconds": 1.816917,
+      "rms_dbfs": -19.39,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "嘿，跟你贴贴！",
+        "sample_rate": 24000
+      }
+    },
+    "touch_back": {
+      "text": "嗯，好舒服呀。",
+      "sha256": "fd16e073041a8181e915ab5bf5b2db902d4d88495e0d048c90e158b42259fb90",
+      "source_sha256": "e417b4ddd6569fb8f994767b96455738bb4dfa6ed788c4799050e9213f937bea",
+      "duration_seconds": 2.404958,
+      "rms_dbfs": -19.51,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "嗯，好舒服呀。",
+        "sample_rate": 24000
+      }
+    },
+    "touch_more": {
+      "text": "再顺一下背嘛。",
+      "sha256": "3d88167faf469e8a4c0938e2d2a907e6ce6c135c0d2be8164664a34728f101cf",
+      "source_sha256": "3fb4c703f034356bef64efa92e3c577d32e105e92d77ddf53742562bc315675c",
+      "duration_seconds": 1.416792,
+      "rms_dbfs": -19.57,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "再顺一下背嘛。",
+        "sample_rate": 24000
+      }
+    },
+    "touch_tickle": {
+      "text": "哎呀，我怕痒！",
+      "sha256": "a5fabd6ea750838e3aaac6d489c1f1785ac230122568aea25966e95510d4fe3a",
+      "source_sha256": "8887462b6b45604af45791ddfc4fa5f8b796033fdcecb6f6cc6b477af4b8bb75",
+      "duration_seconds": 2.384042,
+      "rms_dbfs": -19.51,
+      "tempo": 1.0,
+      "source_metadata": {
+        "provider": "volcengine-tts-v3",
+        "source_page": "https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh",
+        "resource_id": "seed-tts-2.0",
+        "voice_label": "樱桃丸子 2.0",
+        "voice_id": "zh_female_yingtaowanzi_uranus_bigtts",
+        "text": "哎呀，我怕痒！",
+        "sample_rate": 24000
+      }
+    }
+  }
+}

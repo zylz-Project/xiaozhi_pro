@@ -190,6 +190,7 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 | `voiceCapacity` | int | 固定 10 |
 | `voice_management_busy` | bool | 音色管理（上传/录音/删除）是否忙 |
 | `voice_management_status` | string | `ok` / `busy` / `invalid` / `config` / `network` / `full` / `save` / `cancelled` / `uncertain` |
+| `voice_management_request` | number | 有上传或音色管理任务时的编号，可与操作响应匹配 |
 
 `status` 还包含 `wifi{connected,ssid,rssi,band,signal,bars,latency}` 与
 `audio{...}` 等网页控制台字段；小程序只使用上表字段。`status` **不包含**
@@ -286,6 +287,7 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
   并对同名 SSID 去重（保留最强/当前连接），避免用户选完才失败。
 - 开放网络 `password` 传空字符串；加密网络密码 8–63 位由设备校验。
 - Wi-Fi 和 4G 共用一个配网任务入口，4G 无需密码。两种方式的 `wifi_state` 以 `transport` 区分，旧固件缺省按 `wifi` 处理。
+- 已选 4G 掉线时，设备先尝试恢复连接。有已保存的 Wi-Fi 时，超出恢复窗口后切回 Wi-Fi。详情页下次查询状态时显示实际使用的网络。
 - 只有 4G 注册并确认 PDP 后才保存选择；下次开机按该选择连接。切回 Wi-Fi 以取得 IP 并保存为准。恢复出厂清除 Wi-Fi 凭据和 4G 选择。
 - 连接过程事件：
 
@@ -311,7 +313,7 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 | --- | --- | --- | --- |
 | `voice_upload_begin` | `{name,bytes}` | `{bytes,chunkLimit}` | `bytes` 为 PCM 字节数，160000–640000 且偶数 |
 | `voice_upload_chunk` | `{data:<base64>}` | `{received,total}` | 单块解码 ≤2048 字节 |
-| `voice_upload_end` | `{}` | `{accepted:true}` | 异步创建，随后轮询 `get_status` |
+| `voice_upload_end` | `{}` | `{accepted:true,request:N}` | 异步创建，随后轮询 `get_status` |
 | `voice_upload_cancel` | `{}` | `{cancelled:true}` | 释放缓冲 |
 | `voice_create` | 任意 | 失败 `1003` | 保留旧 op，固定提示改用 upload_* |
 

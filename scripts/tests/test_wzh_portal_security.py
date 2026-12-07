@@ -19,7 +19,6 @@ class PortalSecurityTest(unittest.TestCase):
 #include <cstring>
 #include <map>
 #include <string>
-#include "wzh_user_web_policy.h"
 using esp_err_t=int;using socklen_t=unsigned;
 constexpr int ESP_OK=0,AF_INET=2,HTTP_GET=0,HTTP_POST=1,HTTPD_403_FORBIDDEN=403,HTTPD_RESP_USE_STRLEN=-1;
 struct sockaddr{};struct sockaddr_in{int sin_family=AF_INET;struct{unsigned s_addr=0;}sin_addr;};
@@ -38,7 +37,7 @@ namespace wzh {
 bool WebPeerIpv4(int,uint32_t& ip){ip=peer_ip;return true;}
 struct WebConsole {
  struct RouteSlot {WebConsole*owner;esp_err_t(*handler)(httpd_req_t*);};
- struct Portal{bool ResetActive(){return false;}};Portal* user_portal_=nullptr;
+ struct Portal{bool ResetActive(){return false;}};Portal* factory_reset_=nullptr;
  bool authorized=false,maintenance=false;int hits=0;
  bool RequireDeveloper(httpd_req_t*r){if(!authorized){r->status=403;return false;}return true;}
  bool maintenance_active(){return maintenance;}

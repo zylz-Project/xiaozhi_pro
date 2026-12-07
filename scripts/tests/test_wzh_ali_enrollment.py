@@ -25,6 +25,8 @@ class AliEnrollmentTest(unittest.TestCase):
 #include "main/audio/voice_enrollment.h"
 #include "main/boards/common/wzh/voice_tts/voice_identity.h"
 using voice_tts::kBuiltinVoices;
+using voice_tts::kNativeVoiceId;
+using voice_tts::kNativeVoiceName;
 constexpr size_t kRate=16000,kMaxSamples=20*kRate,kMinSpeechSamples=5*kRate;
 constexpr int MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 std::string saved_id;

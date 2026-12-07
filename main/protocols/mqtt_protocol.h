@@ -19,19 +19,25 @@
 
 #define MQTT_PING_INTERVAL_SECONDS 90
 #define MQTT_RECONNECT_INTERVAL_MS 60000
+#define MQTT_DEFERRED_RETRY_MS 5000
 
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
+#define MQTT_PROTOCOL_DISCONNECTED_EVENT (1 << 1)
 
-class MqttProtocol : public Protocol {
+class MqttProtocol : public Protocol, public std::enable_shared_from_this<MqttProtocol> {
 public:
     MqttProtocol();
     ~MqttProtocol();
 
     bool Start() override;
-    bool SendAudio(const AudioStreamPacket& packet) override;
-    bool CanRetryUplinkAudio() const override;
+    bool IsReady() const override { return mqtt_connected_.load(); }
+    void OnNetworkLost() override;
+    void OnNetworkReady() override;
+    bool DeferUntilReconnectFinishes(std::function<void()> resume) override;
+    bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) override;
     bool OpenAudioChannel() override;
     void CloseAudioChannel(bool send_goodbye = true) override;
+    void CloseTransport() override;
     bool IsAudioChannelOpened() const override;
 
 private:
@@ -43,8 +49,16 @@ private:
     std::string publish_topic_;
 
     mutable std::mutex channel_mutex_;
-    std::atomic<uint32_t> channel_generation_{0};
+    std::mutex channel_open_mutex_;
     std::mutex crypto_mutex_;
+    std::mutex mqtt_mutex_;
+    std::atomic<bool> suspend_queued_{false};
+    std::atomic<bool> mqtt_connected_{false};
+    bool reconnect_running_ = false;  // Application task only.
+    std::function<void()> reconnect_completion_;
+    std::atomic<uint32_t> link_generation_{0};
+    uint32_t mqtt_link_generation_ = 0;     // Protected by mqtt_mutex_.
+    bool mqtt_transport_cellular_ = false;  // Protected by mqtt_mutex_.
     std::unique_ptr<Mqtt> mqtt_;
     // A sender keeps the transport alive while sending without the channel lock.
     std::shared_ptr<Udp> udp_;
@@ -57,6 +71,11 @@ private:
     esp_timer_handle_t reconnect_timer_;
 
     bool StartMqttClient(bool report_error = false);
+    void StartReconnectTask();
+    bool IsMqttConnectedLocked();
+    void DiscardStaleAudioChannel();
+    void ScheduleCellularRecheck();
+    void SuspendUnavailableMqtt();
     void ParseServerHello(const cJSON* root);
     bool DecodeHexString(const std::string& hex_string, std::string& decoded);
     bool CryptAesCtr(const uint8_t* input, size_t input_size, const uint8_t* nonce,

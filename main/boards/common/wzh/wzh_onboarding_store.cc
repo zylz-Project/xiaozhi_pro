@@ -13,11 +13,43 @@ constexpr char kNamespace[] = "onboarding";
 constexpr char kRecord[] = "progress";
 constexpr char kEpoch[] = "guide_epoch";
 constexpr char kMiniProgramDone[] = "mini_guide_done";
-// v2 adds the "skipped" mask, so a step abandoned after three failures is
-// not replayed on every boot. v1 records still load (skipped = 0).
-constexpr uint8_t kVersion = 2;
+constexpr uint8_t kVersion = 3;
+constexpr uint8_t kPreviousVersion = 2;
 constexpr uint8_t kLegacyVersion = 1;
 std::recursive_mutex store_mutex;
+
+bool IsValidProgress(const OnboardingProgress& progress) {
+    constexpr uint16_t kMask = OnboardingProgress::kOfflineMask | OnboardingProgress::kOnlineMask;
+    return progress.step <= OnboardingProgress::kStepCount &&
+           progress.attempts < OnboardingProgress::kMaxAttempts &&
+           (progress.flags & ~uint8_t{3}) == 0 && (progress.completed & ~kMask) == 0 &&
+           (progress.skipped & ~kMask) == 0 && (progress.completed & progress.skipped) == 0 &&
+           (!(progress.flags & OnboardingProgress::kOfflineComplete) ||
+            (progress.completed & OnboardingProgress::kOfflineMask) ==
+                OnboardingProgress::kOfflineMask) &&
+           (!(progress.flags & OnboardingProgress::kOnlineComplete) ||
+            (progress.completed & OnboardingProgress::kOnlineMask) ==
+                OnboardingProgress::kOnlineMask);
+}
+
+bool DecodeProgress(const std::array<uint8_t, 8>& bytes, size_t size, OnboardingProgress& out) {
+    const bool legacy = bytes[0] == kLegacyVersion && size == 6;
+    if (!legacy && ((bytes[0] != kVersion && bytes[0] != kPreviousVersion) || size != bytes.size()))
+        return false;
+    OnboardingProgress progress;
+    progress.flags = bytes[1];
+    progress.step = bytes[2];
+    progress.attempts = bytes[3];
+    progress.completed = static_cast<uint16_t>(bytes[4] | (uint16_t{bytes[5]} << 8));
+    if (!legacy)
+        progress.skipped = static_cast<uint16_t>(bytes[6] | (uint16_t{bytes[7]} << 8));
+    if (!IsValidProgress(progress))
+        return false;
+    // Both firmware lines used version 2. Keep completed records, since the
+    // mini-program firmware also used that version for prompts already played.
+    out = progress;
+    return true;
+}
 
 bool ReadLegacyComplete(bool& complete) {
     complete = false;
@@ -119,16 +151,7 @@ bool ResetOnboardingProgress() {
 
 bool SaveOnboardingProgress(const OnboardingProgress& progress) {
     std::lock_guard<std::recursive_mutex> lock(store_mutex);
-    if (progress.step > OnboardingProgress::kStepCount ||
-        progress.attempts >= OnboardingProgress::kMaxAttempts ||
-        (progress.flags & ~uint8_t{3}) != 0 || (progress.completed & ~uint16_t{0x1fff}) != 0 ||
-        (progress.skipped & ~uint16_t{0x1fff}) != 0 ||
-        (progress.completed & progress.skipped) != 0 ||
-        ((progress.flags & OnboardingProgress::kOfflineComplete) &&
-         (progress.completed & OnboardingProgress::kOfflineMask) !=
-             OnboardingProgress::kOfflineMask) ||
-        ((progress.flags & OnboardingProgress::kOnlineComplete) &&
-         (progress.completed & OnboardingProgress::kOnlineMask) != OnboardingProgress::kOnlineMask))
+    if (!IsValidProgress(progress))
         return false;
     const std::array<uint8_t, 8> bytes = {kVersion,
                                           progress.flags,
@@ -180,18 +203,7 @@ bool PeekOnboardingProgress(OnboardingProgress& progress) {
                                                           : OnboardingProgress{};
         return true;
     }
-    if (result != ESP_OK || bytes[1] > 3 || bytes[2] > OnboardingProgress::kStepCount ||
-        bytes[3] >= OnboardingProgress::kMaxAttempts || (bytes[5] & 0xe0) != 0)
-        return false;
-    const bool legacy = bytes[0] == kLegacyVersion && size == 6;
-    if (!legacy && (bytes[0] != kVersion || size != 8))
-        return false;
-    progress.flags = bytes[1];
-    progress.step = bytes[2];
-    progress.attempts = bytes[3];
-    progress.completed = static_cast<uint16_t>(bytes[4] | (uint16_t{bytes[5]} << 8));
-    progress.skipped = legacy ? 0 : static_cast<uint16_t>(bytes[6] | (uint16_t{bytes[7]} << 8));
-    return true;
+    return result == ESP_OK && DecodeProgress(bytes, size, progress);
 }
 
 bool LoadOnboardingProgress(OnboardingProgress& progress) {
@@ -207,7 +219,7 @@ bool LoadOnboardingProgress(OnboardingProgress& progress) {
     }
     if (result != ESP_OK)
         return false;
-    // Read up to the v2 size; a v1 record is simply shorter.
+    // Versions 2 and 3 share the same size. A v1 record is shorter.
     std::array<uint8_t, 8> bytes{};
     size_t size = bytes.size();
     result = nvs_get_blob(handle, kRecord, bytes.data(), &size);
@@ -219,24 +231,7 @@ bool LoadOnboardingProgress(OnboardingProgress& progress) {
         progress = legacy ? OnboardingProgress::MigratedComplete() : OnboardingProgress{};
         return SaveOnboardingProgress(progress);
     }
-    if (result != ESP_OK || bytes[1] > 3 || bytes[2] > OnboardingProgress::kStepCount ||
-        bytes[3] >= OnboardingProgress::kMaxAttempts || (bytes[5] & 0xe0) != 0)
-        return false;
-    const bool legacy = bytes[0] == kLegacyVersion && size == 6;
-    if (!legacy && (bytes[0] != kVersion || size != 8))
-        return false;
-    progress.flags = bytes[1];
-    progress.step = bytes[2];
-    progress.attempts = bytes[3];
-    progress.completed = static_cast<uint16_t>(bytes[4] | (uint16_t{bytes[5]} << 8));
-    progress.skipped = legacy ? 0 : static_cast<uint16_t>(bytes[6] | (uint16_t{bytes[7]} << 8));
-    if (((progress.flags & OnboardingProgress::kOfflineComplete) &&
-         (progress.completed & OnboardingProgress::kOfflineMask) !=
-             OnboardingProgress::kOfflineMask) ||
-        ((progress.flags & OnboardingProgress::kOnlineComplete) &&
-         (progress.completed & OnboardingProgress::kOnlineMask) !=
-             OnboardingProgress::kOnlineMask) ||
-        (progress.skipped & ~uint16_t{0x1fff}) != 0 || (progress.completed & progress.skipped) != 0)
+    if (result != ESP_OK || !DecodeProgress(bytes, size, progress))
         return false;
     progress.Resume();
     return true;

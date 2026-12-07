@@ -25,8 +25,27 @@ APP_HARNESS = r'''
 #include <cstring>
 #include "cJSON.h"
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
+#define CONFIG_WZH_SYSTEM_PROMPTS 1
+namespace wzh {
+bool tutorial_pending=false;
+int offline_prompts=0;
+enum class InteractionPrompt { kOfflineChat, kOfflineHelp };
+bool OnboardingBlocksConversation(){return tutorial_pending;}
+void NotifyIdleInteraction(){}
+void RequestInteractionPrompt(InteractionPrompt prompt){
+    if(prompt==InteractionPrompt::kOfflineChat)++offline_prompts;
+}
+void CancelInteractionPrompt(){}
+std::function<void(bool)> tutorial_resume;
+bool DeferOnboardingConversation(std::function<void(bool)> fn) {
+    if (!tutorial_pending) return false;
+    tutorial_resume=std::move(fn);
+    return true;
+}
+}
 enum DeviceState{kDeviceStateIdle,kDeviceStateConnecting,kDeviceStateListening,kDeviceStateSpeaking,
     kDeviceStateStarting,kDeviceStateWifiConfiguring,kDeviceStateActivating,kDeviceStateUpgrading,kDeviceStateAudioTesting};
 using ListeningMode=int;
@@ -54,6 +73,9 @@ struct Audio{
         ++packets;return true;
     }
     int send_packets=0;
+    int finishes=0;
+    void FinishPlayback(){++finishes;}
+    void DiscardQueuedSendPackets(){send_packets=0;}
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue(){
         if(send_packets>0){--send_packets;return std::make_unique<AudioStreamPacket>();}
         return nullptr;
@@ -66,6 +88,11 @@ struct Display{
     void SetChatMessage(const char*,const char*){++messages;}
     void AddTextGlyphs(const std::vector<TextGlyph>&,uint8_t){}
     void SetStatus(int){}
+    void ShowNotification(const char*){}
+};
+struct NetworkTransportSwitchStatus {
+    enum class State { kIdle, kPending };
+    State state=State::kIdle;
 };
 struct Board{
     ExternalTts* GetExternalTts(){return nullptr;}
@@ -73,7 +100,12 @@ struct Board{
     VoiceEnrollment* GetVoiceEnrollment(){return enrollment;}
     void SetVoiceEnrollmentRecording(bool){}
     bool maintenance=false;bool IsAudioMaintenanceActive(){return maintenance;}
-    bool onboarding=false;bool IsOnboardingBlockingConversation()const{return onboarding;}
+    bool IsLocalPlaybackPending(){return false;}
+    bool online=true,probing=false;
+    bool IsNetworkAvailable(){return online;}
+    bool IsNetworkProbing(){return probing;}
+    bool IsOnboardingBlockingConversation(){return false;}
+    NetworkTransportSwitchStatus GetNetworkTransportSwitchStatus(){return {};}
     std::string_view exit_sound="exit";
     std::string_view GetConversationExitSound() const{return exit_sound;}
     Display display;
@@ -82,16 +114,18 @@ struct Board{
     Display* GetDisplay(){return &display;}
 };
 struct Protocol{
-    bool opened=false,open_succeeds=true,deferred_close=false;int opens=0,closes=0,listens=0;
+    bool opened=false,open_succeeds=true,deferred_close=false,reconnecting=false;int opens=0,closes=0,listens=0;
     std::vector<std::function<void()>>delayed_closes;
-    std::function<void()> during_open,closed;
+    std::function<void()> during_open,closed,resume;
     std::function<void(std::unique_ptr<AudioStreamPacket>)>audio;
     bool IsAudioChannelOpened(){return opened;}
     bool OpenAudioChannel(){++opens;if(during_open)during_open();opened=open_succeeds;return opened;}
-    void CloseAudioChannel(bool = true){opened=false;++closes;if(closed){if(deferred_close)delayed_closes.push_back(closed);else closed();}}
+    bool DeferUntilReconnectFinishes(std::function<void()> fn){if(!reconnecting)return false;resume=std::move(fn);return true;}
+    void CloseAudioChannel(){opened=false;++closes;if(closed){if(deferred_close)delayed_closes.push_back(closed);else closed();}}
     void DeliverCloses(){auto work=std::move(delayed_closes);delayed_closes.clear();for(auto&f:work)f();}
     void SendStartListening(int){++listens;}
     void SendStopListening(){}
+    void SetIncomingAudioFilter(std::function<bool()>) {}
     void OnIncomingAudio(decltype(audio) callback){audio=callback;}
     void OnAudioChannelClosed(decltype(closed) callback){closed=callback;}
 };
@@ -102,8 +136,11 @@ void xEventGroupSetBits(void*,unsigned bits){pending_bits|=bits;}
 class Application{
 public:
     DeviceState state=kDeviceStateIdle;
+    bool IsShuttingDown()const{return false;}
     Audio audio_service_;
     Protocol protocol;
+    int activation_retries=0;
+    void HandleNetworkConnectedEvent(){++activation_retries;}
     Protocol*protocol_=&protocol;
     std::atomic<bool>external_tts_selected_{false},voice_enrollment_active_{false};
     std::atomic<bool>voice_selection_reply_guard_{false},external_voice_preview_active_{false};
@@ -137,11 +174,14 @@ public:
     void Drain(){while(!scheduled.empty()){auto work=std::move(scheduled);scheduled.clear();for(auto&f:work)f();}}
     void ConfigureWakeWordForListening(){audio_service_.wake=true;}
     void AbortSpeaking(int){++aborts;}
+    bool IsConversationRecovering() const{return false;}
+    bool IsExternalVoicePreviewActive()const{return external_voice_preview_active_.load();}
+    bool HandleConversationUnavailable();
+    void ServiceWakeWordRearm(){audio_service_.wake=true;}
     void ToggleConversation();void HandleToggleConversationEvent();
     void ContinueOpenAudioChannel(ListeningMode);void StartListeningAudio();void SetListeningMode(ListeningMode);
-    void FlushEarlyAudio();void ClearEarlyAudio();
+    bool FlushEarlyAudio(uint32_t);void ClearEarlyAudio();
     void StopInteraction(bool play_exit_sound=false);
-    void StopInteractionInternal(bool, bool);
     void Button(){ToggleConversation();if(pending_bits){pending_bits=0;HandleToggleConversationEvent();}}
     void Install(){auto&board=Board::GetInstance();const auto protocol_generation=protocol_generation_.load();__AUDIO_CALLBACK__;__CLOSE_CALLBACK__;}
     void Tts(const char* body){
@@ -166,6 +206,30 @@ APP_HARNESS = ('#include "' + str(ROOT/'main/audio/external_tts.h') + '"\n' +
                '#include "' + str(ROOT/'main/audio/voice_enrollment.h') + '"\n' +
                '#include <cstdint>\nint64_t esp_timer_get_time(){return 10000000;}\n' + APP_HARNESS)
 
+PREVIEW_HARNESS = r'''
+struct Preview : ExternalTts {
+    std::function<void(bool)> completion;
+    std::string voice;
+    int begins=0,cancels=0;
+    bool Ready() override{return false;}
+    bool ReadyForVoice(const std::string&) override{return true;}
+    bool Begin(uint32_t,std::function<void(bool)>) override{return false;}
+    bool BeginWithVoice(uint32_t,const std::string& selected,std::function<void(bool)> done) override{
+        ++begins;voice=selected;completion=std::move(done);return true;
+    }
+    bool Enqueue(const std::string& text) override{return !text.empty();}
+    void Finish() override{}
+    void Cancel() override{++cancels;}
+};
+std::string Status(const Application& app){return app.ExternalVoicePreviewStatus();}
+void InstallPreview(Application& app,Preview& external){
+    Board::GetInstance().external=&external;
+    app.Install();app.protocol.opened=true;app.state=kDeviceStateListening;
+    app.interaction_stopped_=false;app.listening_mode_=kListeningModeRealtime;
+    app.audio_service_.voice=true;app.audio_service_.wake=true;
+}
+'''
+
 
 class WzhConversationToggleTest(unittest.TestCase):
     @classmethod
@@ -185,7 +249,7 @@ class WzhConversationToggleTest(unittest.TestCase):
             cpp=Path(directory)/'test.cc';cpp.write_text(program)
             exe=cpp.with_suffix('')
             result=subprocess.run(['g++','-std=c++17','-pthread','-Wall','-Wextra','-Werror',
-                '-I',str(JSON),'-I',str(ROOT/'main/audio'),str(cpp),str(self.json),'-o',str(exe)],capture_output=True,text=True)
+                '-I',str(JSON),str(cpp),str(self.json),'-o',str(exe)],capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
             result=subprocess.run([str(exe)],capture_output=True,text=True,timeout=15)
             self.assertEqual(result.returncode,0,result.stderr)
@@ -213,12 +277,60 @@ int main(){
  board.enrollment=nullptr;
 }
 ''')
-    def application(self):
+    def test_native_voice_selection_uses_local_flow_without_ali_configuration(self):
+        self.run_cpp(self.application()+r'''
+struct Enrollment:VoiceEnrollment {
+ bool pending=false;std::string selected;
+ bool IsConfigured() const override{return false;}
+ bool SelectionPending() const override{return pending;}
+ bool Start(std::function<void(bool)>,std::function<void(bool)>) override{return false;}
+ bool StartSelection(const std::string& text,std::function<void(bool)>) override{
+  selected=text;return true;
+ }
+ bool Capture(const int16_t*,size_t,bool) override{return false;}
+ void Cancel() override{}
+};
+int main(){
+ auto& board=Board::GetInstance();Enrollment enrollment;board.enrollment=&enrollment;
+ Application app;app.state=kDeviceStateListening;app.protocol.opened=true;
+ app.Tts(R"({"type":"stt","text":"原声"})");app.Drain();
+ assert(!app.voice_enrollment_active_&&enrollment.selected.empty());
+ app.Tts(R"({"type":"stt","text":"请切回原声。"})");app.Drain();
+ assert(enrollment.selected=="请切回原声。"&&app.protocol.closes==1&&app.alerts==0);
+ app.voice_enrollment_active_=false;app.state=kDeviceStateListening;app.protocol.opened=true;
+ enrollment.pending=true;
+ app.Tts(R"({"type":"stt","text":"原声"})");app.Drain();
+ assert(enrollment.selected=="原声"&&app.protocol.closes==2&&app.alerts==0);
+ board.enrollment=nullptr;
+}
+''')
+
+    def test_requested_offline_chat_does_not_open_a_cached_channel(self):
+        self.run_cpp(self.application()+r'''
+int main(){
+ auto& board=Board::GetInstance();
+ Application app;
+ board.online=false;app.Button();app.Drain();
+ assert(app.state==kDeviceStateIdle&&app.protocol.opens==0&&wzh::offline_prompts==1);
+ board.probing=true;app.Button();app.Drain();
+ assert(app.protocol.opens==0&&wzh::offline_prompts==1);
+ board.probing=false;app.state=kDeviceStateWifiConfiguring;app.Button();app.Drain();
+ assert(app.state==kDeviceStateWifiConfiguring&&wzh::offline_prompts==2);
+ board.online=true;app.state=kDeviceStateIdle;app.protocol_=nullptr;app.Button();app.Drain();
+ assert(app.activation_retries==1&&wzh::offline_prompts==2);
+ app.protocol_=&app.protocol;
+ board.online=true;app.state=kDeviceStateIdle;app.Button();app.Drain();
+ assert(app.state==kDeviceStateListening&&app.protocol.opens==1&&wzh::offline_prompts==2);
+}
+''')
+
+    def application(self, preview=False):
         source=(ROOT/'main/application.cc').read_text()
         methods='\n'.join(queue_function(source,'void Application::'+name+'(') for name in [
             'ToggleConversation','HandleToggleConversationEvent','ContinueOpenAudioChannel',
-            'StopInteraction','StopInteractionInternal','StartListeningAudio','SetListeningMode','FlushEarlyAudio',
-            'ClearEarlyAudio'])
+            'StopInteraction','StartListeningAudio','SetListeningMode','ClearEarlyAudio'])
+        methods += '\n' + '\n'.join(queue_function(source,'bool Application::'+name+'(') for name in [
+            'HandleConversationUnavailable','FlushEarlyAudio'])
         audio=queue_function(source,'protocol_->OnIncomingAudio(')
         closed=queue_function(source,'protocol_->OnAudioChannelClosed(')
         guard=source.index('        if (voice_selection_reply_guard_.load()')
@@ -231,10 +343,104 @@ int main(){
         listening=source[begin:end]
         begin=source.index('        case kDeviceStateSpeaking:',handle)
         end=source.index('        case kDeviceStateStarting:',begin)
-        return (APP_HARNESS.replace('__METHODS__',methods).replace('__AUDIO_CALLBACK__',audio+')')
+        harness = APP_HARNESS
+        if preview:
+            methods += '\n' + '\n'.join(queue_function(source, signature) for signature in (
+                'const char* Application::ExternalVoicePreviewStatus(',
+                'bool Application::RequestExternalVoicePreview(',
+                'void Application::ServiceExternalVoicePreview(',
+            ))
+            harness = (harness.replace('return 10000000;', 'return clock_us;').replace(
+                'int64_t esp_timer_get_time()', 'int64_t clock_us=10000000;int64_t esp_timer_get_time()').replace(
+                'ExternalTts* GetExternalTts(){return nullptr;}',
+                'ExternalTts* external=nullptr;ExternalTts* GetExternalTts(){return external;}\n'
+                '    bool UsesCellularNetwork(){return false;}').replace(
+                'bool IsAudioProcessorRunning(){return processor_running;}',
+                'bool IsAudioProcessorRunning(){return voice;}bool IsVoiceDetected(){return false;}').replace(
+                '    void SendStartListening',
+                '    int sent=0;bool SendAudio(std::unique_ptr<AudioStreamPacket>){++sent;return true;}\n'
+                '    void SendStartListening').replace(
+                '    void Install()', r'''
+    struct VoicePreviewRequest{std::string voice;uint32_t request,generation;int64_t deadline_us;};
+    std::atomic<uint32_t> external_voice_preview_request_{0};
+    std::optional<VoicePreviewRequest> pending_voice_preview_;
+    const char* ExternalVoicePreviewStatus() const;
+    bool RequestExternalVoicePreview(const std::string&);
+    void ServiceExternalVoicePreview();
+    static constexpr unsigned MAIN_EVENT_SEND_AUDIO=2;
+    void SendAudioDuringPreview(){
+        const unsigned bits=MAIN_EVENT_SEND_AUDIO;
+        __UPLINK__
+    }
+    void Install()''').replace('__UPLINK__', queue_function(source, 'if ((bits & MAIN_EVENT_SEND_AUDIO)')))
+        return (harness.replace('__METHODS__',methods).replace('__AUDIO_CALLBACK__',audio+')')
             .replace('__CLOSE_CALLBACK__',closed+')').replace('__TTS_BRANCH__',tts)
             .replace('__LISTENING_CASE__',listening)
             .replace('__SPEAKING_CASE__',source[begin:end]))
+
+    def test_listening_preview_mutes_input_and_resumes_same_channel_on_success_or_failure(self):
+        self.run_cpp(self.application(preview=True)+PREVIEW_HARNESS+r'''
+int main(){
+    Application app;Preview external;InstallPreview(app,external);
+    app.audio_service_.send_packets=2;
+    assert(app.RequestExternalVoicePreview("voice-a")&&Status(app)=="queued");
+    assert(!app.RequestExternalVoicePreview("voice-b"));
+    app.Drain();
+    assert(Status(app)=="playing"&&app.state==kDeviceStateSpeaking&&external.voice=="voice-a");
+    assert(!app.audio_service_.voice&&!app.audio_service_.wake&&app.audio_service_.send_packets==0);
+    app.SpeakingStateEvent();app.audio_service_.send_packets=1;app.SendAudioDuringPreview();
+    assert(app.protocol.sent==0&&app.audio_service_.send_packets==0&&!app.audio_service_.wake);
+    auto complete=external.completion;complete(true);app.Drain();app.ListeningStateEvent();
+    assert(Status(app)=="complete"&&app.state==kDeviceStateListening&&app.audio_service_.voice);
+    assert(app.protocol.opened&&app.protocol.opens==0&&app.protocol.closes==0);
+    assert(app.listening_mode_==kListeningModeRealtime);
+    assert(app.RequestExternalVoicePreview("voice-b"));app.Drain();
+    external.completion(false);app.Drain();app.ListeningStateEvent();
+    assert(Status(app)=="failed"&&app.state==kDeviceStateListening&&app.audio_service_.voice);
+}
+''')
+
+    def test_preview_waits_for_reply_and_never_replaces_a_fresh_cloud_answer(self):
+        self.run_cpp(self.application(preview=True)+PREVIEW_HARNESS+r'''
+int main(){
+    Application app;Preview external;InstallPreview(app,external);
+    app.Tts(R"({"type":"tts","state":"start"})");app.Drain();app.SpeakingStateEvent();
+    assert(app.RequestExternalVoicePreview("voice-a"));app.Drain();
+    assert(Status(app)=="queued"&&external.begins==0);
+    app.audio_service_.playback_idle=false;
+    app.Tts(R"({"type":"tts","state":"stop"})");app.Drain();app.ServiceExternalVoicePreview();
+    assert(Status(app)=="queued"&&external.begins==0);
+    app.audio_service_.MarkDrained();app.ServiceExternalVoicePreview();
+    assert(Status(app)=="playing"&&external.begins==1);
+    auto old_completion=external.completion;
+    app.Tts(R"({"type":"tts","state":"start"})");
+    assert(Status(app)=="cancelled"&&external.cancels==1);
+    app.protocol.audio(std::make_unique<AudioStreamPacket>());
+    old_completion(true);app.Drain();
+    assert(app.state==kDeviceStateSpeaking&&Status(app)=="cancelled"&&app.audio_service_.packets==1);
+}
+''')
+
+    def test_preview_close_stop_and_queue_timeout_do_not_resume_capture(self):
+        self.run_cpp(self.application(preview=True)+PREVIEW_HARNESS+r'''
+int main(){
+    Application app;Preview external;InstallPreview(app,external);
+    assert(app.RequestExternalVoicePreview("voice-a"));app.Drain();
+    auto completion=external.completion;
+    app.protocol.CloseAudioChannel();app.Drain();completion(true);app.Drain();
+    assert(Status(app)=="cancelled"&&app.state==kDeviceStateIdle&&!app.audio_service_.voice);
+    InstallPreview(app,external);
+    assert(app.RequestExternalVoicePreview("voice-b"));app.Drain();
+    completion=external.completion;
+    app.Button();app.Drain();completion(true);app.Drain();
+    assert(Status(app)=="cancelled"&&app.state==kDeviceStateIdle&&!app.audio_service_.voice);
+    InstallPreview(app,external);
+    app.state=kDeviceStateSpeaking;assert(app.RequestExternalVoicePreview("voice-c"));app.Drain();
+    assert(Status(app)=="queued");
+    clock_us+=20000000;app.ServiceExternalVoicePreview();
+    assert(Status(app)=="failed"&&app.state==kDeviceStateSpeaking&&external.begins==2);
+}
+''')
 
     def test_retired_protocol_audio_and_close_cannot_change_replacement(self):
         self.run_cpp(self.application()+r'''
@@ -279,17 +485,33 @@ int main(){
 }
 ''')
 
-    def test_onboarding_blocks_new_conversation_and_scheduled_open(self):
+    def test_toggle_during_wifi_reconnect_resumes_unless_cancelled(self):
         self.run_cpp(self.application()+r'''
 int main(){
- auto& board=Board::GetInstance();Application app;app.Install();
- board.onboarding=true;app.Button();app.Drain();
- assert(app.state==kDeviceStateIdle && app.protocol.opens==0);
- board.onboarding=false;app.Button();assert(app.state==kDeviceStateConnecting);
- board.onboarding=true;app.Drain();
- assert(app.state==kDeviceStateIdle && app.protocol.opens==0);
- board.onboarding=false;app.Button();app.Drain();
- assert(app.protocol.opens==1 && app.state==kDeviceStateListening);
+    for(bool cancel:{false,true}){
+        Application app;app.Install();app.protocol.reconnecting=true;
+        app.Button();app.Drain();
+        assert(app.state==kDeviceStateConnecting&&app.protocol.opens==0&&app.protocol.resume);
+        if(cancel){app.Button();app.Drain();}
+        app.protocol.reconnecting=false;app.protocol.resume();app.Drain();
+        assert(app.state==(cancel?kDeviceStateIdle:kDeviceStateListening));
+        assert(app.protocol.opens==(cancel?0:1));
+    }
+}
+''')
+
+    def test_first_double_click_starts_listening_only_after_intro_finishes(self):
+        self.run_cpp(self.application()+r'''
+int main(){
+    for(int outcome=0;outcome<3;++outcome){
+        Application app;app.Install();wzh::tutorial_pending=true;
+        app.Button();app.Drain();
+        assert(app.state==kDeviceStateConnecting&&app.protocol.opens==0&&!app.audio_service_.voice);
+        if(outcome==2)app.Button();
+        wzh::tutorial_pending=false;wzh::tutorial_resume(outcome!=1);app.Drain();
+        assert(app.state==(outcome==0?kDeviceStateListening:kDeviceStateIdle));
+        assert(app.protocol.opens==(outcome==0?1:0));
+    }
 }
 ''')
 
@@ -401,12 +623,49 @@ int main(){
     assert(app.early_audio_.size()==1);
     app.Drain();
     assert(app.state==kDeviceStateListening&&app.audio_service_.packets==1);
+    assert(app.audio_service_.finishes==1);
     Application cancelled;cancelled.Install();cancelled.Button();cancelled.Drain();
     cancelled.Tts(R"({"type":"tts","state":"start"})");
     cancelled.protocol.audio(std::make_unique<AudioStreamPacket>());
     cancelled.Tts(R"({"type":"tts","state":"stop"})");
     cancelled.ToggleConversation();cancelled.Drain();
     assert(cancelled.state==kDeviceStateIdle&&cancelled.audio_service_.packets==0);
+}
+''')
+
+    def test_external_start_failure_plays_original_prefix_in_the_same_reply(self):
+        harness = self.application().replace(
+            "ExternalTts* GetExternalTts(){return nullptr;}",
+            "ExternalTts* external=nullptr;ExternalTts* GetExternalTts(){return external;}",
+        )
+        self.run_cpp(harness + r'''
+struct External : ExternalTts {
+    bool created=false;
+    std::function<void()> while_checking;
+    bool Ready() override { while_checking(); return true; }
+    bool Begin(uint32_t, std::function<void(bool)>) override { return created; }
+    bool Enqueue(const std::string&) override { return true; }
+    void Finish() override {}
+    void Cancel() override {}
+};
+int main(){
+    External external;Board::GetInstance().external=&external;
+    for (bool created : {false, true}) {
+        external.created=created;
+        Application app;app.Install();app.Button();app.Drain();
+        external.while_checking=[&]{
+            assert(app.early_audio_mutex_.try_lock());
+            app.early_audio_mutex_.unlock();
+            app.protocol.audio(std::make_unique<AudioStreamPacket>());
+        };
+        app.Tts(R"({"type":"tts","state":"start"})");
+        app.protocol.audio(std::make_unique<AudioStreamPacket>());
+        assert(app.early_audio_.size()==1&&app.audio_service_.packets==0);
+        app.Drain();
+        assert(app.state==kDeviceStateSpeaking&&app.early_audio_.empty());
+        app.protocol.audio(std::make_unique<AudioStreamPacket>());
+        assert(app.audio_service_.packets==(created?0:3));
+    }
 }
 ''')
 
@@ -500,8 +759,9 @@ int main(){
 #define ESP_LOGI(...) ((void)0)
 enum DeviceState{kDeviceStateIdle,kDeviceStateStarting,kDeviceStateWifiConfiguring,kDeviceStateConnecting,
  kDeviceStateListening,kDeviceStateSpeaking,kDeviceStateUpgrading,kDeviceStateFatalError,kDeviceStateAudioTesting};
-namespace wzh{enum class PetControl{kWake};bool guide=false;int acknowledgements=0;
-bool OnboardingBlocksConversation(){return guide;}void PrepareOnboardingDoubleClick(){++acknowledgements;}}
+namespace wzh{enum class PetControl{kWake};bool onboarding_block=false;
+ bool OnboardingBlocksConversation(){return onboarding_block;}
+ void NotifyIdleInteraction(){}}
 struct Controller{
  int wakes=0;bool active=false,speaking=false;
  void HandlePetControl(wzh::PetControl,bool respond){assert(!respond);++wakes;}
@@ -525,11 +785,11 @@ __MODE__
 };
 int main(){
  Board b;b.InitializeButton();b.InitializeConversationMode();auto&app=Application::GetInstance();
- b.boot_button_.click();assert(app.toggles==0&&b.configs==0);
- wzh::guide=true;b.boot_button_.double_click();
- assert(app.toggles==0&&wzh::acknowledgements==1);wzh::guide=false;
+ assert(!b.boot_button_.click&&app.toggles==0&&b.configs==0);
  b.boot_button_.double_click();b.boot_button_.double_click();assert(app.toggles==2);
- app.state=kDeviceStateWifiConfiguring;b.boot_button_.click();assert(b.configs==1&&app.toggles==2);
+ wzh::onboarding_block=true;b.boot_button_.double_click();assert(app.toggles==2);
+ wzh::onboarding_block=false;
+ app.state=kDeviceStateWifiConfiguring;assert(!b.boot_button_.click&&b.configs==0&&app.toggles==2);
  app.listener(kDeviceStateIdle,kDeviceStateConnecting);assert(b.controller_.wakes==1&&b.controller_.active);
  app.listener(kDeviceStateConnecting,kDeviceStateListening);app.listener(kDeviceStateListening,kDeviceStateSpeaking);
  assert(b.controller_.wakes==1&&b.controller_.speaking);
@@ -555,14 +815,16 @@ struct OggDemuxer{
  void Process(const uint8_t*p,size_t n){for(int i=0;i<5;++i)callback(p,16000,n);}
 };
 struct AudioService{
+ enum class PlaybackSource { kRegular,kShutdown };
  uint32_t generation=7;int accepted=0,rejected=0;bool cancel=false;
  uint32_t GetPlaybackGeneration(){return generation;}
- bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket>p,bool wait,uint32_t expected){
+ bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket>p,bool wait,uint32_t expected,PlaybackSource){
   assert(wait&&p->sample_rate==16000&&p->frame_duration==60&&!p->payload.empty());
   if(expected!=generation){++rejected;return false;}
   ++accepted;if(cancel)++generation;return true;
  }
- void PlaySound(const std::string_view&,std::optional<uint32_t> expected=std::nullopt);
+ void PlaySound(const std::string_view&,std::optional<uint32_t> expected=std::nullopt,
+                PlaybackSource source=PlaybackSource::kRegular);
 };
 '''+method+r'''
 int main(){
@@ -587,7 +849,7 @@ int main(){
 #include <memory>
 #include <mutex>
 #include <vector>
-#include "audio_playout_buffer.h"
+#include "/home/wzh/program/ESP32/zylz_project/test_xiaozhi_Final/main/audio/audio_playout_buffer.h"
 #define ESP_LOGW(...) ((void)0)
 constexpr unsigned AUDIO_POWER_CHECK_INTERVAL_MS=1000;
 void esp_timer_stop(void*){}void esp_timer_start_periodic(void*,unsigned){}
@@ -598,19 +860,22 @@ struct Codec{
  std::function<void()>enable,write;
  int output_sample_rate(){return 16000;}
  bool output_enabled(){return enabled;}void EnableOutput(bool x){enabled=x;if(enable)enable();}
- size_t OutputData(std::vector<int16_t>& data){++writes;if(write)write();return data.size();}
+ void OutputData(std::vector<int16_t>&){++writes;if(write)write();}
 };
 struct AudioService{
  Codec codec;Codec*codec_=&codec;void*audio_power_timer_=nullptr;
  std::mutex audio_queue_mutex_;std::condition_variable audio_queue_cv_;
  std::deque<AudioTask>audio_playback_queue_;
+ std::deque<int>audio_decode_queue_;
  std::atomic<bool>service_stopped_{false};uint32_t playback_generation_=7;
+ bool playback_input_finished_=false;
  AudioPlayoutBuffer playout_buffer_;
- uint32_t BufferedPlaybackMsLocked()const{return 0;}
+ uint32_t BufferedPrefixMsLocked(uint32_t)const{return 0;}
+ size_t max_playback_tasks_=6;
  bool buffered_playback_=true;
  bool output_in_flight_=false;
  float output_fast_env_=0,output_slow_env_=0;
- std::function<void(float,float)>output_audio_level_listener_;
+ std::function<void(float,float)>output_audio_level_listener_; bool report_level_at_write_start_=false;
  std::chrono::steady_clock::time_point last_output_time_;
  struct{int playback_count=0;}debug_statistics_;
  struct{std::function<void()>on_playback_drained;}callbacks_;
@@ -620,16 +885,26 @@ struct AudioService{
 };
 '''+method+r'''
 int main(){
- for(int cancellation=0;cancellation<3;++cancellation){
-  AudioService service;int levels=0,drained=0;
+ for(bool early:{false,true})for(int cancellation=0;cancellation<3;++cancellation){
+  AudioService service;int levels=0,clears=0,drained=0;
+  service.report_level_at_write_start_=early;
   service.audio_playback_queue_.push_back(AudioTask{});
-  service.output_audio_level_listener_=[&](float level,float){assert(level>.03f);++levels;};
+  service.output_audio_level_listener_=[&](float level,float){
+   if(level==0){++clears;return;}
+   assert(level>.03f);++levels;
+  };
   service.callbacks_.on_playback_drained=[&]{++drained;};
   service.codec.enable=[&]{if(cancellation==1){++service.playback_generation_;service.service_stopped_=true;}};
-  service.codec.write=[&]{if(cancellation==2)++service.playback_generation_;service.service_stopped_=true;};
+  service.codec.write=[&]{
+   assert(levels==(early?1:0)); // The driver may block until this frame plays.
+   if(cancellation==2)++service.playback_generation_;
+   service.service_stopped_=true;
+  };
   service.AudioOutputTask();
   assert(service.codec.writes==(cancellation==1?0:1));
-  assert(levels==(cancellation==0?1:0)&&service.debug_statistics_.playback_count==levels);
+  assert(levels==(cancellation==0||(early&&cancellation==2)?1:0));
+  assert(clears==(early&&cancellation==2?1:0));
+  assert(service.debug_statistics_.playback_count==(cancellation==0?1:0));
   assert(drained==1&&!service.output_in_flight_);
  }
 }

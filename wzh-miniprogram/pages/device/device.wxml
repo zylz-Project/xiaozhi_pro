@@ -336,7 +336,7 @@
             <view class="mn-step"><text class="mn-step-n">02</text><view class="mn-step-copy"><text class="mn-b">开机。</text><text>长按电源键约 1 秒，听到启动音、头部回中即开机。</text></view></view>
             <view class="mn-step"><text class="mn-step-n">03</text><view class="mn-step-copy"><text class="mn-b">连接。</text><text>打开「泽元灵智」小程序，保持手机蓝牙开启，在附近设备里选择以 </text><text class="mn-b">{{product.ap}}-</text><text> 开头的设备。</text></view></view>
             <view class="mn-step"><text class="mn-step-n">04</text><view class="mn-step-copy"><text class="mn-b">配网。</text><text>{{status.cellularAvailable ? '进入详情页后点「配置网络/4G」，选择 2.4GHz Wi-Fi 或 4G。' : '进入详情页后点「配置网络」，选择家里的 2.4GHz 网络并输入密码。'}}</text></view></view>
-            <view class="mn-step"><text class="mn-step-n">05</text><view class="mn-step-copy"><text class="mn-b">完成设备语音引导后开始对话。</text><text>按语音提示操作；引导结束后可说“{{product.wake}}”或双击电源键开始对话，再双击退出。</text></view></view>
+            <view class="mn-step"><text class="mn-step-n">05</text><view class="mn-step-copy"><text class="mn-b">完成设备语音引导后开始对话。</text><text>按提示完成引导后，可点击小程序的对话按钮或双击电源键开始对话，再双击退出。</text></view></view>
           </view>
           <view class="mn-callout"><text class="mn-b">没有屏幕也没关系。</text><text>设备通过声音和 {{manual.inlineBody}} 动作回应；所有设置都在小程序里完成。</text></view>
         </view>
@@ -378,10 +378,10 @@
 
         <view class="mn-sec" id="m-chat">
           <view class="mn-sec-head"><text class="mn-sec-no">05</text><text class="mn-sec-title">和小智对话</text></view>
-          <view class="mn-p">设备需要先配网并完成小智激活。双击电源键后，听到提示音，就可以说话；说完稍等，它会回答。</view>
+          <view class="mn-p">配网并完成小智激活后，叫「{{product.role}}」、双击电源键或在小程序开始对话。听到提示音后就可以说话。</view>
           <view class="mn-list">
             <view class="mn-li">说话时尽量靠近设备，环境不要太吵。</view>
-            <view class="mn-li">回答过程中双击电源键，可以立即结束本轮对话。</view>
+            <view class="mn-li">回答时说「等一下」或「我要说话」可以打断播报。双击电源键可以结束对话。</view>
             <view class="mn-li">对话时 {{manual.inlineChat}} 会跟随真实语音包络动作；声音越响，动作越明显。</view>
             <view class="mn-li">网络断开时无法进行云端对话，但触摸、本地声音和动作仍可使用。</view>
           </view>

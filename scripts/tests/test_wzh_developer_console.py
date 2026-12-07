@@ -28,13 +28,15 @@ class WzhDeveloperConsoleTest(unittest.TestCase):
     def console(self):
         source=(COMMON/'wzh_web_console.cc').read_text()
         header=(COMMON/'wzh_web_console.h').read_text()
-        cls=queue_function(header,'class WebConsole').replace('private:','public:').replace('std::unique_ptr<UserWebPortal> user_portal_;','void* user_portal_ = nullptr;').replace('    WebConsole();','    WebConsole() = default;')+';'
+        cls=queue_function(header,'class WebConsole').replace('private:','public:').replace('std::unique_ptr<FactoryReset> factory_reset_;','void* factory_reset_ = nullptr;').replace('    WebConsole();','    WebConsole() = default;')+';'
         methods='\n'.join(queue_function(source,marker) for marker in [
             'const char* HttpStatusText(', 'bool WebConsole::ReadJsonBody(',
             'esp_err_t WebConsole::SendJson(', 'esp_err_t WebConsole::SendError(',
             'bool WebConsole::RequireDeveloper(', 'esp_err_t WebConsole::HandleDeveloperLogin(',
             'esp_err_t WebConsole::HandleDeveloperLogout(', 'esp_err_t WebConsole::HandleDeveloperVolume(',
             'esp_err_t WebConsole::HandleDeveloperVoiceConfig(',
+            'esp_err_t WebConsole::HandleDeveloperTouchSw4(',
+            'esp_err_t WebConsole::HandleHubStatus(', 'esp_err_t WebConsole::HandleHubDiff(',
             'esp_err_t WebConsole::HandleDeveloperCenter(', 'esp_err_t WebConsole::HandleDeveloperErase(',
             'esp_err_t WebConsole::HandleStop(', 'void WebConsole::StartErase(',
             'void WebConsole::EraseTaskEntry(', 'void WebConsole::EraseTask(', 'void WebConsole::FinishErase('])
@@ -74,7 +76,7 @@ constexpr int ESP_OK=0;
 int raw_erases=0;bool succeed=true;
 int wzh_flash_erase_all(){++raw_erases;return succeed?ESP_OK:-1;}
 struct AudioStore{
-    enum class Layout{kEmpty,kV3};
+    enum class Layout{kEmpty,kV3,kUnreadable};
     uint64_t capacity_=0;uint32_t erase_size_=4096,toc_seq_=42;int current_slot_=3;
     std::atomic<bool>writing_{false};std::mutex mutex_;
     std::vector<int>files_{1,2};Layout layout_=Layout::kV3;
@@ -88,7 +90,7 @@ int main(){
     assert(!store.EraseAll(&error)&&raw_erases==0&&store.files_.size()==2);
     store.writing_=false;succeed=false;
     assert(!store.EraseAll(&error)&&raw_erases==1&&store.files_.empty());
-    assert(!store.writing_&&store.layout_==AudioStore::Layout::kEmpty&&store.current_slot_==-1);
+    assert(!store.writing_&&store.layout_==AudioStore::Layout::kUnreadable&&store.current_slot_==-1);
     succeed=true;assert(store.EraseAll(&error)&&raw_erases==2&&!store.writing_);
 }
 ''')
@@ -133,6 +135,55 @@ int main(){
 }
 ''')
 
+    def test_sw4_isolation_and_voice_preview_require_developer_session(self):
+        self.run_cpp(self.console()+r'''
+int main(){
+    WebConsole console;bool isolated=false, save_ok=true;int writes=0;
+    console.options_.set_touch_sw4_isolated=[&](bool value){
+        ++writes;if(!save_ok)return false;isolated=value;return true;
+    };
+    std::array<uint8_t,16> random{};assert(console.developer_.Unlock("1",random,clock_us/1000));
+    auto touch=[&](const std::string& body,bool auth=true){
+        auto r=Request(console,body,auth);WebConsole::HandleDeveloperTouchSw4(&r);return r;
+    };
+    auto hub_status=Request(console,"",false);
+    auto hub_diff=Request(console,"",false);
+    WebConsole::HandleHubStatus(&hub_status);WebConsole::HandleHubDiff(&hub_diff);
+    assert(hub_status.status=="403 Forbidden"&&hub_diff.status=="403 Forbidden");
+    auto hub_ok=Request(console,"",true);
+    WebConsole::HandleHubDiff(&hub_ok);
+    assert(hub_ok.status=="200 OK"&&hub_ok.response.find("\"ready\":false")!=std::string::npos);
+    assert(touch(R"({"isolated":true})",false).status=="403 Forbidden");
+    assert(touch(R"({"isolated":1})").status=="400 Bad Request");
+    assert(touch(R"({"isolated":true,"isolated":false})").status=="400 Bad Request");
+    assert(writes==0);
+    assert(touch(R"({"isolated":true})").response==R"({"isolated":true})"&&isolated);
+    save_ok=false;
+    assert(touch(R"({"isolated":false})").status=="500 Internal Server Error"&&isolated);
+    save_ok=true;
+    assert(touch(R"({"isolated":false})").response==R"({"isolated":false})"&&!isolated);
+
+    int previews=0;bool key=false,idle=false;
+    std::string voice=voice_tts::kNativeVoiceId;
+    console.options_.preview_ali_voice=[&]{++previews;return idle;};
+    console.options_.has_ali_key=[&]{return key;};
+    console.options_.ali_voice=[&]{return voice;};
+    auto preview=[&](bool auth=true){
+        auto r=Request(console,R"({"kind":"ali_preview","value":""})",auth);
+        WebConsole::HandleDeveloperVoiceConfig(&r);return r;
+    };
+    assert(preview(false).status=="403 Forbidden");
+    assert(preview().response.find("voice_preview_native")!=std::string::npos);
+    voice="cloud_voice";
+    assert(preview().response.find("voice_preview_no_key")!=std::string::npos);
+    assert(previews==0);
+    key=true;
+    assert(preview().response.find("voice_preview_busy")!=std::string::npos&&previews==1);
+    idle=true;
+    assert(preview().status=="202 Accepted"&&previews==2);
+}
+''')
+
     def test_erase_is_confirmed_deferred_exclusive_and_waits_for_reader(self):
         self.run_cpp(self.console()+r'''
 int main(){
@@ -146,6 +197,9 @@ int main(){
     assert(erase("{\"confirm\":\"ERASE\"}",false).status=="403 Forbidden");
     assert(erase("{\"confirm\":\"erase\"}").status=="400 Bad Request");
     Board::GetInstance().battery=5;assert(erase().status=="409 Conflict");Board::GetInstance().battery=80;
+    console.options_.live_battery_level=[](int& level){level=15;return true;};
+    assert(erase().status=="409 Conflict"&&!console.maintenance_active());
+    console.options_.live_battery_level=nullptr;
     auto& app=Application::GetInstance();app.state=kDeviceStateSpeaking;
     assert(erase().status=="409 Conflict");app.state=kDeviceStateIdle;
     assert(erase().status=="202 Accepted");assert(console.maintenance_active()&&store.erases==0&&tasks.empty());
@@ -193,6 +247,7 @@ HARNESS = r'''
 #include <string>
 #include <vector>
 #include "cJSON.h"
+#include "voice_tts/voice_identity.h"
 #include "wzh_developer_session.h"
 using esp_err_t=int;using httpd_handle_t=void*;using httpd_err_code_t=int;struct esp_netif_t{};
 constexpr int ESP_OK=0,ESP_FAIL=-1,HTTPD_RESP_USE_STRLEN=-1,HTTPD_SOCK_ERR_TIMEOUT=-2,pdPASS=1;
@@ -242,11 +297,16 @@ struct AudioPlayer{bool maintenance=false,reader=false,playing=false;int stops=0
     void SetMaintenance(bool on){maintenance=on;if(on)StopPlayback();}
     bool WorkerIdle(){return !reader;}bool Playing(){return playing;}void StopPlayback(){playing=false;++stops;}};
 struct AudioHub{bool running=false,maintenance=false;int invalidations=0;
+    struct Diff{std::string name,state,category;int local_size,remote_size;};
     bool job_running(){return running;}
+    bool has_diff(){return false;}
+    std::string checked_revision(){return {};}
+    std::vector<Diff> diff(){return {};}
     bool BeginLocalMaintenance(){if(running||maintenance)return false;maintenance=true;return true;}
     void EndLocalMaintenance(bool erased){maintenance=false;if(erased)++invalidations;}};
 __CLASS__
 WebConsole::~WebConsole(){}
+void WebConsole::AddHubStatus(cJSON* root){cJSON_AddObjectToObject(root,"hub");}
 __METHODS__
 }
 using namespace wzh;

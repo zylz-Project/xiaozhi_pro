@@ -120,14 +120,19 @@ void RegisterAudioMcpTools(const char* prefix, AudioStore* store, AudioPlayer* p
     mcp.AddTool(ns + ".flash_status",
                 "返回本地音频 Flash 状态：芯片型号、目录格式、文件数、已用/剩余空间。",
                 PropertyList(), [store](const PropertyList&) -> ReturnValue {
+                    const auto directory = store->GetDirectoryStatus();
+                    if (directory.file_count < 0) {
+                        return std::string("外部音频 Flash：") + wzh_flash_type_name() +
+                               (store->capacity() ? "，音频目录读取异常" : "，芯片未就绪");
+                    }
                     char buf[192];
                     snprintf(buf, sizeof(buf),
                              "芯片: %s\n目录: %s\n文件数: %d\n已用: %s\n剩余: %s\n状态: %s",
                              wzh_flash_type_name(),
-                             store->layout() == AudioStore::Layout::kV3       ? "v3 (CRC 保护)"
-                             : store->layout() == AudioStore::Layout::kLegacy ? "v1/v2 (老工程)"
-                                                                              : "空",
-                             store->file_count(), FormatBytes(store->used_bytes()).c_str(),
+                             directory.layout == AudioStore::Layout::kV3       ? "v3 (CRC 保护)"
+                             : directory.layout == AudioStore::Layout::kLegacy ? "v1/v2 (老工程)"
+                                                                               : "空",
+                             directory.file_count, FormatBytes(store->used_bytes()).c_str(),
                              FormatBytes(store->free_bytes()).c_str(),
                              store->IsWriting() ? "写入中" : "空闲");
                     return std::string(buf);
@@ -138,46 +143,22 @@ void RegisterAudioMcpTools(const char* prefix, AudioStore* store, AudioPlayer* p
 
 void RegisterHubMcpTools(const char* prefix, AudioHub* hub) {
     auto& mcp = McpServer::GetInstance();
-    const std::string ns = std::string("self.") + prefix;
-
-    mcp.AddTool(
-        ns + ".sync_status",
-        "返回云端音频同步（Audio Hub）状态：是否已绑定、当前状态、"
-        "激活码（未绑定时）、本地目录 revision。"
-        "用户问“同步状态/怎么绑定设备/激活码”时使用。",
-        PropertyList(), [hub](const PropertyList&) -> ReturnValue {
-            hub->EnsureInitialized();
-            char buf[256];
-            snprintf(buf, sizeof(buf), "设备ID: %s\n状态: %s\n已绑定: %s\n激活码: %s\n目录版本: %s",
-                     hub->device_id().c_str(), AudioHub::StatusName(hub->status()),
-                     hub->activated() ? "是" : "否",
-                     hub->activated() ? "（已绑定，无需激活码）" : hub->activation_code().c_str(),
-                     hub->revision().empty() ? "（尚未同步）" : hub->revision().c_str());
-            return std::string(buf);
-        });
-
-    mcp.AddUserOnlyTool(
-        ns + ".sync_now",
-        "立即与云端（Audio Hub）同步一次本地声音。用户明确要求"
-        "“同步/更新叫声”时使用。",
-        PropertyList(), [hub](const PropertyList&) -> ReturnValue {
-            if (hub->status() == AudioHub::Status::kDisabled) {
-                return std::string("Audio Hub 同步未启用");
-            }
-            if (hub->manual()) {
-                if (!hub->RequestCheck()) {
-                    return std::string("检查任务已在运行，请稍后查看状态");
-                }
-                return std::string("已请求检查清单，不写入 Flash；请在管理页选择要更新的文件");
-            }
-            if (!hub->activated()) {
-                return std::string("设备尚未绑定，激活码：" + hub->activation_code());
-            }
-            hub->RequestSyncNow();
-            return std::string("已请求同步，将在后台执行（对话结束后自动继续）");
-        });
-
-    ESP_LOGI(TAG, "Registered hub MCP tools under %s.*", ns.c_str());
+    const std::string name = std::string("self.") + prefix;
+    mcp.AddTool(name + ".sync_status", "查看 Audio Hub 绑定状态、激活码和本地目录版本。",
+                PropertyList(), [hub](const PropertyList&) -> ReturnValue {
+                    hub->EnsureInitialized();
+                    const auto revision = hub->revision();
+                    const auto activation = hub->activated() ? "已绑定" : hub->activation_code();
+                    return "设备ID: " + hub->device_id() +
+                           "\n状态: " + AudioHub::StatusName(hub->status()) +
+                           "\n激活: " + activation + "\n目录版本: " + revision;
+                });
+    mcp.AddUserOnlyTool(name + ".sync_now", "检查 Audio Hub 音频清单。", PropertyList(),
+                        [hub](const PropertyList&) -> ReturnValue {
+                            if (!hub->RequestCheck())
+                                return std::string("当前无法检查清单，请稍后查看 Audio Hub 状态");
+                            return std::string("已请求检查清单，请在管理页选择更新的文件");
+                        });
 }
 
 }  // namespace wzh

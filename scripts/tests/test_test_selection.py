@@ -46,7 +46,7 @@ class TestSelectionTests(unittest.TestCase):
 
     def test_factory_reset_selects_firmware_policy_and_device_page(self):
         modules, unmapped = runner.select_tests(
-            ["main/boards/common/wzh/wzh_factory_reset_policy.h"], self.test_paths,
+            ["main/boards/common/wzh/wzh_factory_reset.cc"], self.test_paths,
         )
         self.assertEqual(modules, ["test_miniprogram_device_lifecycle", "test_wzh_factory_reset_policy"])
         self.assertEqual(unmapped, [])
@@ -54,7 +54,8 @@ class TestSelectionTests(unittest.TestCase):
     def test_docs_and_unmapped_sources_do_not_trigger_full_suite(self):
         modules, unmapped = runner.select_tests(
             ["README.md", "docs/wzh/archive/report.json", "docs/wzh/motion/motion_preview.html",
-             "tmp/local-backups/source.py", "main/new_module.cc"], self.test_paths,
+             "main/boards/wzh_dinosaur/XIAOZHI_RUNTIME.html", "tmp/local-backups/source.py",
+             "main/new_module.cc"], self.test_paths,
         )
         self.assertEqual(modules, [])
         self.assertEqual(unmapped, ["main/new_module.cc"])

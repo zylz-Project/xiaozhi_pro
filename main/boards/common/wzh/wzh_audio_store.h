@@ -37,10 +37,18 @@ struct AudioFileInfo {
 // 播放方可以不经锁直接按 offset 读取。
 class AudioStore {
 public:
+    static constexpr int kMaxFiles = 32;
+
     enum class Layout {
-        kEmpty,   // 工厂状态（无有效目录）
-        kLegacy,  // 老工程 v1/v2 目录
-        kV3,      // 本工程 v3 目录
+        kEmpty,       // 目录已确认为空
+        kLegacy,      // 老工程 v1/v2 目录
+        kV3,          // 本工程 v3 目录
+        kUnreadable,  // 未能确认目录，不能按空库写入
+    };
+
+    struct DirectoryStatus {
+        Layout layout;
+        int file_count;  // -1 表示没有可信读数
     };
 
     // 初始化 Flash（JEDEC 探测）并加载目录。失败返回 false（设备仍可
@@ -53,11 +61,6 @@ public:
     }
     // 在互斥锁内拷贝条目，避免同步任务改写目录时读到半新半旧的数据。
     bool GetFile(int index, AudioFileInfo* out) const;
-    // 返回目录内部条目指针（不拷贝）。底层存储在 Init 时一次性预留、
-    // 之后原地替换，因此指针长期有效；内容可能被并发的目录更新改写
-    // （最坏情况是日志里出现一次 torn name）。供 SoundName 这类需要
-    // 返回 const char* 的接口使用。
-    const AudioFileInfo* PeekFile(int index) const;
     std::vector<AudioFileInfo> Snapshot() const;
     int FindByName(const std::string& name) const;
     int RandomInCategory(const std::string& category) const;
@@ -67,10 +70,13 @@ public:
     uint64_t capacity() const { return capacity_; }
     uint64_t used_bytes() const;
     uint64_t free_bytes() const;
-    Layout layout() const {
+    DirectoryStatus GetDirectoryStatus() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return layout_;
+        const int count =
+            capacity_ && layout_ != Layout::kUnreadable ? static_cast<int>(files_.size()) : -1;
+        return {layout_, count};
     }
+    void RetryUnreadableDirectory();
     bool IsWriting() const { return writing_.load(); }
 
     // 流式写入一个文件。reader 逐次填充缓冲并返回实际字节数：0 表示
@@ -91,7 +97,6 @@ public:
     bool EraseAllAsync(std::function<void(bool)> on_done);
 
 private:
-    static constexpr int kMaxFiles = 32;
     static constexpr size_t kEntrySize = 96;
     static constexpr uint32_t kTocSlotSize = 4096;
     static constexpr uint32_t kTocV3HeaderSize = 32;
@@ -108,14 +113,15 @@ private:
 
     bool ReadFlash(uint32_t addr, void* data, size_t size);
     uint64_t UsedBytesLocked() const;
-    // 解析一个 4KB TOC 槽；成功时填充条目并返回 seq。
-    bool TryParseV3(const uint8_t* slot, uint32_t* seq, std::vector<AudioFileInfo>* out) const;
-    bool TryParseLegacy(const uint8_t* slot, std::vector<AudioFileInfo>* out) const;
-    bool LoadToc();
+    // 根据已读取的头部再读取目录条目，避免访问槽内与目录无关的 NAND 页。
+    bool ReadTocV3(uint32_t address, uint8_t* slot, uint32_t& seq, std::vector<AudioFileInfo>& out);
+    bool ReadLegacyToc(uint8_t* slot, std::vector<AudioFileInfo>& out);
+    bool LoadTocLocked();
     // 用 entries 的内容重写目录（v3 双槽/单槽提交）。成功后更新 files_。
-    bool CommitToc(const std::vector<AudioFileInfo>& entries);
-    bool SlotIsVirgin(uint32_t slot_index);
-    bool ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size);
+    bool CommitToc(const std::vector<AudioFileInfo>& entries, uint8_t* readback);
+    enum class SlotState { kEmpty, kUsed, kUnreadable };
+    SlotState ReadSlotState(uint32_t slot_index);
+    bool ProgramWithVerify(uint32_t addr, const uint8_t* data, size_t size, uint8_t* readback);
 
     mutable std::mutex mutex_;
     std::vector<AudioFileInfo> files_;  // Init 时 reserve(kMaxFiles)，之后不扩容

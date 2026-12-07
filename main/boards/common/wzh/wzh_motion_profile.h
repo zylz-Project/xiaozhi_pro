@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace wzh {
 // Command trajectory limit, not a claim about the loaded servo's real speed.
@@ -65,6 +66,13 @@ inline float PandaHeadTarget(float angle) {
 inline float SettlingProgress(float t) {
     t = std::clamp(t, 0.f, 1.f);
     return t * t * t * (10 + t * (-15 + 6 * t));
+}
+
+// Lead or trail inside one beat. The offset and its first two derivatives
+// vanish at both ends so adjoining Hermite segments keep their shared motion.
+inline float MotionPhaseWindow(float t) {
+    const float u = t * (1.f - t);
+    return 64.f * u * u * u;
 }
 
 // Quintic easing peaks at 1.875 times average speed. Return travel must
@@ -204,20 +212,27 @@ public:
     }
 
 private:
-    uint8_t items_[Capacity] = {};
-    unsigned count_ = 0, position_ = 0;
-    int previous_ = -1;
+    // Each sound keeps its own bag on the device. A byte also holds the
+    // past-the-end sentinel for the small families used by all three pets.
+    using Index = std::conditional_t<(Capacity <= UINT8_MAX), uint8_t, unsigned>;
+    Index items_[Capacity] = {};
+    Index count_ = 0, position_ = 0;
+    Index previous_ = Capacity;
 };
 
 inline float ActionAngle(float angle, float center, float low, float high, float gain) {
+    angle = std::clamp(angle, low, high);
     const float delta = angle - center;
-    // Keep rest and tiny settling offsets intact. Give deliberate gestures an
-    // extra visible excursion without converting every intermediate pose to a
-    // mechanical endpoint. This applies only to authored choreography.
-    const float t = std::clamp((std::abs(delta) - 5.0f) / 15.0f, 0.0f, 1.0f);
-    const float accent = 10.0f * t * t * (3.0f - 2.0f * t);
-    const float action_gain = 1.0f + (gain - 1.0f) * t;
-    return std::clamp(center + delta * action_gain + std::copysign(accent, delta), low, high);
+    const float distance = std::abs(delta);
+    if (distance <= 5.f || angle == low || angle == high)
+        return angle;
+    const float span = delta < 0 ? center - low : high - center;
+    const float strength = 4.4f * std::max(0.f, gain - 1.f);
+    // Both curves are increasing. Fade in the extra reach above the settling
+    // zone and taper it with the room still available on this side of neutral.
+    const float fraction = distance / span;
+    const float extra = delta * strength * (1.f - fraction) / (1.f + strength * fraction);
+    return angle + SettlingProgress((distance - 5.f) / 15.f) * extra;
 }
 
 inline uint32_t MotionFrameDuration(float travel, uint32_t requested) {
@@ -254,5 +269,38 @@ inline float MotionHermite(float previous, float from, float to, float next, uin
     const float m2 = MotionTangent(delta, next - to, duration_ms, after_ms) * duration_ms;
     return MotionQuintic(from, to, m1, m2, t);
 }
+
+// All three panda joints use the same neighbors and beat durations. Resolve
+// those only on a frame change instead of reevaluating choreography at 50 Hz.
+template <typename Pose>
+class MotionSegment {
+public:
+    void Reset() { frame_ = -1; }
+
+    template <typename TargetAt, typename DurationAt>
+    void Prepare(int frame, int count, const Pose& from, const Pose& origin, uint32_t duration,
+                 TargetAt target_at, DurationAt duration_at) {
+        if (frame == frame_)
+            return;
+        frame_ = frame;
+        from_ = from;
+        target_ = target_at(frame);
+        previous_ = frame == 0 ? from : frame == 1 ? origin : target_at(frame - 2);
+        next_ = frame + 1 < count ? target_at(frame + 1) : target_;
+        before_ms_ = frame == 0 ? duration : duration_at(frame - 1);
+        duration_ms_ = duration;
+        after_ms_ = frame + 1 < count ? duration_at(frame + 1) : duration;
+    }
+
+    float Sample(float Pose::* axis, float progress) const {
+        return MotionHermite(previous_.*axis, from_.*axis, target_.*axis, next_.*axis, before_ms_,
+                             duration_ms_, after_ms_, progress);
+    }
+
+private:
+    int frame_ = -1;
+    Pose previous_{}, from_{}, target_{}, next_{};
+    uint32_t before_ms_ = 0, duration_ms_ = 0, after_ms_ = 0;
+};
 }  // namespace wzh
 #endif
