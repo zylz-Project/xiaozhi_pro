@@ -25,13 +25,16 @@ class WifiStartupTest(unittest.TestCase):
             'bool NetworkBoard::FinishWifiNetworkTrial(',
             'bool NetworkBoard::ClearNetworkPreference('))
         program = r'''
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
 constexpr int64_t kCellularRecoveryUs = 15000000;
 enum class NetworkEvent { Connected, Disconnected, ModemErrorInitFailed };
 int64_t clock_us = 0;
@@ -67,10 +70,17 @@ struct WifiManager {
     void StopStation() { active = false; }
     std::string GetSsid() const { return "saved Wi-Fi"; }
 };
+struct SsidItem { std::string ssid, password; };
 struct SsidManager {
     bool saved = true;
+    std::vector<SsidItem> networks{{"home", "original"}};
     static SsidManager& GetInstance() { static SsidManager ssids; return ssids; }
     bool HasSavedNetwork() const { return saved; }
+    std::vector<SsidItem> GetSsidList() const { return networks; }
+    bool RestoreListChecked(const std::vector<SsidItem>& list) {
+        networks = list;
+        return true;
+    }
 };
 struct Modem {
     bool present = true, paused = true, can_connect = true;
@@ -94,9 +104,14 @@ struct NetworkBoard : WifiBoard {
     const char* GetCellularOfflineHint() const { return "SIM"; }
     Modem hardware;
     Modem* cellular_ = &hardware;
-    bool preference = false;
+    bool preference = false, fail_preference_write = false;
+    std::vector<SsidItem> wifi_trial_previous_networks_;
     bool LoadCellularPreference() const { return preference; }
-    bool SaveCellularPreference(bool value) { cellular_saved_.store(preference = value); return true; }
+    bool SaveCellularPreference(bool value) {
+        if (fail_preference_write) return false;
+        cellular_saved_.store(preference = value);
+        return true;
+    }
     bool UsesCellularNetwork() const override { return network_.load() == NetworkChoice::kCellular; }
     bool IsNetworkShuttingDown() const { return false; }
     bool IsNetworkAvailable() const {
@@ -147,6 +162,16 @@ int main() {
     assert(board.BeginWifiNetworkTrial() && board.hardware.paused);
     assert(board.FinishWifiNetworkTrial(false));
     assert(board.UsesCellularNetwork() && board.preference && !board.hardware.paused);
+    board.fail_preference_write = true;
+    assert(board.BeginWifiNetworkTrial());
+    auto& saved_networks = SsidManager::GetInstance().networks;
+    saved_networks[0].password = "candidate";
+    wifi.StartStation();
+    assert(!board.FinishWifiNetworkTrial(true));
+    assert(saved_networks[0].password == "original" && board.preference);
+    assert(!wifi.active && board.UsesCellularNetwork() && !board.hardware.paused);
+    assert(board.wifi_trial_previous_networks_.empty());
+    board.fail_preference_write = false;
     assert(board.BeginWifiNetworkTrial());
     assert(board.FinishWifiNetworkTrial(true));
     assert(board.hardware.paused && !board.UsesCellularNetwork() && !board.preference);

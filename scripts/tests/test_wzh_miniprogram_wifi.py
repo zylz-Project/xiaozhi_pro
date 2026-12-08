@@ -6,6 +6,50 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class MiniProgramWifiTest(unittest.TestCase):
+    def test_wifi_completion_checks_the_attempt_even_if_previous_wifi_reconnects(self):
+        script = r'''
+const assert = require('node:assert/strict')
+let page
+const timers = new Map()
+let nextTimer = 0, nextRequest = 8, result, polls = 0
+global.setTimeout = fn => { const id = ++nextTimer; timers.set(id, fn); return id }
+global.clearTimeout = id => { timers.delete(id) }
+global.Page = value => { page = value }
+global.getApp = () => ({ globalData: {} })
+global.wx = {}
+require('./wzh-miniprogram/pages/device/device.js')
+page.setData = (data, done) => { Object.assign(page.data, data); if (done) done() }
+page.scheduleFirstGuide = page.advanceWifiGuide = page.toast = page.refreshStatus = () => {}
+page.setData({ wifiModal: true, wifiSelected: 'Home', wifiPassword: 'new-password', wifiNeedPassword: true })
+page.client = { request: async op => {
+  if (op === 'wifi_connect') return { accepted: true, request: ++nextRequest }
+  assert.equal(op, 'wifi_status')
+  ++polls
+  return { connected: true, ssid: 'Home', result }
+} }
+const home = { online: true, network_configured: true, transport: 'wifi', ssid: 'Home',
+  wifi: { configured: true, provisioning: false } }
+;(async () => {
+  page.applyStatus(home)
+  await page.connectWifi()
+  // DHCP and status are from recovery using the old password.
+  page.applyStatus(home)
+  assert.equal(page.data.wifiConnecting, true)
+  page.onBleEvent('wifi_state', { request: 8, state: 'connected', transport: 'wifi', ssid: 'Home' })
+  assert.equal(page.data.wifiConnecting, true)
+  // The failure notification was dropped, but the matching status result survives.
+  result = { request: 9, state: 'failed', transport: 'wifi', ssid: 'Home', message: '认证失败' }
+  await timers.get(page._wifiTimer)()
+  assert.deepEqual([page.data.wifiModal, page.data.wifiConnecting, page.data.wifiError], [true, false, '认证失败'])
+  await page.connectWifi()
+  result = { request: 10, state: 'connected', transport: 'wifi', ssid: 'Home' }
+  await timers.get(page._wifiTimer)()
+  assert.deepEqual([page.data.wifiModal, page.data.wifiConnecting, page.data.wifiError], [false, false, ''])
+  assert.equal(polls, 2)
+})().catch(error => { console.error(error); process.exitCode = 1 })
+'''
+        subprocess.run(['node', '-e', script], cwd=ROOT, check=True, timeout=10)
+
     def test_cellular_setup_skips_password_and_routes_results_by_transport(self):
         script = r'''
 const assert = require('node:assert/strict')
@@ -48,6 +92,8 @@ const offline = { online: false, transport: 'wifi', network_configured: false,
   await page.connectWifi()
   page.applyStatus({ online: true, transport: 'cellular', cellular_available: true,
     network_configured: true, wifi: { configured: false, provisioning: false }, ssid: '' })
+  assert.equal(page.data.wifiConnecting, true)
+  page.onBleEvent('wifi_state', { state: 'connected', transport: 'cellular' })
   assert.equal(page.data.wifiModal, false)
   assert.equal(page.data.status.transport, 'cellular')
   assert.equal(page.data.wifiCurrent, '4G')

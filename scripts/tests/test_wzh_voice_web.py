@@ -45,7 +45,11 @@ VoiceOperation EnrollManagedVoice(const int16_t* pcm,size_t n,const std::string&
  assert(pcm[0]==1234);recorded_samples=n;recorded_name=name;id="id";return VoiceOperation::kOk;}
 VoiceOperation ListManagedVoices(std::vector<ManagedVoice>& v){++list_calls;v={{"id","name",false}};return VoiceOperation::kOk;}
 VoiceOperation RenameManagedVoice(const std::string&,const std::string&){return VoiceOperation::kOk;}
-VoiceOperation DeleteManagedVoice(const std::string& id){actions.push_back("delete:"+id);return VoiceOperation::kOk;}
+VoiceOperation DeleteManagedVoice(const std::string& id,bool replace_selected){
+ assert(replace_selected);actions.push_back("delete:"+id);
+ if(id==current_voice)current_voice="longanhuan_v3.1";
+ return VoiceOperation::kOk;
+}
 VoiceOperation SelectManagedVoice(const std::string& id){actions.push_back("select:"+id);current_voice=id;return VoiceOperation::kOk;}
 }
 int main(){using namespace voice_tts;VoiceWeb web;
@@ -77,6 +81,8 @@ int main(){using namespace voice_tts;VoiceWeb web;
  current_voice="id";
  const auto request=web.Command("delete","id","");
  assert(request);
+ assert(!web.OperationStatus(0) && !web.OperationStatus(request+1));
+ assert(!std::strcmp(web.OperationStatus(request),"busy"));
  const auto verify_result=[&](const char* expected){
   auto* status=cJSON_CreateObject();web.AddStatus(status);
   const cJSON* item=nullptr;
@@ -90,13 +96,14 @@ int main(){using namespace voice_tts;VoiceWeb web;
  verify_result("busy");
  worker(worker_arg);
  verify_result("ok");
+ assert(!std::strcmp(web.OperationStatus(request),"ok"));
  assert(web.Command("list","",""));
  worker(worker_arg);
  verify_result("ok");
  root=cJSON_CreateObject();web.AddStatus(root,false);
  assert(!cJSON_GetObjectItem(root,"voice_operations")&&!cJSON_GetObjectItem(root,"voice_catalog"));
  cJSON_Delete(root);
- assert(actions.size()==2&&actions[0]=="select:longanhuan_v3.1"&&actions[1]=="delete:id");
+ assert(actions.size()==1&&actions[0]=="delete:id"&&current_voice=="longanhuan_v3.1");
  const int before=list_calls;
  assert(web.Command("select","xiaozhi-native",""));worker(worker_arg);
  assert(list_calls==before&&current_voice=="xiaozhi-native");

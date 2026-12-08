@@ -55,9 +55,14 @@ function sameUuid(a, b) { return String(a || '').toUpperCase() === String(b || '
 // 微信的蓝牙事件是全局的，详情页沿用连接页交接的客户端。
 let eventClient = null
 let eventsBound = false
+let adapterClosing = null
 
 function broadcastPrefix(name) {
-  return BLE.NAME_PREFIXES.find(prefix => name.toLowerCase().startsWith(prefix.toLowerCase()))
+  const lower = name.toLowerCase()
+  return BLE.NAME_PREFIXES.some(prefix => {
+    const wanted = prefix.toLowerCase()
+    return lower === wanted || lower.startsWith(wanted + '-')
+  })
 }
 
 class BleClient {
@@ -77,6 +82,7 @@ class BleClient {
     this._rxBytes = []
     this._scan = null
     this._writeQueue = Promise.resolve()
+    this._txNeedsDelimiter = false
     this._connectionGeneration = 0
     this._mtu = 20
   }
@@ -92,14 +98,17 @@ class BleClient {
       })
     }
     if (typeof wx.onBluetoothAdapterStateChange === 'function') {
-      wx.onBluetoothAdapterStateChange(res => {
+      wx.onBluetoothAdapterStateChange(async res => {
         const client = eventClient
-        if (!client || res.available !== false) return
+        if (!client || res?.available !== false) return
+        const state = await client._readAdapterState().catch(() => null)
+        if (client !== eventClient || state?.available === true) return
         client.opened = false
         if (client._scan && !client._scan.cancelled) {
           client._scan.error = client._bluetoothError({ errCode: 10001 })
           client._scan.finish()
         }
+        if (client.deviceId) client.close()
       })
     }
     if (typeof wx.onBLECharacteristicValueChange === 'function') {
@@ -113,13 +122,7 @@ class BleClient {
     if (typeof wx.onBLEConnectionStateChange === 'function') {
       wx.onBLEConnectionStateChange(res => {
         const client = eventClient
-        if (client && res.deviceId === client.deviceId && !res.connected) {
-          client.connected = false
-          ++client._connectionGeneration
-          client._rxBytes = []
-          client._rejectPending(new Error('设备连接已断开'))
-          client.emit('disconnected', { deviceId: res.deviceId })
-        }
+        if (client?.deviceId && res?.deviceId === client.deviceId && res.connected === false) client.close()
       })
     }
   }
@@ -139,14 +142,23 @@ class BleClient {
   }
 
   async open() {
+    const generation = this._connectionGeneration
+    while (adapterClosing || (eventClient && eventClient !== this)) {
+      await (adapterClosing || eventClient.close())
+      if (generation !== this._connectionGeneration) throw new Error('蓝牙操作已取消')
+    }
     this._bindEvents()
     if (this.opened) return { ok: true }
-    await new Promise((resolve, reject) => {
-      wx.openBluetoothAdapter({
-        success: resolve,
-        fail: err => reject(this._bluetoothError(err))
-      })
-    })
+    if (!this._opening) {
+      this._opening = new Promise((resolve, reject) => {
+        wx.openBluetoothAdapter({
+          success: resolve,
+          fail: err => reject(this._bluetoothError(err))
+        })
+      }).finally(() => { this._opening = null })
+    }
+    await this._opening
+    if (generation !== this._connectionGeneration || eventClient !== this) throw new Error('蓝牙操作已取消')
     this.opened = true
     return { ok: true }
   }
@@ -186,7 +198,8 @@ class BleClient {
     let changed = false
     for (const d of list) {
       if (!d || !d.deviceId) continue
-      if (live) scan.seen.add(d.deviceId)
+      const seen = live || (scan.cachedIds && !scan.cachedIds.has(d.deviceId))
+      if (seen) scan.seen.add(d.deviceId)
       const previous = scan.devices.get(d.deviceId)
       const localName = String(d.localName || '').trim()
       const systemName = String(d.name || '').trim()
@@ -196,7 +209,7 @@ class BleClient {
       // 型号明确的广播名优先，其次是系统名，最后才是通用名称。
       const nameRank = productName ? (productName === localName ? 3 : 2) : Number(Boolean(reportedName))
       const keepName = previous && previous.knownName &&
-        (previous.nameRank > nameRank || (previous.live && !live))
+        (previous.nameRank > nameRank || (previous.live && !seen))
       const knownName = keepName ? previous.knownName : reportedName
       const services = d.advertisServiceUUIDs || []
       if (!knownName && !previous && !services.some(u => sameUuid(u, BLE.SERVICE_UUID))) continue
@@ -209,7 +222,7 @@ class BleClient {
         nameRank: keepName ? previous.nameRank : nameRank,
         product: product ? product.id : '',
         model: product ? product.model : '',
-        RSSI: (previous && previous.live && !live) || !Number.isFinite(d.RSSI)
+        RSSI: (previous && previous.live && !seen) || !Number.isFinite(d.RSSI)
           ? (previous ? previous.RSSI : -100) : d.RSSI,
         live: scan.seen.has(d.deviceId)
       }
@@ -222,8 +235,27 @@ class BleClient {
   }
 
   _readScanSnapshot(scan) {
-    if (scan.cancelled || scan.error || typeof wx.getBluetoothDevices !== 'function') return
-    wx.getBluetoothDevices({ success: res => this._mergeScanDevices(scan, res && res.devices, false) })
+    if (scan.cancelled || scan.error || scan.snapshotPending || typeof wx.getBluetoothDevices !== 'function') return
+    scan.snapshotPending = true
+    wx.getBluetoothDevices({
+      success: res => {
+        scan.snapshotPending = false
+        this._mergeScanDevices(scan, res && res.devices, false)
+      },
+      fail: () => { scan.snapshotPending = false }
+    })
+  }
+
+  async _readScanBaseline(scan) {
+    if (typeof wx.getBluetoothDevices !== 'function') return
+    try {
+      const cached = await withTimeout(new Promise((resolve, reject) => {
+        wx.getBluetoothDevices({ success: resolve, fail: reject })
+      }), 500)
+      if (Array.isArray(cached?.devices)) {
+        scan.cachedIds = new Set(cached.devices.filter(d => d && d.deviceId).map(d => d.deviceId))
+      }
+    } catch (e) {}
   }
 
   scan(timeout, onFound) {
@@ -245,6 +277,11 @@ class BleClient {
     }))
   }
 
+  _stopDiscovery() {
+    if (typeof wx.stopBluetoothDevicesDiscovery !== 'function') return Promise.resolve()
+    return new Promise(resolve => wx.stopBluetoothDevicesDiscovery({ complete: resolve })).catch(() => {})
+  }
+
   async _readAdapterState() {
     if (typeof wx.getBluetoothAdapterState !== 'function') return null
     return new Promise(resolve => wx.getBluetoothAdapterState({
@@ -254,7 +291,7 @@ class BleClient {
   }
 
   async _runScan(scan, finished, timeout) {
-    let deadline, snapshotTimer, startRequested
+    let deadline, snapshotTimer
     try {
       try {
         await this.open()
@@ -270,9 +307,15 @@ class BleClient {
       if (scan.cancelled) return []
       if (scan.error) throw scan.error
       scan.adapterMs = Date.now() - scan.startedAt
-      startRequested = true
+      const platform = this._platform()
+      // An iOS scan can add a device to the adapter list before an event is
+      // delivered. Only entries absent before this scan can prove discovery.
+      if (platform === 'ios') await this._readScanBaseline(scan)
+      if (scan.cancelled) return []
+      if (scan.error) throw scan.error
+      scan.startRequested = true
       scan.receiving = true
-      const power = this._platform() === 'android' ? { powerLevel: 'high' } : {}
+      const power = platform === 'android' ? { powerLevel: 'high' } : {}
       try {
         await this._startDiscovery(power)
       } catch (err) {
@@ -302,7 +345,7 @@ class BleClient {
       if (scan.cancelled) return this._scanSnapshot(scan)
       scan.discoveryMs = Date.now() - scan.startedAt
       this._readScanSnapshot(scan)
-      snapshotTimer = setTimeout(() => this._readScanSnapshot(scan), 1000)
+      snapshotTimer = setInterval(() => this._readScanSnapshot(scan), 1000)
       deadline = setTimeout(scan.finish, timeout)
       await finished
       if (scan.error) throw scan.error
@@ -312,11 +355,9 @@ class BleClient {
       throw err
     } finally {
       scan.cancelled = true
-      clearTimeout(snapshotTimer)
+      clearInterval(snapshotTimer)
       clearTimeout(deadline)
-      if (startRequested && typeof wx.stopBluetoothDevicesDiscovery === 'function') {
-        try { await new Promise(resolve => wx.stopBluetoothDevicesDiscovery({ complete: resolve })) } catch (e) {}
-      }
+      if (scan.startRequested && !scan.adapterClosing) await this._stopDiscovery()
       this._scan = null
       console.info('[WZH BLE] scan', {
         adapterMs: scan.adapterMs,
@@ -355,23 +396,30 @@ class BleClient {
   }
 
   async _connect(deviceId, meta, quickTimeout, startedAt, timings) {
-    const wait = operation => quickTimeout ? withTimeout(operation, quickTimeout - (Date.now() - startedAt)) : operation
+    const previousGeneration = this._connectionGeneration
     await this.stopScan()
+    if (previousGeneration !== this._connectionGeneration) throw new Error('蓝牙连接已取消')
     if (this.connected) await this.close()
+    const generation = ++this._connectionGeneration
+    const wait = async operation => {
+      const result = await (quickTimeout ? withTimeout(operation, quickTimeout - (Date.now() - startedAt)) : operation)
+      if (generation !== this._connectionGeneration) throw new Error('蓝牙连接已取消')
+      return result
+    }
     await wait(this.open())
     const unidentified = meta && !meta.product
     this.deviceId = deviceId
     this._mtu = 20
     this._writeQueue = Promise.resolve()
-    ++this._connectionGeneration
-    await new Promise((resolve, reject) => {
+    this._txNeedsDelimiter = false
+    await wait(new Promise((resolve, reject) => {
       wx.createBLEConnection({
         deviceId,
         timeout: quickTimeout ? Math.max(1, quickTimeout - (Date.now() - startedAt)) : BLE.CONNECT_TIMEOUT,
         success: resolve,
         fail: err => reject(Object.assign(new Error(this._bleError(err)), { code: err.errCode }))
       })
-    })
+    }))
     this.connected = true
     timings.linkMs = Date.now() - startedAt
     await this._discover(unidentified, wait)
@@ -393,6 +441,7 @@ class BleClient {
         if (negotiated > 0) this._mtu = Math.max(20, Math.min(BLE.MTU, negotiated - 3))
       }
     } catch (e) {}
+    if (generation !== this._connectionGeneration) throw new Error('蓝牙连接已取消')
     const hello = await wait(this.request('hello', {
       app: 'wzh-mini',
       ver: '1.0.0',
@@ -498,23 +547,29 @@ class BleClient {
     const chunk = Math.max(20, this._mtu)
     const generation = this._connectionGeneration
     const { deviceId, serviceId, rxId } = this
-    const run = async () => {
-      for (let offset = 0; offset < bytes.length; offset += chunk) {
-        if (!this.connected || generation !== this._connectionGeneration || !this._pending[obj.id]) {
-          throw new Error('蓝牙请求已结束，请重试')
-        }
-        const slice = bytes.slice(offset, offset + chunk)
-        await new Promise((resolve, reject) => {
-          wx.writeBLECharacteristicValue({
-            deviceId,
-            serviceId,
-            characteristicId: rxId,
-            value: slice.buffer,
-            success: resolve,
-            fail: err => reject(Object.assign(new Error(this._bleError(err)), { code: err.errCode }))
-          })
+    const current = () => this.connected && generation === this._connectionGeneration
+    const write = value => {
+      if (!current() || !this._pending[obj.id]) throw new Error('蓝牙请求已结束，请重试')
+      this._txNeedsDelimiter = true
+      return new Promise((resolve, reject) => {
+        wx.writeBLECharacteristicValue({
+          deviceId,
+          serviceId,
+          characteristicId: rxId,
+          value,
+          success: resolve,
+          fail: err => reject(Object.assign(new Error(this._bleError(err)), { code: err.errCode }))
         })
+      })
+    }
+    const run = async () => {
+      // A NUL followed by a newline discards any unfinished JSON, even when
+      // the previous write stopped just before the newline of a valid request.
+      if (this._txNeedsDelimiter) await write(new Uint8Array([0, 10]).buffer)
+      for (let offset = 0; offset < bytes.length; offset += chunk) {
+        await write(bytes.slice(offset, offset + chunk).buffer)
       }
+      if (current()) this._txNeedsDelimiter = false
     }
     this._writeQueue = this._writeQueue.then(run, run)
     return this._writeQueue
@@ -567,26 +622,50 @@ class BleClient {
     })
   }
 
-  async close() {
-    await this.stopScan()
-    if (eventClient === this) eventClient = null
-    this.opened = false
-    if (!this.deviceId) return
+  close() {
+    if (this._closing) return this._closing
+    const ownsAdapter = eventClient === this
     const deviceId = this.deviceId
+    const opening = this._opening
+    if (ownsAdapter) eventClient = null
+    this.opened = false
     this.connected = false
     ++this._connectionGeneration
     this._rxBytes = []
+    this._txNeedsDelimiter = false
     this._rejectPending(new Error('设备连接已关闭'))
     this.deviceId = ''
     this.serviceId = ''
     this.rxId = ''
     this.txId = ''
-    try {
-      await new Promise(resolve => {
-        wx.closeBLEConnection({ deviceId, complete: resolve })
-      })
-    } catch (e) {}
-    this.emit('disconnected', { deviceId })
+    const closeLink = () => deviceId ? new Promise(resolve => {
+      if (typeof wx.closeBLEConnection !== 'function') return resolve()
+      wx.closeBLEConnection({ deviceId, complete: resolve })
+    }).catch(() => {}) : Promise.resolve()
+    const releaseAdapter = ownsAdapter && typeof wx.closeBluetoothAdapter === 'function'
+    const scan = this._scan
+    if (releaseAdapter && scan) scan.adapterClosing = true
+    const stopped = this.stopScan()
+    const closeAdapter = () => new Promise((resolve, reject) => {
+      wx.closeBluetoothAdapter({ success: resolve, fail: reject })
+    }).catch(async () => {
+      await closeLink()
+      await stopped
+      if (scan?.startRequested) await this._stopDiscovery()
+    })
+    // Closing the adapter releases the GATT link and discovery cache together.
+    // Initiate the native call before awaiting callbacks when WeChat is hiding.
+    const released = releaseAdapter
+      ? (opening ? opening.then(closeAdapter, closeAdapter) : closeAdapter())
+      : closeLink()
+    this._closing = Promise.all([stopped, released]).then(() => {
+      if (deviceId) this.emit('disconnected', { deviceId })
+    }).finally(() => {
+      if (adapterClosing === this._closing) adapterClosing = null
+      this._closing = null
+    })
+    if (ownsAdapter) adapterClosing = this._closing
+    return this._closing
   }
 }
 

@@ -14,6 +14,7 @@
 #include <freertos/task.h>
 #include <material_symbols.h>
 #include <nvs.h>
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -111,6 +112,8 @@ const char* NetworkBoard::ConnectCellularNetwork() {
 bool NetworkBoard::BeginWifiNetworkTrial() {
     if (!BeginTransportTrial())
         return false;
+    if (HasSavedCellularNetwork())
+        wifi_trial_previous_networks_ = SsidManager::GetInstance().GetSsidList();
     if (UsesCellularNetwork())
         cellular_->SetPaused(true);
     return true;
@@ -118,12 +121,21 @@ bool NetworkBoard::BeginWifiNetworkTrial() {
 
 bool NetworkBoard::FinishWifiNetworkTrial(bool connected) {
     const bool saved = connected && (!HasSavedCellularNetwork() || SaveCellularPreference(false));
-    if (UsesCellularNetwork()) {
-        if (!saved) {
-            WifiManager::GetInstance().StopStation();
-            cellular_->SetPaused(false);
-        }
-    }
+    const bool restore_wifi = connected && !saved;
+    const bool resume_cellular = UsesCellularNetwork() && !saved;
+    auto& wifi = WifiManager::GetInstance();
+    if (restore_wifi || resume_cellular)
+        wifi.StopStation();
+    if (restore_wifi &&
+        !SsidManager::GetInstance().RestoreListChecked(wifi_trial_previous_networks_))
+        ESP_LOGE(TAG, "Cannot restore Wi-Fi credentials after the network preference save failed");
+    for (auto& entry : wifi_trial_previous_networks_)
+        std::fill(entry.password.begin(), entry.password.end(), '\0');
+    wifi_trial_previous_networks_.clear();
+    if (resume_cellular)
+        cellular_->SetPaused(false);
+    else if (restore_wifi)
+        wifi.StartStation();
     CompleteTransportTrial(saved ? NetworkChoice::kWifi : network_.load());
     return !connected || saved;
 }

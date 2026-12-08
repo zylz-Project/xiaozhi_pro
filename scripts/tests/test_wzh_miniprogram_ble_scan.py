@@ -10,6 +10,44 @@ class MiniProgramBleScanTest(unittest.TestCase):
     def run_js(self, script):
         subprocess.run(['node', '-e', script], cwd=ROOT, check=True, timeout=10)
 
+    def test_incomplete_write_is_discarded_before_the_next_request(self):
+        self.run_js(r'''
+const assert = require('node:assert/strict')
+const BleClient = require('./wzh-miniprogram/services/ble')
+const client = new BleClient()
+Object.assign(client, { connected: true, deviceId: 'one', serviceId: 'service', rxId: 'rx' })
+const stale = {payload: 'x'.repeat(40)}
+client._mtu = JSON.stringify({id:1, op:'write_old', data:stale}).length
+let wire = '', writes = 0, failMarker = true
+const executed = []
+global.wx = {writeBLECharacteristicValue({value, success, fail}) {
+  const slice = Buffer.from(value).toString()
+  ++writes
+  if (writes === 2 || (failMarker && slice === '\0\n')) return fail({errCode:10008})
+  wire += slice
+  if (wire.endsWith('\n')) {
+    if (!wire.includes('\0')) {
+      const frame = JSON.parse(wire)
+      executed.push(frame.op)
+      client._onData(Buffer.from(JSON.stringify({id:frame.id, ok:true, data:{pong:true}}) + '\n'))
+    }
+    wire = ''
+  }
+  success()
+}}
+;(async () => {
+  await assert.rejects(client.request('write_old', stale))
+  assert.equal(wire, JSON.stringify({id:1, op:'write_old', data:stale}))
+  await assert.rejects(client.request('skipped'))
+  assert.equal(writes, 3)
+  failMarker = false
+  assert.deepEqual(await client.request('ping'), {pong:true})
+  assert.deepEqual(executed, ['ping'])
+  assert.deepEqual(await client.request('ping'), {pong:true})
+  assert.equal(writes, 6)
+})().catch(error => { console.error(error); process.exitCode = 1 })
+''')
+
     def test_pending_write_fragments_do_not_cross_a_reconnection(self):
         self.run_js(r'''
 const assert = require('node:assert/strict')
@@ -67,6 +105,90 @@ setImmediate(() => {
   assert.equal(page.data.lastName, 'RedPanda-0001')
   page.onUnload()
 })
+''')
+
+    def test_closing_adapter_fences_late_connection_and_next_client_scan(self):
+        self.run_js(r'''
+const assert = require('node:assert/strict')
+const BleClient = require('./wzh-miniprogram/services/ble')
+const turn = () => new Promise(resolve => setImmediate(resolve))
+let opens = 0, starts = 0, stops = 0, finishConnection, finishClose, onFound, onAdapterState
+global.wx = {
+  openBluetoothAdapter: ({success}) => { ++opens; success() },
+  closeBluetoothAdapter: ({success, fail}) => {
+    finishClose = (ok = true) => ok ? success() : fail({errCode: 10008})
+  },
+  createBLEConnection: ({success}) => { finishConnection = success },
+  onBluetoothDeviceFound: fn => { onFound = fn },
+  onBluetoothAdapterStateChange: fn => { onAdapterState = fn },
+  getBluetoothAdapterState: ({success}) => success({available: true, discovering: true}),
+  startBluetoothDevicesDiscovery: ({success}) => { ++starts; success() },
+  stopBluetoothDevicesDiscovery: ({complete}) => { ++stops; complete() }
+}
+;(async () => {
+  const oldClient = new BleClient()
+  const old = assert.rejects(oldClient.connect('old', {product: 'redpanda'}), /已取消/)
+  await turn()
+  assert(finishConnection)
+  const closed = oldClient.close()
+  assert(finishClose, 'start closing before the mini program suspends')
+  assert.strictEqual(oldClient.close(), closed)
+
+  const nextClient = new BleClient()
+  const scan = nextClient.scan(5000)
+  await turn()
+  assert.equal(opens, 1)
+  assert.equal(starts, 0)
+  finishClose()
+  await closed
+  await turn()
+  assert.equal(opens, 2)
+  assert.equal(starts, 1)
+  await onAdapterState({available: false}) // Late notification from closing the previous adapter.
+  finishConnection()
+  await old
+  assert.equal(oldClient.connected, false)
+  onFound({devices: [{deviceId: 'toy', localName: 'RedPanda-0001', RSSI: -40}]})
+  await nextClient.stopScan()
+  assert.equal((await scan)[0].deviceId, 'toy')
+  assert.equal(stops, 1)
+
+  const cancelledScan = nextClient.scan(5000)
+  await turn()
+  const fallback = nextClient.close()
+  finishClose(false)
+  await fallback
+  assert.deepEqual(await cancelledScan, [])
+  assert.equal(stops, 2)
+})().catch(error => { console.error(error); process.exitCode = 1 })
+''')
+
+    def test_ios_snapshot_only_admits_devices_added_during_scan(self):
+        self.run_js(r'''
+const assert = require('node:assert/strict')
+const BleClient = require('./wzh-miniprogram/services/ble')
+const { BLE } = require('./wzh-miniprogram/services/config')
+const cached = {deviceId: 'cached', localName: 'RedPanda-0001', RSSI: -35}
+const live = {deviceId: 'new', name: 'WZH2-r-012345671234', advertisServiceUUIDs: [BLE.SERVICE_UUID]}
+const factory = {deviceId: 'factory', localName: 'WZH2-d-012345674567'}
+const turn = () => new Promise(resolve => setImmediate(resolve))
+let scanning = false
+global.wx = {
+  getDeviceInfo: () => ({platform: 'ios'}),
+  openBluetoothAdapter: ({success}) => success(),
+  getBluetoothDevices: ({success}) => success({devices: scanning ? [cached, live, factory] : [cached]}),
+  startBluetoothDevicesDiscovery: ({success}) => { scanning = true; success() },
+  stopBluetoothDevicesDiscovery: ({complete}) => { scanning = false; complete() }
+}
+;(async () => {
+  const client = new BleClient()
+  const scan = client.scan(5000)
+  await turn()
+  await client.stopScan()
+  const devices = await scan
+  assert.deepEqual(devices.map(d => [d.deviceId, d.live]), [['new', true], ['cached', false]])
+  assert.equal(devices[0].product, '')
+})().catch(error => { console.error(error); process.exitCode = 1 })
 ''')
 
     def test_live_reports_supplement_cached_names_without_duplicates(self):

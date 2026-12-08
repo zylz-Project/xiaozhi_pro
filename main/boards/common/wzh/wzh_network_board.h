@@ -5,7 +5,9 @@
 #if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
 #include <atomic>
 #include <memory>
+#include <vector>
 class DinosaurCellular;
+struct SsidItem;
 #endif
 
 namespace wzh {
@@ -52,6 +54,7 @@ private:
     std::atomic<bool> transport_trial_{false};
     std::atomic<bool> cellular_saved_{false};
     std::unique_ptr<DinosaurCellular> cellular_;
+    std::vector<SsidItem> wifi_trial_previous_networks_;
     NetworkEventCallback cloud_network_callback_;
     bool cellular_connected_reported_ = false;   // Application task only.
     int64_t cellular_recovery_deadline_us_ = 0;  // Application task only.

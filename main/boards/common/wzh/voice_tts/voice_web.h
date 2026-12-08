@@ -21,6 +21,7 @@ public:
     uint32_t Upload(uint8_t* data, size_t length);
     bool Cancel();
     bool Busy() const { return busy_.load(); }
+    const char* OperationStatus(uint32_t request);
     void AddStatus(cJSON* out, bool include_catalog = true);
 
 private:

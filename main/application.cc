@@ -248,7 +248,7 @@ void Application::Run() {
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
         MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_TOGGLE_CONVERSATION |
-        MAIN_EVENT_VOICE_INTERRUPTION;
+        MAIN_EVENT_VOICE_INTERRUPTION | MAIN_EVENT_START_CONVERSATION;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -301,6 +301,9 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_TOGGLE_CONVERSATION) {
             HandleToggleConversationEvent();
+        }
+        if (bits & MAIN_EVENT_START_CONVERSATION) {
+            HandleToggleConversationEvent(false);
         }
 
         if (bits & MAIN_EVENT_TOGGLE_CHAT) {
@@ -1763,6 +1766,14 @@ void Application::ToggleConversation() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CONVERSATION);
 }
 
+void Application::StartConversation() {
+    const auto generation = interaction_generation_.load();
+    Schedule([this, generation]() {
+        if (generation == interaction_generation_.load())
+            HandleToggleConversationEvent(false);
+    });
+}
+
 void Application::RequestConversationServiceRetry() {
     Schedule([this]() {
         auto& board = Board::GetInstance();
@@ -1806,16 +1817,17 @@ bool Application::HandleConversationUnavailable() {
 #endif
 }
 
-void Application::HandleToggleConversationEvent() {
+void Application::HandleToggleConversationEvent(bool toggle) {
 #if CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC
+    const auto event = toggle ? MAIN_EVENT_TOGGLE_CONVERSATION : MAIN_EVENT_START_CONVERSATION;
     if (cellular_prewarming_.load() && GetDeviceState() == kDeviceStateIdle) {
-        QueueCellularInteraction(MAIN_EVENT_TOGGLE_CONVERSATION);
+        QueueCellularInteraction(event);
         Board::GetInstance().GetDisplay()->ShowNotification("正在连接，请稍候");
         return;
     }
     if (barge_in_reconnecting_.load() && GetDeviceState() == kDeviceStateIdle &&
         Board::GetInstance().UsesCellularNetwork()) {
-        QueueCellularInteraction(MAIN_EVENT_TOGGLE_CONVERSATION);
+        QueueCellularInteraction(event);
         Board::GetInstance().GetDisplay()->ShowNotification("正在恢复连接，请稍候");
         return;
     }
@@ -1830,7 +1842,8 @@ void Application::HandleToggleConversationEvent() {
     const auto state = GetDeviceState();
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
-        StopInteraction(true);
+        if (toggle)
+            StopInteraction(true);
         return;
     }
     if (Board::GetInstance().IsOnboardingBlockingConversation())

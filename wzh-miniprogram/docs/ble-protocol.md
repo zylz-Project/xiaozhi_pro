@@ -14,15 +14,17 @@
 
 - 广播名：`<AP 前缀>-<MAC 后四位>`，例如 `CrawlPanda-1A2B`、`Dino-6C3F`、
   `RedPanda-9D2E`。前缀由各板 `PANDA_AP_PREFIX` 决定。
-- 现有固件的广播包通过名称标识设备。小程序检查 `localName` 和 `name` 的产品前缀，合并实时回调与扫描快照。仅从快照得到的设备标为“最近发现”，本轮实时看到上次连接的设备后才允许自动重连。
+- 固件在主广播包保留设备名称，在小程序广播的扫描响应中附带 NUS UUID。软件合并实时回调和扫描快照。iOS 扫描开始后新增的快照记录也可作为发现结果。扫描前的缓存只提供名称补全与最近发现提示。
 - 已广播 NUS UUID 且缺少产品名的设备会显示为待识别。连接时通过 NUS 获取 `hello` 设备信息。
-- 最近成功连接且由 `hello.device.identity` 验证的设备，返回时优先复用现有连接。重新连接只短试一次，失败即恢复发现流程。
+- 最近成功连接的设备在列表中标记。用户点选本轮发现的设备后才发起连接。
 - `hello.device.guide_epoch` 随恢复出厂变化。`status.guide_done` 表示设备已保存小程序全局引导的完成或跳过状态。首次完成或跳过时发送 `guide_complete`，参数为 `{"epoch": <guide_epoch>}`。操作可重复，过期周期会被拒绝。手动重看不写状态。
 - `status.wifi.configured` 表示设备保存过网络，用于区分首次配网与暂时离线。`status.wifi.provisioning` 表示配网试连仍在进行。
 - 连接参数：`wx.createBLEConnection` 超时 10s；连接后依次发现服务、开 notify、
   协商 MTU、发送 `hello`。
 - 设备同一时间只接受一个 BLE 连接（`CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1`）。
-- 断开后小程序回到连接页；设备保留 Wi-Fi、音量、音色等状态并重新广播。
+- 退出小程序或切换玩具时释放蓝牙模块，回到前台后从连接页重新扫描。微信文件选择期间沿用当前连接。
+- 设备断开后优先恢复小程序广播，启动临时失败时每 500 ms 重试。设备保留 Wi-Fi、音量、音色等设置。
+- 配网、设备录音和恢复出厂的通知只发送给发起操作时的连接。断开会清理尚未提交的音色上传，已受理的设备后台操作会继续。
 
 ## 2. GATT 定义
 
@@ -84,6 +86,7 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 - 设备单帧上限 4096 字节（不含换行），超过上限时丢弃到下一换行并返回 `1001`。
   每次 GATT 写入整段入队或整段拒绝；断开连接后不拼接上一连接的残片。
 - 设备 notify 按 `min(mtu - 3, 244)` 分片，片间约 8ms。
+- 任一分片发送失败后，同一连接的发送端会在下一帧前发送 `00 0A`。接收端丢弃含 NUL 的未完成行，从后续 JSON 边界继续。已提交的操作仍按原编号确认结果。
 - 小程序写队列串行发送；设备按到达顺序处理。
 
 ### 超时与重试
@@ -136,7 +139,7 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 
 `status` 出现在 `hello.data.status` 与 `get_status` 响应中。设备不单独推送
 `status` 事件；需要最新状态时由小程序主动拉取。电量暂未取得可信读数时
-`battery` 为 `null`，小程序显示 `—`，不显示为 `0%`。
+`battery` 为 `null`，温度读数不可用时 `temp` 为 `null`。没有有效 Wi-Fi RSSI 时不亮信号格。
 
 ```json
 {
@@ -208,7 +211,7 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 | `hello` | `app,ver,proto,platform` | `{device,status,auth}` | 握手 |
 | `ping` | `{}` | `{pong:true,uptime:<秒>}` | 保活 |
 | `get_status` | `{}` | `status` 对象 | 拉取全量状态 |
-| `chat_start` | `{}` | `{state}` | 仅 `idle` 可进入对话；否则 `1010` |
+| `chat_start` | `{}` | `{state}` | 待机时请求打开对话。已在连接、聆听或说话时保持该会话 |
 | `chat_stop` | `{}` | `{state}` | 调用 `StopInteraction(true)` |
 
 ### 6.2 音量与音色
@@ -225,8 +228,9 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 | `voice_record_status` | `{}` | `{status,request,reason?}` | 查询当前或上次设备录音状态；可在进度通知丢失后恢复 |
 | `voice_record_cancel` | `{request}` | `{}` | 仅准备或录音阶段；响应表示已受理，轮询看到 `cancelled` 才确认取消。 |
 | `voice_list` | `{}` | `{voices,currentVoiceId,currentVoice,previousVoiceId}` | 上一音色为空时 `previousVoiceId` 返回空串 |
-| `voice_rename` | `{id,name}` | `{id,name}` | 名称规则见下 |
-| `voice_delete` | `{id}` | `{id}` | 删除本机的非当前复刻音色 |
+| `voice_rename` | `{id,name,statusPoll?}` | `{accepted:true,request}` 或 `{id,name}` | 新客户端设置 `statusPoll:true` 后后台改名 |
+| `voice_delete` | `{id,statusPoll?}` | `{accepted:true,request}` 或 `{id}` | 删除本设备的复刻音色 |
+| `voice_operation_status` | `{request}` | `{request,status}` | 查询上传、改名或删除的指定结果。过期返回 `1008` |
 
 `voices` 元素：
 
@@ -235,8 +239,8 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 ```
 
 - `name` 为 1–48 字节，不能为空；重名允许，用 `id` 区分。
-- `voice_delete` 删除本设备归属的云端音色，并清理对应的本地名称及历史引用。
-- 删除当前音色前先切换到其他音色。试听只有同一 `request` 的 `complete` 才确认播放完毕。旧固件不返回试听编号时，客户端保留原来的反馈。
+- `voice_delete` 删除本设备归属的云端音色，并清理对应的本地名称及历史引用。删除当前音色前先持久化默认音色。失败后查到原音色仍存在时恢复原选择和上一音色，结果无法确认时继续使用已保存的默认音色。
+- 试听只有同一 `request` 的 `complete` 才确认播放完毕。旧固件不返回试听编号时，客户端保留原来的反馈。
 - `voice_record` 事件：
 
 ```json
@@ -265,9 +269,9 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 | op | 请求 data | 成功 data | 说明 |
 | --- | --- | --- | --- |
 | `wifi_scan` | `{}` | `{networks:[...]}` | 阻塞扫描；失败 `1005` |
-| `wifi_status` | `{}` | `{connected,ssid,ip,rssi,band,signal,bars}` | 当前网络 |
-| `wifi_connect` | `{ssid,password}` | `{accepted:true,ssid}` | 先 accepted，再推 `wifi_state` |
-| `cellular_connect` | `{}` | `{accepted:true,transport:"cellular"}` | 仅已检测到模块时可用。完成后推送 `wifi_state`，`transport` 为 `cellular` |
+| `wifi_status` | `{}` | `{connected,ssid,ip,rssi,band,signal,bars,result?}` | 当前网络及本次 BLE 连接中最近一次已完成的配网结果 |
+| `wifi_connect` | `{ssid,password}` | `{accepted:true,ssid,request}` | 先返回受理结果，再推送 `wifi_state` |
+| `cellular_connect` | `{}` | `{accepted:true,transport:"cellular",request}` | 仅已检测到模块时可用。完成事件中的 `transport` 为 `cellular` |
 
 `wifi_scan` 返回示例：
 
@@ -289,16 +293,16 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 - Wi-Fi 和 4G 共用一个配网任务入口，4G 无需密码。两种方式的 `wifi_state` 以 `transport` 区分，旧固件缺省按 `wifi` 处理。
 - 已选 4G 掉线时，设备先尝试恢复连接。有已保存的 Wi-Fi 时，超出恢复窗口后切回 Wi-Fi。详情页下次查询状态时显示实际使用的网络。
 - 只有 4G 注册并确认 PDP 后才保存选择；下次开机按该选择连接。切回 Wi-Fi 以取得 IP 并保存为准。恢复出厂清除 Wi-Fi 凭据和 4G 选择。
-- 连接过程事件：
+- 完成事件中的 `request` 对应受理结果的请求编号。收到对应 `wifi_state` 或查到对应的 `wifi_status.result` 才确认这次试连。
+  旧固件继续使用没有请求编号的 `wifi_state`。当前在线状态仅用于显示实际网络。
 
 ```json
-{"event":"wifi_state","data":{"state":"connecting","ssid":"Home"}}
-{"event":"wifi_state","data":{"state":"connected","ssid":"Home"}}
-{"event":"wifi_state","data":{"state":"failed","ssid":"Home","message":"连接超时，请检查密码或信号"}}
+{"event":"wifi_state","data":{"request":16,"state":"connected","transport":"wifi","ssid":"Home"}}
+{"event":"wifi_state","data":{"request":17,"state":"failed","transport":"wifi","ssid":"Home","message":"未能连接到路由器，请确认网络可用并重试"}}
 ```
 
 - 固件先在 RAM 中试连候选网络，最多等待 20 秒。确认已取得 IP 且 SSID 匹配后写入保存列表，再报告 `connected`。
-- 失败时保留原 Wi-Fi 配置并恢复原列表联网。小程序显示错误，不自动重发换网请求。
+- 失败时恢复已有 Wi-Fi 列表与原来的联网方式。若切回 Wi-Fi 时写入网络偏好失败，固件用试连前的凭据列表回滚。小程序显示错误，不自动重发换网请求。
 
 ### 6.4 复刻音色
 
@@ -313,15 +317,14 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 | --- | --- | --- | --- |
 | `voice_upload_begin` | `{name,bytes}` | `{bytes,chunkLimit}` | `bytes` 为 PCM 字节数，160000–640000 且偶数 |
 | `voice_upload_chunk` | `{data:<base64>}` | `{received,total}` | 单块解码 ≤2048 字节 |
-| `voice_upload_end` | `{}` | `{accepted:true,request:N}` | 异步创建，随后轮询 `get_status` |
+| `voice_upload_end` | `{}` | `{accepted:true,request:N}` | 异步创建，随后查询 `voice_operation_status` |
 | `voice_upload_cancel` | `{}` | `{cancelled:true}` | 释放缓冲 |
 | `voice_create` | 任意 | 失败 `1003` | 保留旧 op，固定提示改用 upload_* |
 
 - `bytes` 对应 5–20 秒 16kHz 单声道 PCM16（16000×2×秒）。
 - `voice_upload_begin` 会分配约 `1+name+bytes` 的缓冲；失败返回 `1000`。
-- `voice_upload_end` 返回 accepted 后，设备后台生成音色；小程序轮询
-  `get_status` 的 `voice_management_busy` 与 `voice_management_status`。
-- 生成成功/失败不会主动推事件；小程序最多轮询约 80s。
+- 小程序使用受理返回的编号查询终态。旧固件缺少查询入口时，以 `get_status` 中同编号的结果为准。
+- 上传 WAV 可截取开头的 5–20 秒，转换出的片段才分片发送。
 
 设备录音事件：
 
@@ -341,7 +344,8 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 
 | op | 请求 data | 成功 data | 说明 |
 | --- | --- | --- | --- |
-| `reset_factory` | `{}` | `{accepted:true}` | 先 accepted，再推 `reset` 事件 |
+| `reset_factory` | `{statusPoll?}` | `{accepted:true,request,statusPoll}` | 设置 `statusPoll:true` 后由小程序主动查进度。旧客户端使用 `reset` 事件 |
+| `reset_status` | `{}` | `{request,phase,current,total,error?}` | 查询正在运行或最近一次恢复出厂的进度 |
 
 事件：
 
@@ -359,10 +363,10 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 1. `checking` 阶段先检查设备状态与本地音色记录。无云音色清理任务时可离线完成。
 2. `deleting_cloud` 阶段清理本机云端复刻音色，`current/total` 报告进度。
 3. `clearing_local` 和 `clearing_onboarding` 阶段清理本机音色记录与引导进度。
-4. `clearing_wifi` 阶段最后清除 Wi-Fi，然后报告 `rebooting` 并重启。
+4. `clearing_wifi` 阶段最后清除 Wi-Fi 和 4G 偏好，然后报告 `rebooting` 并重启。
 
 云音色清理失败时保留 Wi-Fi 并报告 `failed`。已成功删除的云端条目不会恢复。
-小程序在收到 `rebooting` 后报告成功。若蓝牙先断开，界面报告结果未确认。
+小程序在收到本次 `rebooting` 状态后报告成功。阶段或进度更新时重新计算等待时间。若蓝牙先断开，界面报告结果未确认。
 
 ## 7. 云能力（未接线）
 
@@ -393,8 +397,8 @@ UTF-8 JSON + `\n` 行分隔。**一个 JSON 对象一行，不允许跨行。**
 ## 9. 固件实现要点
 
 1. GATT 按第 2 节暴露；RX 支持 write/write-no-response；TX notify。
-2. 按 `\n` 拼帧，处理跨 write 半帧；单帧上限 32768；非法 JSON 回 `1001`。
-3. Wi-Fi 扫描/连接、录音、上传、恢复出厂等耗时操作先 accepted，再用事件报告。
+2. 按 `\n` 拼帧，处理跨 write 半帧。请求单帧上限 4096 字节，非法 JSON 回 `1001`。
+3. 配网、录音、音色操作和恢复出厂可先返回受理结果，再通过编号查询结果。
 4. 音色固定 6 个 + 复刻最多 10 个；`id` 持久化；删除当前音色回退内置第一个。
 5. 恢复出厂严格按 6.5 顺序；失败保留 Wi-Fi。
 6. BLE 不做账号登录；广播名/状态里不放 Wi-Fi 密码、token、云端 Key。

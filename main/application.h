@@ -38,6 +38,7 @@
 #define MAIN_EVENT_PLAYBACK_DRAINED (1 << 13)
 #define MAIN_EVENT_TOGGLE_CONVERSATION (1 << 14)
 #define MAIN_EVENT_VOICE_INTERRUPTION (1 << 15)
+#define MAIN_EVENT_START_CONVERSATION (1 << 16)
 
 enum AecMode {
     kAecOff,
@@ -123,6 +124,7 @@ public:
     // Complete session toggle: also exits while connecting or speaking.
     // Unlike ToggleChatState(), it never starts provisioning audio tests.
     void ToggleConversation();
+    void StartConversation();
 
     /**
      * Toggle chat state (event-based, thread-safe)
@@ -314,7 +316,7 @@ private:
     // Event handlers
     void HandleStateChangedEvent();
     void HandleToggleChatEvent();
-    void HandleToggleConversationEvent();
+    void HandleToggleConversationEvent(bool toggle = true);
     bool HandleConversationUnavailable();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();

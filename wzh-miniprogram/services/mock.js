@@ -47,6 +47,8 @@ class MockClient {
     this.device = null
     this.status = null
     this.wifiBusy = false
+    this.wifiRequest = 0
+    this.wifiResult = null
     this.upload = null
     this.voiceBusy = false
     this.voiceStatus = 'ok'
@@ -296,12 +298,13 @@ class MockClient {
           ]
         }
       case 'wifi_status':
-        return { connected: this.status.online && this.status.transport === 'wifi', ssid: this.status.ssid, ip: '192.168.1.23', rssi: this.status.rssi, band: this.status.band, signal: this.status.signal, bars: 4 }
-      case 'cellular_connect':
+        return { connected: this.status.online && this.status.transport === 'wifi', ssid: this.status.ssid, ip: '192.168.1.23', rssi: this.status.rssi, band: this.status.band, signal: this.status.signal, bars: 4, result: this.wifiResult }
+      case 'cellular_connect': {
         if (!this.status.cellular_available) {
           throw Object.assign(new Error('设备未检测到 4G 模块'), { code: 1005 })
         }
         this.wifiBusy = true
+        const request = ++this.wifiRequest
         this.status.wifi.provisioning = true
         setTimeout(() => {
           this.wifiBusy = false
@@ -309,10 +312,12 @@ class MockClient {
           this.status.transport = 'cellular'
           this.status.online = this.status.network_configured = true
           this.status.wifi.provisioning = false
-          this.emit('wifi_state', { state: 'connected', transport: 'cellular' })
+          this.wifiResult = { request, state: 'connected', transport: 'cellular' }
+          this.emit('wifi_state', this.wifiResult)
           this.emit('status', this.status)
         }, 1100)
-        return { accepted: true, transport: 'cellular' }
+        return { accepted: true, transport: 'cellular', request }
+      }
       case 'wifi_connect': {
         const ssid = String((data && data.ssid) || '')
         const password = String((data && data.password) || '')
@@ -321,6 +326,7 @@ class MockClient {
         const openNetwork = ssid === 'Home-Guest'
         if (!openNetwork && password.length < 8) throw Object.assign(new Error('Wi-Fi 密码至少 8 位'), { code: 1005 })
         this.wifiBusy = true
+        const request = ++this.wifiRequest
         this.status.wifi.provisioning = true
         this.emit('wifi_state', { state: 'connecting', ssid })
         setTimeout(() => {
@@ -335,10 +341,11 @@ class MockClient {
           this.status.signal = '强'
           this.status.rssi = -52
           this.status.latency = 22
-          this.emit('wifi_state', { state: 'connected', ssid })
+          this.wifiResult = { request, state: 'connected', ssid }
+          this.emit('wifi_state', this.wifiResult)
           this.emit('status', this.status)
         }, 1100)
-        return { accepted: true, ssid }
+        return { accepted: true, ssid, request }
       }
       case 'reset_factory':
         this.emit('reset', { phase: 'checking', current: 0, total: 3 })

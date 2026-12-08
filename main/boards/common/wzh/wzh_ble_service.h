@@ -11,6 +11,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/message_buffer.h>
 #include <freertos/task.h>
+#include <nimble/nimble_npl.h>
 
 struct ble_gap_event;
 struct ble_gatt_access_ctxt;
@@ -46,6 +47,14 @@ public:
     bool started() const { return started_.load(); }
 
 private:
+    struct WifiResult {
+        int request = 0;
+        bool connected = false;
+        bool cellular = false;
+        std::string ssid;
+        std::string message;
+    };
+
     static void HostTask(void* arg);
     static void WorkerTask(void* arg);
     static void WifiConnectTask(void* arg);
@@ -59,15 +68,17 @@ private:
     static const struct ble_gatt_svc_def* ServiceTable();
 
     void StartAdvertising();
+    void ScheduleAdvertising(uint32_t delay_ms = 0);
     void OnDisconnected();
     void HandleLine(const char* line);
-    void ResetSession();
+    bool IsCurrentSession(uint32_t generation) const;
 
-    void Notify(std::string_view payload);
-    void SendJson(cJSON* envelope);
+    void Notify(std::string_view payload, uint32_t generation);
+    bool NotifyFragment(std::string_view bytes);  // Caller holds session_mutex_.
+    void SendJson(cJSON* envelope, uint32_t generation);
     void SendResponse(int id, cJSON* data);
     void SendError(int id, int code, const char* message);
-    void SendEvent(const char* event, cJSON* data);
+    void SendEvent(const char* event, cJSON* data, uint32_t generation);
 
     void HandleHello(int id);
     void HandleStatus(int id);
@@ -78,6 +89,9 @@ private:
     void HandleVoiceList(int id);
     void HandleVoiceRename(int id, cJSON* data);
     void HandleVoiceDelete(int id, cJSON* data);
+    void StartVoiceCommand(int id, const char* command, const std::string& voice_id,
+                           const std::string& name);
+    void HandleVoiceOperationStatus(int id, cJSON* data);
     void HandleVoiceRecord(int id, cJSON* data);
     void HandleUploadBegin(int id, cJSON* data);
     void HandleUploadChunk(int id, cJSON* data);
@@ -87,16 +101,17 @@ private:
     void HandleWifiStatus(int id);
     void HandleWifiConnect(int id, cJSON* data);
     void StartNetworkConnect(int id, std::string ssid, std::string password, bool cellular);
-    void HandleResetFactory(int id);
+    void HandleResetFactory(int id, cJSON* data);
 
     cJSON* BuildStatusObject();
     cJSON* BuildDeviceObject();
     cJSON* BuildVoiceList();
+    static cJSON* BuildWifiResult(const WifiResult& result);
     std::string CurrentVoiceId();
     std::string CurrentVoiceName(const std::string& id,
                                  const std::vector<voice_tts::VoiceName>& names);
     bool ResolveVoice(cJSON* data, std::string& id, std::string& name);
-    void ReleaseUpload();
+    void ReleaseUpload();  // Caller holds session_mutex_.
 
     Config config_;
     std::string adv_name_;
@@ -108,6 +123,8 @@ private:
     std::atomic<uint16_t> conn_handle_{0xFFFF};
     std::atomic<uint16_t> mtu_{23};
     uint8_t own_addr_type_ = 0;
+    ble_npl_callout advertising_callout_{};
+    bool advertising_callout_ready_ = false;
     bool mini_program_connected_ = false;  // NimBLE host only.
 #if CONFIG_WZH_FACTORY_BLE
     std::string_view factory_adv_name_;
@@ -121,7 +138,11 @@ private:
     uint32_t request_generation_ = 0;  // BLE worker only.
     std::mutex tx_mutex_;
 
-    std::mutex upload_mutex_;
+    // On disconnect, invalidate the session before any worker can send another
+    // fragment or change connection-owned upload and Wi-Fi state.
+    std::mutex session_mutex_;
+    bool tx_needs_delimiter_ = false;
+    WifiResult wifi_result_;
     uint8_t* upload_buffer_ = nullptr;
     size_t upload_size_ = 0;    // allocated bytes: 1 + name length + PCM bytes
     size_t upload_total_ = 0;   // PCM bytes expected

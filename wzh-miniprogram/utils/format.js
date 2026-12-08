@@ -32,7 +32,7 @@ function clamp(n, min, max) { return Math.min(max, Math.max(min, n)) }
 // 设备上报的原始数值可能是浮点（真机温度 51.79999…），界面一律取整显示。
 function formatTemp(value) {
   const n = Number(value)
-  if (!isFinite(n) || n <= 0) return '--'
+  if (value == null || !Number.isFinite(n)) return '—'
   return String(Math.round(n))
 }
 

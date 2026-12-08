@@ -9,6 +9,91 @@ from test_wzh_action_queue import queue_function
 ROOT = Path(__file__).resolve().parents[2]
 
 class FactoryResetPolicyTest(unittest.TestCase):
+    def test_network_clear_rolls_back_and_worker_creation_failure_has_terminal_status(self):
+        if not shutil.which('g++'):
+            self.skipTest('g++ required')
+        source = (ROOT/'main/boards/common/wzh/wzh_factory_reset.cc').read_text()
+        methods = '\n'.join(queue_function(source, signature) for signature in (
+            'bool ClearSavedNetworks(', 'bool FactoryReset::StartFactoryReset('))
+        code = r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+#define ESP_LOGE(...) ((void)0)
+struct Entry { std::string password; };
+struct SsidManager {
+    std::vector<Entry> networks{{"old"}};
+    bool fail_clear = false;
+    static SsidManager& GetInstance() { static SsidManager store; return store; }
+    std::vector<Entry> GetSsidList() const { return networks; }
+    bool ClearChecked() { if (fail_clear) return false; networks.clear(); return true; }
+    bool RestoreListChecked(const std::vector<Entry>& snapshot) { networks = snapshot; return true; }
+};
+struct Board {
+    bool clear_preference = true, saved_cellular = true;
+    int attempts = 0;
+    static Board& GetInstance() { static Board board; return board; }
+    bool ClearNetworkPreference() {
+        ++attempts;
+        if (clear_preference) saved_cellular = false;
+        return clear_preference;
+    }
+};
+namespace voice_tts {
+bool active = false;
+bool BeginVoiceReset() { assert(!active); active = true; return true; }
+void EndVoiceReset() { active = false; }
+}
+bool no_memory = true;
+constexpr int pdPASS = 1;
+int xTaskCreate(void(*)(void*), const char*, int, void*, int, void*) { return no_memory ? 0 : pdPASS; }
+struct FactoryReset {
+    uint32_t reset_request_ = 0;
+    std::string reset_phase_ = "idle", reset_error_;
+    size_t reset_current_ = 0, reset_total_ = 0;
+    std::mutex mutex_;
+    std::atomic<bool> reset_running_{false};
+    int cleanup_count = 0;
+    struct Options { std::function<bool()> begin_factory_reset; std::function<void()> end_factory_reset; };
+    Options options_ {[] { return true; }, [this] { ++cleanup_count; }};
+    static void ResetTask(void*) {}
+    bool StartFactoryReset(std::string&, std::string&, uint32_t*);
+};
+''' + methods + r'''
+int main() {
+    auto& wifi = SsidManager::GetInstance();
+    auto& board = Board::GetInstance();
+    wifi.fail_clear = true;
+    assert(!ClearSavedNetworks() && board.attempts == 0 && board.saved_cellular);
+    wifi.fail_clear = false;
+    board.clear_preference = false;
+    assert(!ClearSavedNetworks() && board.saved_cellular && wifi.networks.at(0).password == "old");
+    board.clear_preference = true;
+    assert(ClearSavedNetworks() && wifi.networks.empty() && !board.saved_cellular);
+    FactoryReset reset;
+    std::string code, message;
+    uint32_t request = 0;
+    assert(!reset.StartFactoryReset(code, message, &request));
+    assert(!reset.reset_running_ && !voice_tts::active && reset.cleanup_count == 1);
+    assert(code == "RESET_UNAVAILABLE" && reset.reset_phase_ == "failed" && reset.reset_error_ == code);
+    no_memory = false;
+    assert(reset.StartFactoryReset(code, message, &request) && request == 2);
+    assert(code.empty() && reset.reset_error_.empty() && reset.reset_phase_ == "checking");
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            cpp = Path(directory)/'reset.cc'
+            cpp.write_text(code)
+            binary = cpp.with_suffix('')
+            subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', str(cpp),
+                            '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=5)
+
     def test_onboarding_legacy_marker_is_cleared_before_progress(self):
         if not shutil.which('g++'):
             self.skipTest('g++ required')

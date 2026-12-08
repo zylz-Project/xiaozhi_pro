@@ -196,7 +196,7 @@ int main(){Application a;auto& b=Board::GetInstance();
 #define CONFIG_WZH_DINOSAUR_AT_DIAGNOSTIC 1
 #define ESP_LOGW(...) ((void)0)
 using EventBits_t=unsigned;
-constexpr unsigned MAIN_EVENT_TOGGLE_CONVERSATION=1;
+constexpr unsigned MAIN_EVENT_TOGGLE_CONVERSATION=1, MAIN_EVENT_START_CONVERSATION=2;
 enum State{kDeviceStateIdle,kDeviceStateConnecting,kDeviceStateListening,kDeviceStateSpeaking};
 using ListeningMode=int;
 unsigned pending_bits=0;void xEventGroupSetBits(void*,unsigned x){pending_bits|=x;}
@@ -220,7 +220,7 @@ struct Application{std::atomic<bool> cellular_prewarming_{false},barge_in_reconn
  void ContinueOpenAudioChannel(ListeningMode){}
  void Schedule(std::function<void()> f){tasks.push_back(std::move(f));}
  void QueueCellularInteraction(EventBits_t);void ReplayCellularInteraction();
- void HandleToggleConversationEvent();};
+ void HandleToggleConversationEvent(bool toggle=true);};
 ''' + methods + r'''
 int main(){Application a;Protocol protocol;a.protocol_=&protocol;auto& b=Board::GetInstance();
  a.barge_in_reconnecting_=true;a.HandleToggleConversationEvent();
@@ -232,5 +232,11 @@ int main(){Application a;Protocol protocol;a.protocol_=&protocol;auto& b=Board::
  b.online=true;a.cellular_prewarming_=true;a.HandleToggleConversationEvent();
  assert(a.cellular_prewarm_pending_events_==1&&b.display.notifications==3);
  a.interaction_generation_++;a.cellular_prewarming_=false;a.ReplayCellularInteraction();assert(pending_bits==0);
+ a.cellular_prewarming_=true;a.HandleToggleConversationEvent(false);
+ assert(a.cellular_prewarm_pending_events_==MAIN_EVENT_START_CONVERSATION);
+ a.cellular_prewarming_=false;a.ReplayCellularInteraction();
+ assert(pending_bits==MAIN_EVENT_START_CONVERSATION);
+ a.state=kDeviceStateListening;a.HandleToggleConversationEvent(false);
+ assert(a.state==kDeviceStateListening);
 }
 ''')

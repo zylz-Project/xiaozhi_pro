@@ -115,12 +115,26 @@ bool LoadAliVoiceSelection(std::string& current, std::string& previous) {
     previous = pair.previous;
     return true;
 }
-bool SaveAliVoice(const std::string& voice) {
+static bool ValidVoiceId(const std::string& voice) {
     if (voice.size() > 128)
         return false;
     for (unsigned char c : voice)
         if (c < 0x21 || c > 0x7e)
             return false;
+    return true;
+}
+bool SaveAliVoiceSelection(const std::string& current, const std::string& previous) {
+    if (!ValidVoiceId(current) || !ValidVoiceId(previous))
+        return false;
+    std::lock_guard<std::mutex> lock(voice_pair_mutex);
+    VoicePair pair, stored;
+    std::memcpy(pair.current, current.data(), current.size());
+    std::memcpy(pair.previous, previous.data(), previous.size());
+    return LoadPairOrLegacy(stored) && SavePair(pair);
+}
+bool SaveAliVoice(const std::string& voice) {
+    if (!ValidVoiceId(voice))
+        return false;
     std::lock_guard<std::mutex> lock(voice_pair_mutex);
     VoicePair pair;
     if (!LoadPairOrLegacy(pair))

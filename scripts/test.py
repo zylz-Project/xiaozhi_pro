@@ -149,7 +149,8 @@ RULES = (
          "main/audio/voice_enrollment.h", "main/audio/external_tts.h"),
         ("test_wzh_ali_*", "test_wzh_voice_*", "test_voice_enrollment_command",
          "test_wzh_audio_enrollment_power", "test_wzh_device_voice_enrollment",
-         "test_wzh_enrollment_psram_worker", "test_wzh_selection_memory_status"),
+         "test_wzh_enrollment_psram_worker", "test_wzh_selection_memory_status",
+         "test_wzh_miniprogram_voice_record"),
     ),
     (
         (WZH + "wzh_ble_frame.h", WZH + "wzh_ble_rx_stream.h"),
@@ -164,7 +165,8 @@ RULES = (
     ),
     (
         (WZH + "wzh_factory_ble.*", WZH + "wzh_audio_hub.*"),
-        ("test_wzh_ble_parity", "test_wzh_product_readiness", "test_wzh_audio_store"),
+        ("test_wzh_ble_parity", "test_wzh_miniprogram_ble_scan", "test_wzh_product_readiness",
+         "test_wzh_audio_store"),
     ),
     (
         ("wzh-miniprogram/*", WZH + "wzh_ble_service.*", WZH + "wzh_product.h"),

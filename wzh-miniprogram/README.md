@@ -26,13 +26,12 @@
 固件已实现 NUS 服务与 JSON 行帧协议，连接流程：
 
 1. `wx.openBluetoothAdapter` → `wx.startBluetoothDevicesDiscovery`；
-2. 按广播名前缀过滤三款玩具（`CrawlPanda-` / `Dino-` / `RedPanda-`）；
+2. 用产品广播名前缀（`CrawlPanda-` / `Dino-` / `RedPanda-`）或扫描响应中的 NUS UUID 识别设备；
 3. `wx.createBLEConnection` → 发现 NUS 服务/特征 → 开 notify → 请求 MTU；
 4. 发 `hello`，拿到 `device` + `status`；
 5. 进详情页；之后由小程序主动 `get_status` 刷新，设备不推送通用 status 事件。
 
-广播包不带 128 位 UUID，必须按名称前缀发现设备。Android 会把 MTU 协商到 247
-并按 180 字节分片；iOS 通常只有 20 字节，上传大文件会明显变慢。
+退出小程序或切换玩具时释放蓝牙模块，玩具恢复广播供其他手机连接。重新进入后从连接页扫描。Android 可协商 MTU 247，分片上限为 180 字节。iOS 采用实际可用的分片规格，20 字节分片时上传大文件用时更长。
 
 切回 mock：把 `services/config.js` 的 `USE_MOCK_IN_DEVTOOLS` 设为 `true`；
 在手机上运行时 `platform()` 不是 `devtools`，本来就会用真实 `BleClient`。
@@ -69,8 +68,7 @@ wzh-miniprogram/
 - 三款玩具入口（爬爬熊猫 / 小恐龙 / 摇尾小熊猫）：点一款只看它的扫描结果，
   再点一次取消筛选；没有该款设备时给出对应提示。
 - 显示附近设备（图标、名称、型号、信号格、RSSI）；列表下方有“第一次连接？”三步提示。
-- 记住上次连过的设备（`panda-last-device`）：下次进入置顶并标“上次连接”，
-  扫描到后 1.2 秒自动连一次（用户手动点选会取消）；不在附近时提示“上次连接的 X 不在附近”。
+- 记住上次连过的设备（`panda-last-device`）。扫到后置顶并标“上次连接”，点选才发起连接。
 - 首次进入自动弹三步引导（打开蓝牙 → 把它放到手边 → 长按开机），
   走完后写 `panda-connect-guide-v1`，之后不再自动出现；底部“第一次用？看三步引导”可随时重看。
 - 连接中全屏遮罩；失败显示错误并可重试。

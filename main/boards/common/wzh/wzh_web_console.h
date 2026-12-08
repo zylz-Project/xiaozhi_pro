@@ -74,7 +74,7 @@ public:
     // Non-HTTP entry points for factory reset, shared with the BLE transport.
     // StartFactoryReset does not validate a confirmation string; callers own
     // that policy. On failure it returns false and fills code/message.
-    bool StartFactoryReset(std::string& code, std::string& message);
+    bool StartFactoryReset(std::string& code, std::string& message, uint32_t* request = nullptr);
     void FactoryResetStatus(cJSON* out);
 
 private:

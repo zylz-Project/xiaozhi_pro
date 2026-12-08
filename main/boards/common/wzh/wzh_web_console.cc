@@ -1213,13 +1213,13 @@ esp_err_t WebConsole::HandleDeveloperOta(httpd_req_t* req) {
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
-bool WebConsole::StartFactoryReset(std::string& code, std::string& message) {
+bool WebConsole::StartFactoryReset(std::string& code, std::string& message, uint32_t* request) {
     if (!factory_reset_) {
         code = "RESET_UNAVAILABLE";
         message = "恢复出厂服务不可用";
         return false;
     }
-    return factory_reset_->StartFactoryReset(code, message);
+    return factory_reset_->StartFactoryReset(code, message, request);
 }
 
 void WebConsole::FactoryResetStatus(cJSON* out) {

@@ -1,4 +1,4 @@
-<view class="phone {{material === 'a' ? 'a' : 'b'}} {{mode === 'dark' ? 'dark' : ''}} {{manualOpen ? 'manual-open' : ''}} {{expanded ? 'expanded' : ''}}" style="--safe-top: {{statusBarHeight}}px; --menu-bottom: {{menuBottom}}px; --safe-bottom: {{safeBottom}}px" data-theme="{{theme}}" data-layout="{{layout}}" data-state="{{deviceState}}" data-toy="{{product.id}}">
+<view class="phone {{material === 'a' ? 'a' : 'b'}} {{mode === 'dark' ? 'dark' : ''}} {{manualOpen ? 'manual-open' : ''}} {{expanded ? 'expanded' : ''}}" style="--window-height: {{windowHeight}}px; --safe-top: {{statusBarHeight}}px; --menu-bottom: {{menuBottom}}px; --safe-bottom: {{safeBottom}}px" data-theme="{{theme}}" data-layout="{{layout}}" data-state="{{deviceState}}" data-toy="{{product.id}}">
   <view class="wallpaper">
     <view class="blob b1"></view>
     <view class="blob b2"></view>
@@ -58,20 +58,21 @@
         </view>
         <view class="metric">
           <view class="tx-small"><view class="ico ico-temp"></view><text>温度</text></view>
-          <view class="tx-b">{{status.temp}}<text class="tx-span">°C</text></view>
+          <view class="tx-b">{{status.temp}}<text wx:if="{{status.temperature != null}}" class="tx-span">°C</text></view>
           <view class="tx-em temp-{{status.tempClass}}">{{status.tempState}}</view>
         </view>
         <view class="metric metric-net {{status.online ? '' : 'is-offline'}} {{status.state === 'connecting' ? 'is-connecting' : ''}}">
           <view class="tx-small"><view class="ico {{status.transport === 'cellular' ? 'ico-cellular' : 'ico-wifi'}}"></view><text>网络</text></view>
           <view class="tx-b ssid">{{status.online ? (status.transport === 'cellular' ? '4G' : status.ssid) : '未连接'}}</view>
           <view class="tx-em" wx:if="{{status.transport === 'cellular'}}">移动网络 · {{status.online ? '已连接' : '未连接'}}</view>
-          <view class="tx-em" wx:else>
+          <view class="tx-em" wx:elif="{{status.online && status.rssi != null}}">
             <text>{{status.band}} · </text>
             <view class="signal-bars">
               <view class="tx-i {{bar <= status.signalBars ? 'on' : ''}}" wx:for="{{signalLevels}}" wx:for-item="bar" wx:key="*this"></view>
             </view>
             <text>{{status.signal}}</text>
           </view>
+          <view class="tx-em" wx:elif="{{status.online}}">已连接</view>
         </view>
       </view>
 
@@ -121,19 +122,19 @@
           </view>
         </view>
         <view class="con-actions">
-          <button class="con-guide" bindtap="openGuide" aria-label="查看使用引导">
+          <button class="con-guide" size="mini" bindtap="openGuide" aria-label="查看使用引导">
             <image src="{{product.icon}}" mode="aspectFit"></image>
             <text class="con-guide-q">?</text>
           </button>
-          <button class="con-manual" bindtap="openManual">
+          <button class="con-manual" size="mini" bindtap="openManual">
             <view class="con-manual-ico"><view class="ico ico-book"></view></view>
             <view class="con-manual-copy"><text class="tx-b">说明书</text><text class="tx-small">P.01</text></view>
           </button>
-          <button class="con-close" bindtap="closeConsole" aria-label="关闭控制台"><view class="ico ico-close"></view></button>
+          <button class="con-close" size="mini" bindtap="closeConsole" aria-label="关闭控制台"><view class="ico ico-close"></view></button>
         </view>
       </view>
 
-      <scroll-view wx:if="{{expanded}}" class="console-scroll" enable-flex="{{true}}" scroll-y enhanced="{{true}}" show-scrollbar="{{false}}" scroll-into-view="{{scrollIntoView}}" bindscroll="onConsoleScroll">
+      <scroll-view wx:if="{{expanded}}" class="console-scroll" style="{{consoleHeight ? 'height:' + consoleHeight + 'px' : ''}}" scroll-y="{{true}}" enhanced="{{enhancedConsoleScroll}}" show-scrollbar="{{false}}" scroll-into-view="{{scrollIntoView}}" bindscroll="onConsoleScroll">
         <view class="console-panels">
           <view class="panel panel-device" id="panel-device">
             <view class="panel-head"><text class="tx-h3">设备与网络</text><text class="panel-meta">实时</text></view>
@@ -148,7 +149,7 @@
               <view class="readout-stack">
                 <view class="readout">
                   <view class="readout-ico"><view class="ico ico-temp"></view></view>
-                  <view class="readout-copy"><text class="tx-small">温度</text><text class="tx-b">{{status.temp}}<text class="tx-i">°C</text></text></view>
+                  <view class="readout-copy"><text class="tx-small">温度</text><text class="tx-b">{{status.temp}}<text wx:if="{{status.temperature != null}}" class="tx-i">°C</text></text></view>
                   <text class="tx-em temp-{{status.tempClass}}">{{status.tempState}}</text>
                 </view>
                 <view class="readout">
@@ -162,7 +163,7 @@
               <view class="net-radar"><view class="net-sweep"></view><view class="ico {{status.transport === 'cellular' ? 'ico-cellular' : 'ico-wifi'}}"></view></view>
               <view class="net-copy">
                 <text class="tx-b net-name">{{status.online ? (status.transport === 'cellular' ? '4G' : status.ssid) : '未连接'}}</text>
-                <text class="tx-span net-sub">{{status.transport === 'cellular' ? ('移动网络 · ' + (status.online ? '已连接' : '未连接')) : (status.band + ' · 信号' + status.signal)}}</text>
+                <text class="tx-span net-sub">{{status.transport === 'cellular' ? ('移动网络 · ' + (status.online ? '已连接' : '未连接')) : (status.online ? (status.rssi != null ? status.band + ' · 信号' + status.signal : 'Wi-Fi · 已连接') : '')}}</text>
               </view>
               <view class="net-chip" wx:if="{{status.transport !== 'cellular'}}">{{status.latencyText}}</view>
               <button class="net-change" bindtap="openWifi">
@@ -188,10 +189,10 @@
               <button class="listen-mini" bindtap="onTryVoice"><view class="ico ico-speaker"></view><text>{{auditioning ? '停止试听' : '试听'}}</text></button>
             </view>
 
-            <scroll-view class="fixed-rail" scroll-x enhanced="{{true}}" show-scrollbar="{{false}}" scroll-left="{{railScroll}}" scroll-with-animation="{{false}}" bindscroll="onRailScroll" bindtouchstart="pauseRail" bindtouchend="resumeRail" bindtouchcancel="resumeRail">
+            <scroll-view class="fixed-rail" scroll-x enhanced="{{enhancedConsoleScroll}}" show-scrollbar="{{false}}" scroll-left="{{railScroll}}" scroll-with-animation="{{false}}" bindscroll="onRailScroll" bindtouchstart="pauseRail" bindtouchend="resumeRail" bindtouchcancel="resumeRail">
               <view class="fixed-track">
-                <button class="voice-chip {{item === status.currentVoice ? 'on' : ''}}" wx:for="{{fixedVoices}}" wx:key="*this" data-voice="{{item}}" bindtap="onSelectVoice">{{item}}</button>
-                <button class="voice-chip" wx:for="{{fixedVoices}}" wx:key="*this" data-voice="{{item}}" bindtap="onSelectVoice" aria-hidden="true">{{item}}</button>
+                <button class="voice-chip {{(item.id && status.currentVoiceId ? item.id === status.currentVoiceId : item.name === status.currentVoice) ? 'on' : ''}}" wx:for="{{fixedVoices}}" wx:key="name" data-id="{{item.id}}" data-voice="{{item.name}}" bindtap="onSelectVoice">{{item.name}}</button>
+                <button class="voice-chip" wx:for="{{fixedVoices}}" wx:key="name" data-id="{{item.id}}" data-voice="{{item.name}}" bindtap="onSelectVoice" aria-hidden="true">{{item.name}}</button>
               </view>
             </scroll-view>
 
@@ -227,9 +228,9 @@
             <view class="clone-strip">
               <view class="clone-mark"><view class="ico ico-layers"></view></view>
               <view class="clone-rail-wrap">
-                <scroll-view class="clone-rail" scroll-x enhanced="{{true}}" show-scrollbar="{{false}}">
+                <scroll-view class="clone-rail" scroll-x enhanced="{{enhancedConsoleScroll}}" show-scrollbar="{{false}}">
                   <view class="clone-track">
-                    <button class="voice-chip clone-chip {{item.name === status.currentVoice ? 'on' : ''}}" wx:for="{{clones}}" wx:key="id" data-voice="{{item.name}}" bindtap="onSelectVoice">
+                    <button class="voice-chip clone-chip {{(status.currentVoiceId ? item.id === status.currentVoiceId : item.name === status.currentVoice) ? 'on' : ''}}" wx:for="{{clones}}" wx:key="id" data-id="{{item.id}}" data-voice="{{item.name}}" bindtap="onSelectVoice">
                       <text class="chip-face">{{item.initial}}</text>
                       <text>{{item.name}}</text>
                     </button>
@@ -507,7 +508,7 @@
         </view>
         <button wx:if="{{vmPrevious}}" class="modal-btn" bindtap="onRestoreVoice">切回上一个音色</button>
         <view class="vm-list">
-          <view class="vm-row {{vmCurrent === item.name ? 'on' : ''}}" wx:for="{{clones}}" wx:key="id">
+          <view class="vm-row {{(status.currentVoiceId ? item.id === status.currentVoiceId : item.name === vmCurrent) ? 'on' : ''}}" wx:for="{{clones}}" wx:key="id">
             <text class="vm-row-avatar">{{item.initial}}</text>
             <view class="vm-row-copy">
               <input wx:if="{{editingId === item.id}}" class="vm-rename-input" value="{{editingValue}}" focus="{{true}}" maxlength="8" data-id="{{item.id}}" bindinput="onVmRenameInput" bindconfirm="onVmRenameDone" bindblur="onVmRenameDone" />
@@ -515,7 +516,7 @@
               <text class="tx-small">{{item.date ? '复刻音色 · ' + item.date : '复刻音色'}}</text>
             </view>
             <view class="vm-row-actions">
-              <button class="vm-use" data-name="{{item.name}}" bindtap="onVmUse">{{vmCurrent === item.name ? '使用中' : '使用'}}</button>
+              <button class="vm-use" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="onVmUse">{{(status.currentVoiceId ? item.id === status.currentVoiceId : item.name === vmCurrent) ? '使用中' : '使用'}}</button>
               <button class="vm-icon" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="onVmRename"><view class="ico ico-edit"></view></button>
               <button class="vm-icon" data-id="{{item.id}}" data-name="{{item.name}}" bindtap="onVmDelete"><view class="ico ico-trash"></view></button>
             </view>
@@ -586,10 +587,10 @@
             </view>
           </view>
           <view class="audio-wave"><view class="tx-i" wx:for="{{audioWave}}" wx:key="*this" style="height: {{item}}%"></view></view>
-          <view class="audio-trim">
-            <text>0:00</text>
-            <slider class="audio-trim-slider" min="0" max="20" value="{{audioTrim}}" bindchange="onTrimChange" activeColor="#c97752" backgroundColor="rgba(47,40,34,.12)" block-size="16" />
-            <text>0:20</text>
+          <view class="audio-trim" wx:if="{{audioDone}}">
+            <text>取开头</text>
+            <slider class="audio-trim-slider" min="5" max="20" value="{{audioTrim}}" disabled="{{audioCreating}}" bindchange="onTrimChange" activeColor="#c97752" backgroundColor="rgba(47,40,34,.12)" block-size="16" />
+            <text>最多 {{audioTrim}} 秒</text>
           </view>
         </view>
 

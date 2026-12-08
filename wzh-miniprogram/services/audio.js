@@ -39,7 +39,7 @@ function readSample(view, p, bits, format) {
   return format === 3 ? view.getFloat32(p, true) : view.getInt32(p, true) / 2147483648
 }
 
-function parseWav(buffer) {
+function parseWav(buffer, maxSeconds = Infinity) {
   if (!buffer || !buffer.byteLength || buffer.byteLength < 44) throw new Error('WAV 文件为空或过短')
   const view = new DataView(buffer)
   const tag = (offset) => String.fromCharCode(view.getUint8(offset), view.getUint8(offset + 1), view.getUint8(offset + 2), view.getUint8(offset + 3))
@@ -53,6 +53,7 @@ function parseWav(buffer) {
     const id = tag(pos)
     const size = view.getUint32(pos + 4, true)
     const body = pos + 8
+    if (body + size > view.byteLength) throw new Error('WAV 数据不完整')
     if (id === 'fmt ' && size >= 16) {
       let format = view.getUint16(body, true)
       let channels = view.getUint16(body + 2, true)
@@ -62,7 +63,7 @@ function parseWav(buffer) {
       fmt = { format, channels, sampleRate, bits }
     } else if (id === 'data') {
       dataOffset = body
-      dataLength = Math.min(size, view.byteLength - body)
+      dataLength = size
     }
     pos = body + size + (size % 2)
   }
@@ -70,10 +71,11 @@ function parseWav(buffer) {
   if (fmt.format !== 1 && fmt.format !== 3) throw new Error('只支持 PCM 或浮点 WAV')
   if (fmt.channels < 1 || fmt.channels > 2) throw new Error('只支持单声道或双声道 WAV')
   if ([8, 16, 24, 32].indexOf(fmt.bits) < 0) throw new Error('不支持 ' + fmt.bits + ' 位 WAV')
+  if (fmt.format === 3 && fmt.bits !== 32) throw new Error('只支持 32 位浮点 WAV')
   if (!fmt.sampleRate) throw new Error('WAV 采样率无效')
 
   const frameBytes = (fmt.bits / 8) * fmt.channels
-  const frames = Math.floor(dataLength / frameBytes)
+  const frames = Math.min(Math.floor(dataLength / frameBytes), Math.floor(fmt.sampleRate * maxSeconds))
   const mono = new Float32Array(frames)
   const sampleBytes = fmt.bits / 8
   for (let i = 0; i < frames; i++) {
@@ -112,16 +114,13 @@ function toPcm16(samples) {
   return out
 }
 
-function wavToPcm(buffer) {
-  const wav = parseWav(buffer)
-  let samples = resample(wav.samples, wav.sampleRate)
-  let duration = samples.length / TARGET_RATE
+function wavToPcm(buffer, maxSeconds = MAX_SECONDS) {
+  const limit = Number.isFinite(maxSeconds) ? Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, maxSeconds)) : MAX_SECONDS
+  const wav = parseWav(buffer, limit)
+  const samples = resample(wav.samples, wav.sampleRate)
+  const duration = samples.length / TARGET_RATE
   if (duration < MIN_SECONDS) {
     throw new Error('音频只有 ' + duration.toFixed(1) + ' 秒，请上传 5–20 秒')
-  }
-  if (duration > MAX_SECONDS) {
-    samples = samples.subarray(0, TARGET_RATE * MAX_SECONDS)
-    duration = MAX_SECONDS
   }
   const pcm = toPcm16(samples)
   return {
@@ -161,6 +160,34 @@ function base64(bytes) {
 
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)) }
 
+async function waitForVoiceOperation(client, request) {
+  const numbered = Number.isInteger(request) && request > 0
+  let queryByRequest = numbered
+  let sawLegacyBusy = false
+  const deadline = Date.now() + 120000
+  for (let i = 0; i < 100 && Date.now() < deadline; i++) {
+    try {
+      if (queryByRequest) {
+        const result = await client.request('voice_operation_status', { request }, 4000)
+        if (result?.request === request && result.status && result.status !== 'busy') return result.status
+      } else {
+        const status = await client.request('get_status', {}, 5000)
+        if (status && (!numbered || status.voice_management_request === request)) {
+          if (status.voice_management_busy) sawLegacyBusy = true
+          else if (numbered || sawLegacyBusy || status.voice_management_status === 'uncertain') {
+            return status.voice_management_status || 'uncertain'
+          }
+        }
+      }
+    } catch (error) {
+      if (queryByRequest && error.code === 1002) queryByRequest = false
+      else if (error.code === 1004 || error.code === 1008 || client.connected === false) break
+    }
+    await delay(800)
+  }
+  return 'uncertain'
+}
+
 async function uploadPcm(client, pcm, name, onProgress) {
   const bytes = new Uint8Array(pcm.pcm.buffer, pcm.pcm.byteOffset, pcm.pcm.byteLength)
   if (bytes.length < 160000 || bytes.length > 640000 || bytes.length % 2) {
@@ -169,6 +196,7 @@ async function uploadPcm(client, pcm, name, onProgress) {
   const begin = await client.request('voice_upload_begin', { name: name, bytes: bytes.length }, 15000)
   const limit = Math.max(256, Math.min(CHUNK_BYTES, Number(begin && begin.chunkLimit) || CHUNK_BYTES))
   let sent = 0
+  let accepted
   try {
     for (let offset = 0; offset < bytes.length; offset += limit) {
       const end = Math.min(bytes.length, offset + limit)
@@ -177,37 +205,21 @@ async function uploadPcm(client, pcm, name, onProgress) {
       sent = end
       if (onProgress) onProgress(sent / bytes.length)
     }
-    await client.request('voice_upload_end', {}, 15000)
+    accepted = await client.request('voice_upload_end', {}, 15000)
   } catch (error) {
     // A failed transfer otherwise leaves the device's upload buffer busy
     // until disconnect, so a second attempt from the same session fails.
     try { await client.request('voice_upload_cancel', {}, 5000) } catch (e) {}
     throw error
   }
-  await delay(600)
-
-  let sawBusy = false
-  for (let i = 0; i < 100; i++) {
-    let status = null
-    try { status = await client.request('get_status', {}, 12000) } catch (e) {}
-    if (status) {
-      if (status.voice_management_busy) sawBusy = true
-      if (!status.voice_management_busy && (sawBusy || i >= 5)) {
-        const state = String(status.voice_management_status || '')
-        if (state === 'ok') return status
-        if (!state || state === 'uncertain') {
-          throw new Error('音色生成结果尚未确认，请先在音色管理中检查')
-        }
-        if (state === 'cancelled') throw new Error('音色生成已取消')
-        if (state === 'network') throw new Error('网络异常，音色生成失败')
-        if (state === 'config') throw new Error('设备未配置语音服务，暂时不能生成音色')
-        if (state === 'full') throw new Error('复刻音色已满，请先删除一个')
-        throw new Error('音色生成失败（' + state + '）')
-      }
-    }
-    await delay(800)
-  }
-  throw new Error('音色生成超时，请稍后在音色管理中刷新')
+  const state = await waitForVoiceOperation(client, accepted?.request)
+  if (state === 'ok') return
+  if (state === 'uncertain') throw new Error('音色生成结果尚未确认，请先在音色管理中检查')
+  if (state === 'cancelled') throw new Error('音色生成已取消')
+  if (state === 'network') throw new Error('网络异常，音色生成失败')
+  if (state === 'config') throw new Error('设备未配置语音服务，暂时不能生成音色')
+  if (state === 'full') throw new Error('复刻音色已满，请先删除一个')
+  throw new Error('音色生成失败（' + state + '）')
 }
 
 module.exports = {
@@ -219,5 +231,6 @@ module.exports = {
   wavToPcm,
   mockPcm,
   base64,
-  uploadPcm
+  uploadPcm,
+  waitForVoiceOperation
 }

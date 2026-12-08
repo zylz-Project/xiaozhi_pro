@@ -24,6 +24,7 @@ using namespace voice_tts;
 std::vector<std::string> remote;std::vector<VoiceName> labels;
 std::string current="legacy",previous;int creates=0,deletes=0,reserved=-1;bool create_fail=false,fail_before_submit=false,delete_fail=false,remove_fail=false;
 bool cloud_seen=false,record_ok=true;int lists=0;
+bool delete_response_lost=false;
 int esp_read_mac(unsigned char* m,int){unsigned char a[6]={1,2,3,4,5,6};std::memcpy(m,a,6);return 0;}
 namespace voice_tts {
 std::string LoadAliKey(){return "key";}
@@ -33,6 +34,11 @@ bool LoadAliVoiceSelection(std::string& a,std::string& b){a=current;b=previous;r
 bool LoadCloudVoiceObservation(bool& out){out=cloud_seen;return true;}
 bool SaveCloudVoiceObservation(bool value){cloud_seen=value;return true;}
 bool SaveAliVoice(const std::string& id){previous=current;current=id;return true;}
+bool selection_write_fails=false;
+bool SaveAliVoiceSelection(const std::string& voice,const std::string& before){
+ if(selection_write_fails)return false;
+ current=voice;previous=before;return true;
+}
 bool LoadVoiceReservation(int& out){out=reserved;return true;}
 bool SaveVoiceReservation(int value){reserved=value;return true;}
 bool CommitAliVoice(const std::string& id){return SaveAliVoice(id);}
@@ -48,7 +54,8 @@ bool ListAliVoices(const std::string&,const std::string& prefix,const std::funct
  ++lists;if(cancelled())return false;
  assert(prefix==VoicePrefixFromMac((const uint8_t*)"\1\2\3\4\5\6",6));out=remote;return true;}
 bool DeleteAliVoice(const std::string&,const std::string&,const std::string& id,const std::function<bool()>&,int){
- ++deletes;if(delete_fail)return false;auto it=std::find(remote.begin(),remote.end(),id);if(it==remote.end())return false;remote.erase(it);return true;}
+ ++deletes;if(delete_fail)return false;auto it=std::find(remote.begin(),remote.end(),id);if(it==remote.end())return false;
+ remote.erase(it);return !delete_response_lost;}
 bool CreateAliVoice(const std::string&,const int16_t*,size_t,const std::function<bool()>&,
  std::string& out,int*,const std::string& prefix,bool* ack,bool* submitted){++creates;if(submitted)*submitted=!fail_before_submit;if(create_fail){if(ack)*ack=false;return false;}if(ack)*ack=true;out="qwen-audio-3.1-tts-flash-"+prefix+"-1";remote.push_back(out);return true;}
 }
@@ -98,6 +105,19 @@ int main(){std::string id;int16_t samples[1]={};auto no=[](){return false;};
  cloud_seen=true;current="xiaozhi-native";
  assert(ResetManagedVoices(offline,{})==VoiceOperation::kCancelled&&lists==before+1&&current=="xiaozhi-native");
 
+ remote={"selected-voice"};labels={{"selected-voice","克隆"}};current="selected-voice";previous="xiaozhi-native";
+ selection_write_fails=true;
+ const int before_delete=deletes;
+ assert(DeleteManagedVoice("selected-voice",true)==VoiceOperation::kSave);
+ assert(deletes==before_delete&&current=="selected-voice"&&remote.size()==1);
+ selection_write_fails=false;
+ delete_fail=true;
+ assert(DeleteManagedVoice("selected-voice",true)==VoiceOperation::kNetwork);
+ assert(current=="selected-voice"&&previous=="xiaozhi-native"&&remote.size()==1);
+ delete_fail=false;
+ delete_response_lost=true;
+ assert(DeleteManagedVoice("selected-voice",true)==VoiceOperation::kOk);
+ assert(current=="longanhuan_v3.1"&&previous=="xiaozhi-native"&&remote.empty());
 }
 '''
         with tempfile.TemporaryDirectory() as d:

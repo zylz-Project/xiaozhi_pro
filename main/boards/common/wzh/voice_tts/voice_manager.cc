@@ -163,7 +163,7 @@ VoiceOperation RenameManagedVoice(const std::string& id, const std::string& name
         return VoiceOperation::kInvalid;
     return SetVoiceName(id, name) ? VoiceOperation::kOk : VoiceOperation::kSave;
 }
-VoiceOperation DeleteManagedVoice(const std::string& id) {
+VoiceOperation DeleteManagedVoice(const std::string& id, bool replace_selected) {
     std::unique_lock<std::mutex> lock(operations, std::try_to_lock);
     if (!lock.owns_lock())
         return VoiceOperation::kBusy;
@@ -175,10 +175,32 @@ VoiceOperation DeleteManagedVoice(const std::string& id) {
     const auto status = LoadRemote(ids, names, kNeverCancel, &key, &prefix);
     if (status != VoiceOperation::kOk)
         return status;
-    if (std::find(ids.begin(), ids.end(), id) == ids.end() || id == LoadAliVoice())
+    std::string current, previous;
+    if (!LoadAliVoiceSelection(current, previous))
+        return VoiceOperation::kSave;
+    const bool selected = id == current;
+    if (std::find(ids.begin(), ids.end(), id) == ids.end() || (selected && !replace_selected))
         return VoiceOperation::kInvalid;
-    if (!DeleteAliVoice(key, prefix, id, kNeverCancel))
-        return VoiceOperation::kNetwork;
+    // Save a usable selection before deleting the current cloud voice. Keep the
+    // previous valid voice available if the server's delete result is uncertain.
+    const auto* fallback = kBuiltinVoices[0].id;
+    if (selected && !SaveAliVoiceSelection(fallback, previous == id ? "" : previous))
+        return VoiceOperation::kSave;
+    if (!DeleteAliVoice(key, prefix, id, kNeverCancel)) {
+        if (!selected)
+            return VoiceOperation::kNetwork;
+        std::vector<std::string> remaining;
+        if (!ListAliVoices(key, prefix, kNeverCancel, remaining))
+            return VoiceOperation::kUncertain;
+        if (std::find(remaining.begin(), remaining.end(), id) != remaining.end()) {
+            return SaveAliVoiceSelection(current, previous) ? VoiceOperation::kNetwork
+                                                            : VoiceOperation::kSave;
+        }
+        // The provider returns at most 11 owned voices. Only a complete list
+        // can establish that a delete with a lost response actually completed.
+        if (remaining.size() >= 11)
+            return VoiceOperation::kUncertain;
+    }
     const bool previous_ok = ForgetPreviousAliVoice(id);
     const bool names_ok = RemoveVoiceName(id);
     if (!previous_ok || !names_ok || (ids.size() == 1 && !SaveCloudVoiceObservation(false)))

@@ -148,15 +148,8 @@ void VoiceWeb::Run() {
         result = RenameManagedVoice(id, name);
     else if (action == "select")
         result = SelectManagedVoice(id);
-    else if (action == "delete") {
-        // A selected clone must be replaced before its cloud record is deleted.
-        if (id == LoadAliVoice())
-            result = SelectManagedVoice(kBuiltinVoices[0].id);
-        else
-            result = VoiceOperation::kOk;
-        if (result == VoiceOperation::kOk)
-            result = DeleteManagedVoice(id);
-    }
+    else if (action == "delete")
+        result = DeleteManagedVoice(id, true);
     free(data);
     std::vector<ManagedVoice> list;
     bool list_loaded = false;
@@ -186,6 +179,14 @@ void VoiceWeb::Run() {
         busy_.store(false);
     }
 }
+const char* VoiceWeb::OperationStatus(uint32_t request) {
+    if (request == 0)
+        return nullptr;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto& result = results_[(request - 1) % results_.size()];
+    return result.request == request ? result.status : nullptr;
+}
+
 void VoiceWeb::AddStatus(cJSON* out, bool include_catalog) {
     std::lock_guard<std::mutex> lock(mutex_);
     cJSON_AddBoolToObject(out, "voice_management_busy", busy_.load());

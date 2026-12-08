@@ -3,6 +3,7 @@ const MockClient = require('../../services/mock')
 const products = require('../../services/products')
 const store = require('../../services/store')
 const fmt = require('../../utils/format')
+const { readViewport } = require('../../utils/window')
 const audio = require('../../services/audio')
 const phoneRecorder = require('../../services/phone_recorder')
 
@@ -171,24 +172,26 @@ function faqFor(product) {
 }
 
 const DEFAULT_STATUS = {
-  online: true,
-  state: 'idle',
+  online: false,
+  state: 'offline',
   startupNotice: '',
   onboarding: null,
-  battery: 86,
-  charging: true,
-  temp: 41,
-  tempState: '正常',
-  runtimeMinutes: 138,
-  runtime: '2h18',
-  ssid: 'Home',
+  battery: null,
+  charging: false,
+  temperature: null,
+  temp: '—',
+  tempState: '未获取',
+  runtimeMinutes: 0,
+  runtime: '0m',
+  ssid: '',
   band: '2.4G',
-  signal: '强',
-  rssi: -48,
-  latency: 18,
-  volume: 60,
+  signal: '未获取',
+  rssi: null,
+  latency: 0,
+  volume: 0,
   currentVoice: '龙安欢',
-  version: 'v1.0.8',
+  currentVoiceId: '',
+  version: '—',
   voiceCount: 6,
   voiceCapacity: 10
 }
@@ -203,20 +206,6 @@ function platform() {
 function isDevtools() {
   const p = platform()
   return p === 'devtools' || p === 'windows' || p === 'mac'
-}
-
-function windowInfo() {
-  try {
-    if (wx.getWindowInfo) return wx.getWindowInfo()
-    return wx.getSystemInfoSync()
-  } catch (e) { return { statusBarHeight: 20 } }
-}
-
-function safeAreaBottom(info) {
-  const h = Number(info.windowHeight) || 0
-  const safe = info.safeArea
-  if (!h || !safe || typeof safe.bottom !== 'number') return 0
-  return Math.max(0, Math.round(h - safe.bottom))
 }
 
 function pad(n) { return n < 10 ? '0' + n : '' + n }
@@ -235,6 +224,9 @@ function stateCopy(online, state) {
 
 Page({
   data: {
+    windowWidth: 390,
+    windowHeight: 844,
+    enhancedConsoleScroll: true,
     statusBarHeight: 20,
     menuBottom: 86,
     safeBottom: 0,
@@ -258,13 +250,14 @@ Page({
     ctaDisabled: false,
     voiceInitial: '龙',
     expanded: false,
+    consoleHeight: 0,
     manualOpen: false,
     assistantX: 0,
     assistantY: 0,
     assistantDragging: false,
     assistDim: false,
     scrollIntoView: '',
-    fixedVoices: FIXED.slice(),
+    fixedVoices: FIXED.map(name => ({ id: '', name })),
     clones: [],
     cloneCount: 6,
     voiceCapacity: 10,
@@ -300,7 +293,7 @@ Page({
     audioError: '',
     audioHint: '提示后连续清晰朗读 10–15 秒，玩具最多录 20 秒。',
     audioRecordStatus: '点击麦克风开始，安静环境下连续朗读',
-    audioTrim: 0,
+    audioTrim: audio.MAX_SECONDS,
     audioWave: [16, 28, 42, 30, 54, 38, 22, 48, 62, 34, 26, 44, 58, 36, 20, 52, 66, 40, 24, 46, 60, 32, 18, 50, 64, 38, 22, 42, 56, 30, 18, 36, 50, 28, 16, 44, 58, 34, 20, 48],
     resetModal: false,
     resetInput: '',
@@ -338,30 +331,34 @@ Page({
   },
 
   onReady() {
-    this.syncSafeBottom()
+    this.syncViewport()
     this._guideReady = true
     this.scheduleFirstGuide()
   },
 
-  /* The simulator/WeChat may report the window before the device safe area is
-     applied, so recompute once the page is laid out. */
-  syncSafeBottom() {
-    const info = windowInfo()
-    const sb = safeAreaBottom(info)
-    if (sb === this.data.safeBottom) return
-    const patch = { safeBottom: sb }
-    if (!this._assistantCustom) {
-      const winW = Number(info.windowWidth) || 390
-      const winH = Number(info.windowHeight) || 844
-      const faSize = winW * 100 / 750
-      const faMargin = winW * 26.92 / 750
-      patch.assistantY = Math.max((info.statusBarHeight || 20) + 8, winH - faSize - faMargin - sb)
+  onResize() {
+    this.syncViewport()
+  },
+
+  assistantPosition(viewport, x, y, margin = 8) {
+    const size = viewport.windowWidth * 100 / 750
+    const minY = viewport.statusBarHeight + 8
+    return {
+      assistantX: fmt.clamp(x, 8, Math.max(8, viewport.windowWidth - size - margin)),
+      assistantY: fmt.clamp(y, minY, Math.max(minY, viewport.windowHeight - size - margin - viewport.safeBottom))
     }
-    this.setData(patch)
+  },
+
+  syncViewport(viewport = readViewport()) {
+    const changed = Object.keys(viewport).some(key => viewport[key] !== this.data[key])
+    const position = this._assistantCustom
+      ? this.assistantPosition(viewport, this.data.assistantX, this.data.assistantY)
+      : this.assistantPosition(viewport, Infinity, Infinity, viewport.windowWidth * 26.92 / 750)
+    if (!changed && position.assistantX === this.data.assistantX && position.assistantY === this.data.assistantY) return
+    this.setData({ ...viewport, ...position, consoleHeight: 0 }, () => this.measureConsoleView())
   },
 
   onLoad(options) {
-    const info = windowInfo()
     const product = products.get((options && options.toy) || store.getToy())
     const appearance = store.getTheme(product.theme)
     const app = getApp()
@@ -380,27 +377,11 @@ Page({
     this._renaming = false
     this._leaving = false
 
-    let menuBottom = (info.statusBarHeight || 20) + 46
-    try {
-      const menu = wx.getMenuButtonBoundingClientRect()
-      if (menu && menu.bottom) menuBottom = menu.bottom
-    } catch (e) {}
-
-    const winW = Number(info.windowWidth) || 390
-    const winH = Number(info.windowHeight) || 844
-    const faSize = winW * 100 / 750
-    const faMargin = winW * 26.92 / 750
-    const safeBottom = safeAreaBottom(info)
     this._assistantCustom = false
-    const assistantX = Math.max(8, winW - faSize - faMargin)
-    const assistantY = Math.max((info.statusBarHeight || 20) + 8, winH - faSize - faMargin - safeBottom)
+    this.syncViewport()
 
     this.setData({
-      statusBarHeight: info.statusBarHeight || 20,
-      menuBottom: menuBottom,
-      safeBottom: safeBottom,
-      assistantX: assistantX,
-      assistantY: assistantY,
+      enhancedConsoleScroll: platform() !== 'ios',
       product: product,
       manual: manualFor(product),
       manualFaq: faqFor(product),
@@ -441,11 +422,17 @@ Page({
 
   onShow() {
     this._guidePaused = false
-    this.syncSafeBottom()
+    this.syncViewport()
+    if (this._leaving) return
+    if (this.client && !this.mock && this.client.connected === false) {
+      this.returnToConnect()
+      return
+    }
     if (this.client) {
       this.refreshStatus()
       this.startStatusTimer()
     }
+    this.measureConsoleView()
     this.scheduleFirstGuide()
   },
 
@@ -455,6 +442,7 @@ Page({
     if (this._guideAutoTimer) clearTimeout(this._guideAutoTimer)
     this._guideAutoTimer = null
     this.stopStatusTimer()
+    clearTimeout(this._consoleMeasureTimer)
   },
 
   startStatusTimer() {
@@ -483,6 +471,7 @@ Page({
     this._guideAutoTimer = null
     this._unloaded = true
     this.stopStatusTimer()
+    clearTimeout(this._consoleMeasureTimer)
     this.stopRailDrift()
     if (this._recordTimer) clearInterval(this._recordTimer)
     if (this._volumeTimer) clearTimeout(this._volumeTimer)
@@ -491,12 +480,11 @@ Page({
     this._auditionRequest = 0
     if (this._wifiTimer) clearTimeout(this._wifiTimer)
     if (this._railTimer) clearTimeout(this._railTimer)
+    if (this._resetDoneResolve) this._resetDoneResolve({ ok: false })
     if (this.unsub) this.unsub()
     if (this.client && !this._leaving) {
       this._leaving = true
-      try { this.client.close() } catch (e) {}
-      const app = getApp()
-      if (app && app.clearBle) app.clearBle()
+      getApp().releaseBle(this.client).catch(() => {})
     }
   },
 
@@ -514,6 +502,12 @@ Page({
       ? raw.cellular_available : (raw?.cellularAvailable ?? base.cellularAvailable) === true
     const wifiConfigured = typeof wifi?.configured === 'boolean' ? wifi.configured
       : (s.wifiConfigured || (online && transport === 'wifi'))
+    let temperature = base.temperature ?? null
+    if (Number.isFinite(raw?.temperature_c)) temperature = raw.temperature_c
+    else if (raw?.temperature !== undefined) temperature = raw.temperature
+    else if (raw?.temp !== undefined) temperature = Number(raw.temp) > 0 ? Number(raw.temp) : null
+    if (!Number.isFinite(temperature)) temperature = null
+    const rssi = online && transport === 'wifi' && Number.isFinite(s.rssi) && s.rssi < 0 ? s.rssi : null
     return {
       online,
       transport,
@@ -533,22 +527,23 @@ Page({
       } : null,
       battery: typeof s.battery === 'number' ? fmt.clamp(s.battery, 0, 100) : null,
       charging: !!s.charging,
-      // 真机上报的是浮点（51.79999…），界面只显示取整值；分级文案也在这里统一算。
-      temp: fmt.formatTemp(s.temp != null ? s.temp : s.temperature),
-      tempClass: fmt.tempLevel(s.temp != null ? s.temp : s.temperature),
-      tempState: s.temp != null ? fmt.tempStateText(s.temp) : (s.tempState || '正常'),
+      temperature,
+      temp: fmt.formatTemp(temperature),
+      tempClass: fmt.tempLevel(temperature),
+      tempState: temperature == null ? '未获取' : fmt.tempStateText(temperature),
       runtimeMinutes: runtimeMinutes,
       runtime: (raw && raw.runtime) || fmt.formatRuntime(runtimeMinutes),
       ssid: s.ssid || '',
       band: s.band || '2.4G',
-      signal: s.signal || '强',
-      signalBars: fmt.signalBars(Number(s.rssi != null ? s.rssi : -60)),
-      rssi: Number(s.rssi != null ? s.rssi : -60),
+      signal: rssi == null ? '未获取' : fmt.signalText(rssi),
+      signalBars: rssi == null ? 0 : fmt.signalBars(rssi),
+      rssi,
       latency: Number(s.latency || 0),
       latencyText: fmt.formatLatency(s.latency),
       volume: fmt.clamp(Number.isFinite(volume) ? volume : 0, 0, 100),
       currentVoice: s.currentVoice || '龙安欢',
-      version: s.version || 'v1.0.8',
+      currentVoiceId: s.currentVoiceId || '',
+      version: s.version || '—',
       voiceCount: Number(s.voiceCount != null ? s.voiceCount : this.data.cloneCount),
       voiceCapacity: Number(s.voiceCapacity || this.data.voiceCapacity)
     }
@@ -559,7 +554,7 @@ Page({
     const s = this.normalizeStatus(raw)
     const copy = stateCopy(s.online, s.state)
     const app = getApp()
-    if (app && app.globalData) app.globalData.lastStatus = s
+    if (app && app.globalData && app.globalData.ble === this.client) app.globalData.lastStatus = s
     if (raw && (typeof raw.online === 'boolean' || typeof raw.wifi?.connected === 'boolean')) this._guideStatusReady = true
     // A completion already acknowledged by this device cannot become pending
     // again within the same BLE session, even if an older status arrives late.
@@ -581,10 +576,7 @@ Page({
       // 状态球跟着设备的真实状态与音量走，而不是固定节奏地“演”。
       orbVars: this.orbVars(s)
     }, () => {
-      if (raw?.wifi?.provisioning === false && s.online && s.networkConfigured &&
-          this.isNetworkTarget(s.transport, s.ssid)) {
-        this.finishWifiSetup(s.ssid, s.transport)
-      } else if (this.data.wifiModal && !this.data.wifiSelected &&
+      if (this.data.wifiModal && !this.data.wifiSelected &&
           s.cellularAvailable && !baseHasCellular) {
         this.advanceWifiGuide(2, true)
       } else {
@@ -618,13 +610,14 @@ Page({
       this._guideIdentity = identity
     }
     if (product) this.setData({ product: product })
-    const fixed = this.voiceNames(dev.fixedVoices)
+    const fixed = this.voiceOptions(dev.fixedVoices)
     if (fixed.length) this.setData({ fixedVoices: fixed })
     if (dev.clones) this.applyClones(dev.clones, dev.voiceCapacity)
   },
 
-  voiceNames(list) {
-    return (list || []).map(item => (typeof item === 'string' ? item : (item && item.name) || '')).filter(Boolean)
+  voiceOptions(list) {
+    return (list || []).filter(Boolean).map(item => typeof item === 'string'
+      ? { id: '', name: item } : { id: item.id || '', name: item.name }).filter(item => item.name)
   },
 
   applyClones(list, capacity) {
@@ -649,7 +642,7 @@ Page({
     if (!clones && Array.isArray(payload.voices)) {
       clones = payload.voices.filter(v => v && !v.builtin)
       capacity = capacity || this.data.voiceCapacity
-      const fixed = payload.voices.filter(v => v && v.builtin).map(v => v.name).filter(Boolean)
+      const fixed = this.voiceOptions(payload.voices.filter(v => v && v.builtin))
       if (fixed.length) this.setData({ fixedVoices: fixed })
     }
     if (clones) this.applyClones(clones, capacity)
@@ -657,6 +650,7 @@ Page({
     if (payload.currentVoice) {
       this.setData({
         'status.currentVoice': payload.currentVoice,
+        'status.currentVoiceId': payload.currentVoiceId || '',
         voiceInitial: fmt.initial(payload.currentVoice),
         vmCurrent: payload.currentVoice,
         vmCurrentInitial: fmt.initial(payload.currentVoice)
@@ -707,6 +701,7 @@ Page({
       this.applyStatus(data)
       if (data.clones) this.applyClones(data.clones, data.voiceCapacity)
     } else if (type === 'wifi_state' && data) {
+      if (data.request != null && data.request !== this._wifiRequest) return
       const transport = data.transport || 'wifi'
       if (data.state === 'connected') {
         this.finishWifiSetup(data.ssid, transport)
@@ -718,7 +713,8 @@ Page({
         this.advanceWifiGuide(this.data.wifiNeedPassword ? 3 : 4, true)
       }
     } else if (type === 'voice_record' && data) {
-      if (!this.data.audioRecordPending) return
+      if (!this.data.audioRecordPending ||
+          (this._recordRequest && data.request != null && data.request !== this._recordRequest)) return
       const status = String(data.status || '')
       const rank = { starting: 1, prompt: 2, recording: 3, processing: 4, success: 5, failed: 5, cancelled: 5 }
       if (!rank[status] || rank[status] < (this._recordPhaseRank || 0)) return
@@ -744,24 +740,31 @@ Page({
           : (RECORD_FAIL[reason] || '录音失败，请检查网络后重试'))
       }
     } else if (type === 'reset' && data) {
+      if (!this._resetDoneResolve || (this._resetRequest != null && data.request !== this._resetRequest)) return
       const phase = String(data.phase || data.stage || '')
+      let stage = ''
       if (phase === 'checking' || phase === 'start') {
-        this.setData({ resetStage: '正在校验设备状态…' })
+        stage = '正在校验设备状态…'
       } else if (phase === 'deleting_cloud') {
-        this.setData({ resetStage: '正在删除云端复刻音色…' })
+        const progress = data.total > 0 ? '（' + (data.current || 0) + '/' + data.total + '）' : ''
+        stage = '正在删除云端复刻音色' + progress + '…'
       } else if (phase === 'clearing_local') {
-        this.setData({ resetStage: '正在清除本机复刻音色…' })
+        stage = '正在清除本机复刻音色…'
       } else if (phase === 'clearing_onboarding') {
-        this.setData({ resetStage: '正在清除设备引导进度…' })
+        stage = '正在清除设备引导进度…'
       } else if (phase === 'clearing_wifi') {
-        this.setData({ resetStage: '正在清除网络配置…' })
+        stage = '正在清除网络配置…'
       } else if (phase === 'rebooting' || phase === 'done') {
-        if (this._resetDoneResolve) this._resetDoneResolve({ ok: true })
+        this._resetDoneResolve({ ok: true })
         this._resetDoneResolve = null
       } else if (phase === 'failed') {
         const message = (data.error && data.error.message) || data.message || '恢复失败，请重试'
-        if (this._resetDoneResolve) this._resetDoneResolve({ ok: false, message: message })
+        this._resetDoneResolve({ ok: false, message: message })
         this._resetDoneResolve = null
+      }
+      if (stage && stage !== this.data.resetStage) {
+        this.setData({ resetStage: stage })
+        this.armResetTimeout()
       }
     } else if (type === 'disconnected') {
       if (this.data.resetting && this._resetDoneResolve) {
@@ -770,12 +773,12 @@ Page({
         return
       }
       if (this._leaving) return
-      this._leaving = true
+      this.stopStatusTimer()
       this.applyStatus(Object.assign({}, this.data.status, { online: false, state: 'offline' }))
-      this.toast('设备已断开')
-      const app = getApp()
-      if (app && app.clearBle) app.clearBle()
-      setTimeout(() => wx.redirectTo({ url: '/pages/connect/connect' }), 1200)
+      if (!this._guidePaused) {
+        wx.showToast({ title: '设备已断开', icon: 'none' })
+        this.returnToConnect()
+      }
     }
   },
 
@@ -799,23 +802,8 @@ Page({
     const dx = t.clientX - this._assistantStart.x
     const dy = t.clientY - this._assistantStart.y
     if (Math.abs(dx) + Math.abs(dy) > 4) this._assistantMoved = true
-    const info = windowInfo()
-    let menuBottom = (info.statusBarHeight || 20) + 46
-    try {
-      const menu = wx.getMenuButtonBoundingClientRect()
-      if (menu && menu.bottom) menuBottom = menu.bottom
-    } catch (e) {}
-
-    const winW = Number(info.windowWidth) || 390
-    const winH = Number(info.windowHeight) || 844
-    const size = winW * 100 / 750
-    const minX = 8
-    const minY = (this.data.statusBarHeight || 20) + 8
-    const maxX = Math.max(minX, winW - size - 8)
-    const maxY = Math.max(minY, winH - size - 8 - (this.data.safeBottom || 0))
     this.setData({
-      assistantX: Math.min(maxX, Math.max(minX, this._assistantStart.left + dx)),
-      assistantY: Math.min(maxY, Math.max(minY, this._assistantStart.top + dy)),
+      ...this.assistantPosition(this.data, this._assistantStart.left + dx, this._assistantStart.top + dy),
       assistantDragging: true
     })
   },
@@ -844,11 +832,21 @@ Page({
     if (!id || this._leaving) return
     store.setToy(id)
     this.setData({ toyPickerOpen: false })
+    await this.returnToConnect(id)
+  },
+
+  async returnToConnect(toy) {
+    if (this._leaving || this._unloaded) return
     this._leaving = true
-    if (this.client) { try { await this.client.close() } catch (err) {} }
-    const app = getApp()
-    if (app && app.clearBle) app.clearBle()
-    wx.reLaunch({ url: '/pages/connect/connect?toy=' + id })
+    this.stopStatusTimer()
+    try { await getApp().releaseBle(this.client) } catch (e) {}
+    if (this._unloaded) return
+    if (this._guidePaused) {
+      this._leaving = false
+      return
+    }
+    if (toy) wx.reLaunch({ url: '/pages/connect/connect?toy=' + toy })
+    else wx.redirectTo({ url: '/pages/connect/connect' })
   },
 
   toggleConsole() {
@@ -865,19 +863,26 @@ Page({
     this.setData({ expanded: false, assistDim: false }, () => this.syncRailDrift())
   },
 
-  // 滚到底部时把悬浮小助手淡出，避免它压住“恢复出厂”条。
+  // Use the actual header height. The scroll-view needs an explicit viewport.
   measureConsoleView() {
-    setTimeout(() => {
-      wx.createSelectorQuery().in(this)
-        .select('.console-scroll')
-        .boundingClientRect(rect => { if (rect && rect.height) this._consoleViewH = rect.height })
-        .exec()
+    if (!this.data.expanded || this._unloaded || this._guidePaused) return
+    clearTimeout(this._consoleMeasureTimer)
+    this._consoleMeasureTimer = setTimeout(() => {
+      const query = wx.createSelectorQuery().in(this)
+      query.select('.sheet-more.console').boundingClientRect()
+      query.select('.con-head').boundingClientRect()
+      query.exec(rects => {
+        const [consoleRect, head] = rects || []
+        if (!consoleRect || !head || !this.data.expanded || this._unloaded || this._guidePaused) return
+        const height = Math.floor(consoleRect.bottom - head.bottom)
+        if (height > 0 && height !== this.data.consoleHeight) this.setData({ consoleHeight: height })
+      })
     }, 620)
   },
 
   onConsoleScroll(e) {
     const d = e && e.detail ? e.detail : null
-    const viewH = this._consoleViewH || 0
+    const viewH = this.data.consoleHeight
     if (!d || !viewH) return
     // 只有内容真的能滚动、且滚到最底部附近时才淡出小助手。
     const scrollable = d.scrollHeight > viewH + 8
@@ -962,6 +967,7 @@ Page({
     if (step.manual === false) patch.manualOpen = false
     this.setData(patch, () => {
       this.syncRailDrift()
+      if (patch.expanded) this.measureConsoleView()
       setTimeout(() => this.measureGuide(index, revision), step.state === 'expanded' ? 560 : 380)
     })
   },
@@ -1102,23 +1108,26 @@ Page({
   },
 
   onPrimary() {
-    if (this.data.ctaDisabled) return
+    if (this.data.ctaDisabled || !this.client || this._chatPending) return
     const idle = this.data.status.state === 'idle' || this.data.status.state === 'offline'
     const firstChat = idle && this.waitingForFirstChat()
     const next = idle ? 'connecting' : 'idle'
     const prev = this.data.status.state
+    this._chatPending = true
+    this._statusRevision = (this._statusRevision || 0) + 1
     this.applyStatus(Object.assign({}, this.data.status, { state: next }))
-    if (!this.client) return
     this.client.request(idle ? 'chat_start' : 'chat_stop', {}).then(() => {
+      if (this._leaving || this._unloaded) return
       if (firstChat && this.data.guideKind === 'first' && this.data.guideStep === 2) {
         this._guideFirstChat = true
         this.showGuideStep(3)
       }
       setTimeout(() => this.refreshStatus(), 700)
     }).catch(err => {
-      this.applyStatus(Object.assign({}, this.data.status, { state: prev }))
+      if (this._leaving || this._unloaded) return
+      if (this.data.status.state === next) this.applyStatus(Object.assign({}, this.data.status, { state: prev }))
       this.toast(err.message || '设备暂不支持语音会话控制')
-    })
+    }).finally(() => { this._chatPending = false })
   },
 
   onTryVoice() {
@@ -1131,12 +1140,12 @@ Page({
       })
       return
     }
-    const name = this.data.status.currentVoice
-    if (name === '小智原声') {
+    const { currentVoice: name, currentVoiceId: id } = this.data.status
+    if (id === 'xiaozhi-native' || (!id && name === '小智原声')) {
       return this.toast('开始对话即可听到小智原声')
     }
     this.setData({ auditioning: true })
-    client.request('audition', { name: name }).then(result => {
+    client.request('audition', id ? { id } : { name }).then(result => {
       if (this._leaving || client !== this.client) return
       this.toast('正在试听 · ' + name)
       if (!result || !result.request) {
@@ -1172,16 +1181,18 @@ Page({
   },
 
   onSelectVoice(e) {
-    const name = e.currentTarget.dataset.voice
-    this.selectVoice(name)
+    const { voice, id } = e.currentTarget.dataset
+    this.selectVoice(voice, id)
   },
 
-  selectVoice(name) {
+  selectVoice(name, id) {
     if (!name || !this.client) return
-    this.client.request('set_voice', { name: name }).then(result => {
+    this.client.request('set_voice', id ? { id } : { name }).then(result => {
       const selected = (result && result.name) || name
+      this._statusRevision = (this._statusRevision || 0) + 1
       this.setData({
         'status.currentVoice': selected,
+        'status.currentVoiceId': result?.id || id || '',
         voiceInitial: fmt.initial(selected),
         vmCurrent: selected,
         vmCurrentInitial: fmt.initial(selected)
@@ -1471,16 +1482,26 @@ Page({
     }
     this._wifiTarget = ssid
     this._wifiTargetTransport = transport
+    this._wifiRequest = null
     this._wifiFirstSetup = !(this.data.status.networkConfigured ?? this.data.status.wifiConfigured)
     this.setData({ wifiConnecting: true, wifiError: '', guideHide: this.data.guideKind === 'wifi' })
     try {
-      if (cellular) await this.client.request('cellular_connect', {}, 16000)
-      else await this.client.request('wifi_connect', { ssid: ssid, password: this.data.wifiPassword })
+      const accepted = cellular ? await this.client.request('cellular_connect', {}, 16000)
+        : await this.client.request('wifi_connect', { ssid: ssid, password: this.data.wifiPassword })
       if (this._unloaded || !this.isNetworkTarget(transport, ssid)) return
+      const request = accepted?.request || null
+      this._wifiRequest = request
       // Allow time for DHCP, credential persistence and station rollback.
       this._wifiTimer = setTimeout(async () => {
-        await this.refreshStatus()
-        if (this.isNetworkTarget(transport, ssid)) {
+        if (request != null) {
+          try {
+            const status = await this.client.request('wifi_status', {}, 3000)
+            if (!this._unloaded && status?.result?.request === request) {
+              this.onBleEvent('wifi_state', status.result)
+            }
+          } catch (e) {}
+        }
+        if (!this._unloaded && request === this._wifiRequest && this.isNetworkTarget(transport, ssid)) {
           this._wifiTarget = ''
           this.setData({ wifiConnecting: false, wifiError: '设备响应超时，请重试' })
           this.advanceWifiGuide(this.data.wifiNeedPassword ? 3 : 4, true)
@@ -1526,8 +1547,8 @@ Page({
   },
 
   onVmUse(e) {
-    const name = e.currentTarget.dataset.name
-    this.selectVoice(name)
+    const { name, id } = e.currentTarget.dataset
+    this.selectVoice(name, id)
   },
 
   onVmRename(e) {
@@ -1540,17 +1561,26 @@ Page({
     this.setData({ editingValue: e.detail.value || '' })
   },
 
+  async editManagedVoice(op, data) {
+    const result = await this.client.request(op, Object.assign({ statusPoll: true }, data), 65000)
+    if (!result?.request) return result
+    const status = await audio.waitForVoiceOperation(this.client, result.request)
+    if (status === 'uncertain') throw new Error('音色操作结果尚未确认，请刷新音色列表')
+    if (status !== 'ok') throw new Error(RECORD_FAIL[status] || '音色操作失败，请重试')
+    return result
+  },
+
   async onVmRenameDone() {
     const id = this.data.editingId
     const value = (this.data.editingValue || '').trim()
-    if (!id || this._renaming) return
+    if (!id || !this.client || this._renaming) return
     if (!value) {
       this.setData({ editingId: '' })
       return
     }
     this._renaming = true
     try {
-      const res = await this.client.request('voice_rename', { id: id, name: value })
+      const res = await this.editManagedVoice('voice_rename', { id: id, name: value })
       if (res && res.clones) this.applyClones(res.clones)
       else {
         const clones = this.data.clones.map(c => (c.id === id ? Object.assign({}, c, { name: value, initial: fmt.initial(value) }) : c))
@@ -1578,23 +1608,19 @@ Page({
 
   async onVmConfirm() {
     const id = this.data.vmPendingId
-    if (!id) return
+    if (!id || !this.client || this._deletingVoice) return
+    this._deletingVoice = true
     try {
-      const item = this.data.clones.find(c => c.id === id)
-      const wasCurrent = !!item && item.name === this.data.vmCurrent
-      const res = await this.client.request('voice_delete', { id: id })
-      let clones = (res && res.clones) || this.data.clones.filter(c => c.id !== id)
+      const res = await this.editManagedVoice('voice_delete', { id: id })
+      const clones = res?.clones || this.data.clones.filter(c => c.id !== id)
       this.applyClones(clones)
-      if (wasCurrent) {
-        // 固件删除当前音色后会切回第一个内置音色；以设备返回的 voice_list 为准。
-        const fallback = this.data.fixedVoices[0] || '龙安欢'
-        this.setData({ vmCurrent: fallback, vmCurrentInitial: fmt.initial(fallback), 'status.currentVoice': fallback, voiceInitial: fmt.initial(fallback) })
-        this.refreshVoices()
-      }
+      this.refreshVoices()
       this.setData({ vmConfirm: false, vmPendingId: '', vmPendingName: '', vmError: '' })
       this.toast('已删除')
     } catch (e) {
       this.setData({ vmError: e.message || '删除失败，请重试' })
+    } finally {
+      this._deletingVoice = false
     }
   },
 
@@ -1622,7 +1648,7 @@ Page({
       audioError: '',
       audioHint: '请在提示后连续清晰朗读 10–15 秒，玩具最多录 20 秒。',
       audioRecordStatus: '点击“开始录制”，按提示连续说话',
-      audioTrim: 0
+      audioTrim: audio.MAX_SECONDS
     })
   },
 
@@ -1871,12 +1897,16 @@ Page({
       this.setData({
         audioFile: file.path || '',
         audioFileName: name,
+        audioTrim: audio.MAX_SECONDS,
         audioFileInfo: '已选择 · ' + size + ' · 生成时校验时长',
         audioDone: true,
         audioError: ''
       })
     }
     if (wx.chooseMessageFile) {
+      const app = getApp()
+      const client = this.client
+      app.filePickerClient = client
       wx.chooseMessageFile({
         count: 1,
         type: 'file',
@@ -1891,6 +1921,9 @@ Page({
           } else if (!/cancel/.test((err && err.errMsg) || '')) {
             this.setData({ audioError: '选择文件失败，请重试' })
           }
+        },
+        complete: () => {
+          if (app.filePickerClient === client) app.filePickerClient = null
         }
       })
     } else if (this.mock) {
@@ -1901,7 +1934,7 @@ Page({
   },
 
   onTrimChange(e) {
-    this.setData({ audioTrim: Number(e.detail.value || 0) })
+    this.setData({ audioTrim: fmt.clamp(Number(e.detail.value) || audio.MAX_SECONDS, audio.MIN_SECONDS, audio.MAX_SECONDS) })
   },
 
   async createVoice() {
@@ -1915,10 +1948,10 @@ Page({
     try {
       let pcm = null
       if (this.mock) {
-        pcm = audio.mockPcm(6)
+        pcm = audio.mockPcm(Math.min(6, this.data.audioTrim))
       } else {
         const buffer = await audio.readFile(this.data.audioFile)
-        pcm = audio.wavToPcm(buffer)
+        pcm = audio.wavToPcm(buffer, this.data.audioTrim)
       }
       this.setData({
         audioFileInfo: pcm.duration.toFixed(1) + ' 秒 · 16kHz 单声道',
@@ -1945,6 +1978,7 @@ Page({
   },
 
   openReset() {
+    if (this.data.resetting) return
     this.setData({ resetModal: true, resetInput: '', resetReady: false, resetError: '', resetStage: '', resetting: false })
   },
 
@@ -1958,34 +1992,54 @@ Page({
     this.setData({ resetInput: value, resetReady: value === '确定恢复出厂设置' })
   },
 
+  armResetTimeout() {
+    if (!this._resetDoneResolve) return
+    clearTimeout(this._resetTimeout)
+    // Ali may need several calls for each clone. Extend only when the reported
+    // phase or progress changes, so an interrupted operation still times out.
+    this._resetTimeout = setTimeout(() => {
+      const resolve = this._resetDoneResolve
+      this._resetDoneResolve = null
+      if (resolve) resolve({ ok: false, timeout: true })
+    }, 90000)
+  },
+
+  async pollResetStatus(request) {
+    const active = () => !this._unloaded && this._resetDoneResolve && this._resetRequest === request
+    if (!active()) return
+    try {
+      const data = await this.client.request('reset_status', {}, 1800)
+      if (active() && data?.request === request) this.onBleEvent('reset', data)
+    } catch (e) {}
+    if (active()) this._resetPollTimer = setTimeout(() => this.pollResetStatus(request), 650)
+  },
+
   async confirmReset() {
-    if (!this.data.resetReady || this.data.resetting) return
+    if (!this.data.resetReady || this.data.resetting || !this.client) return
     this.setData({ resetting: true, resetError: '', resetStage: '正在校验设备状态…' })
-    let timeoutId = null
     try {
       const done = new Promise(resolve => { this._resetDoneResolve = resolve })
-      await this.client.request('reset_factory', {})
-      this.setData({ resetStage: '已提交，等待设备确认…' })
-      const outcome = await Promise.race([
-        done,
-        new Promise(resolve => {
-          timeoutId = setTimeout(() => resolve({ ok: false, timeout: true }), 30000)
-        })
-      ])
-      if (!outcome || !outcome.ok) {
-        throw new Error(outcome && outcome.timeout ? '设备仍在处理或连接已断开，请重新连接查看结果' : (outcome.message || '恢复失败，请重试'))
+      const accepted = await this.client.request('reset_factory', { statusPoll: true })
+      if (this._unloaded) return
+      this.armResetTimeout()
+      if (accepted?.statusPoll === true && Number.isInteger(accepted.request)) {
+        this._resetRequest = accepted.request
+        this.pollResetStatus(accepted.request)
       }
-      this._leaving = true
+      const outcome = await done
+      if (this._unloaded) return
+      if (!outcome || !outcome.ok) {
+        throw new Error(outcome?.timeout ? '设备仍在处理或连接已断开，请重新连接查看结果' : (outcome?.message || '恢复失败，请重试'))
+      }
       this.setData({ resetModal: false, resetting: false, resetStage: '' })
-      this.toast('已恢复出厂设置')
-      const app = getApp()
-      if (app.clearBle) app.clearBle()
-      try { if (this.client) this.client.close() } catch (e) {}
-      setTimeout(() => wx.redirectTo({ url: '/pages/connect/connect' }), 1500)
+      wx.showToast({ title: '已恢复出厂设置', icon: 'success' })
+      await this.returnToConnect()
     } catch (e) {
-      this.setData({ resetting: false, resetStage: '', resetError: e.message || '恢复失败，请重试' })
+      if (!this._unloaded) this.setData({ resetting: false, resetStage: '', resetError: e.message || '恢复失败，请重试' })
     } finally {
-      if (timeoutId) clearTimeout(timeoutId)
+      clearTimeout(this._resetTimeout)
+      clearTimeout(this._resetPollTimer)
+      this._resetRequest = null
       this._resetDoneResolve = null
     }
   },

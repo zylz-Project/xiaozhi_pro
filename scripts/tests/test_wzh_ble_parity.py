@@ -22,6 +22,120 @@ class BleParityTests(unittest.TestCase):
                             str(path / 'test.cc'), '-o', str(path / 'test')], check=True)
             subprocess.run([str(path / 'test')], check=True, timeout=10)
 
+    def test_disconnected_session_cannot_continue_notifications_or_upload(self):
+        source = (ROOT / 'main/boards/common/wzh/wzh_ble_service.cc').read_text()
+        methods = '\n'.join(queue_function(source, name) for name in (
+            'void BleService::OnDisconnected(', 'bool BleService::IsCurrentSession(',
+            'void BleService::Notify(', 'bool BleService::NotifyFragment(', 'void BleService::ReleaseUpload(',
+            'void BleService::HandleUploadBegin(', 'void BleService::HandleUploadCancel('))
+        self.run_cpp(r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#define CONFIG_WZH_FACTORY_BLE 0
+#define ESP_LOGW(...) ((void)0)
+#define pdMS_TO_TICKS(ms) (ms)
+constexpr int MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2;
+constexpr int kMinPcmBytes = 160000, kMaxPcmBytes = 640000, kMaxChunkBytes = 2048;
+struct cJSON {};
+cJSON* cJSON_CreateObject() { static cJSON data; return &data; }
+void cJSON_AddNumberToObject(cJSON*, const char*, int) {}
+void cJSON_AddBoolToObject(cJSON*, const char*, bool) {}
+std::string JsonString(cJSON*, const char*) { return "clone"; }
+int JsonInt(cJSON*, const char*, int) { return kMinPcmBytes; }
+namespace voice_tts { bool IsValidVoiceName(const std::string&) { return true; } }
+bool VoiceManagementBusy() { return false; }
+int allocations = 0;
+void* heap_caps_malloc(size_t size, int) { ++allocations; return std::malloc(size); }
+enum class OnboardingEvent { kBleDisconnected };
+void NotifyOnboarding(OnboardingEvent) {}
+struct os_mbuf { std::string payload; };
+std::vector<std::string> fragments;
+size_t fail_at = 0;
+uint16_t g_tx_value_handle = 7;
+os_mbuf* ble_hs_mbuf_from_flat(const char* data, size_t length) {
+    static os_mbuf packet;
+    packet.payload.assign(data, length);
+    return &packet;
+}
+int ble_gatts_notify_custom(uint16_t conn, uint16_t attr, os_mbuf* packet) {
+    assert(conn == 3 && attr == g_tx_value_handle);
+    if (fail_at && fragments.size() == fail_at) return 3;
+    fragments.push_back(packet->payload);
+    return 0;
+}
+struct BleService {
+    std::mutex session_mutex_, tx_mutex_;
+    std::atomic<bool> started_{true};
+    std::atomic<uint16_t> conn_handle_{3}, mtu_{23};
+    std::atomic<uint32_t> rx_generation_{1};
+    uint32_t request_generation_ = 1;
+    bool mini_program_connected_ = true;
+    bool tx_needs_delimiter_ = false;
+    int wifi_result_ = 17;
+    uint8_t* upload_buffer_ = nullptr;
+    size_t upload_size_ = 0, upload_total_ = 0, upload_offset_ = 0;
+    std::string upload_name_;
+    void OnDisconnected();
+    bool IsCurrentSession(uint32_t) const;
+    void Notify(std::string_view, uint32_t);
+    bool NotifyFragment(std::string_view);
+    void ReleaseUpload();
+    void HandleUploadBegin(int, cJSON*);
+    void HandleUploadCancel(int);
+    void SendResponse(int, cJSON*) {}
+    void SendError(int, int, const char*) { assert(false); }
+};
+BleService ble;
+bool handoff = false;
+void vTaskDelay(int ms) {
+    assert(ms == 8);
+    if (handoff) {
+        handoff = false;
+        ble.OnDisconnected();
+        ble.conn_handle_.store(3); // Simulate the controller reusing a handle.
+    }
+}
+''' + methods + r'''
+int main() {
+    ble.HandleUploadBegin(1, nullptr);
+    assert(allocations == 1 && ble.upload_buffer_);
+    handoff = true;
+    ble.Notify(std::string(45, 'a'), 1);
+    assert(fragments.size() == 1 && fragments[0].size() == 20);
+    assert(!ble.upload_buffer_ && !ble.mini_program_connected_ && ble.wifi_result_ == 0);
+    ble.Notify("stale event", 1);
+    ble.HandleUploadBegin(2, nullptr);
+    assert(fragments.size() == 1 && allocations == 1 && !ble.upload_buffer_);
+    ble.request_generation_ = 2;
+    ble.HandleUploadBegin(1, nullptr);
+    assert(allocations == 2 && ble.upload_buffer_);
+    ble.request_generation_ = 1;
+    ble.HandleUploadCancel(3);
+    assert(ble.upload_buffer_);
+    ble.Notify("current event", 2);
+    assert(fragments.size() == 2 && fragments[1] == "current event");
+    fail_at = 3;
+    ble.Notify(std::string(40, 'b') + "\n", 2);
+    assert(fragments.size() == 3 && ble.tx_needs_delimiter_);
+    ble.Notify("not sent", 2); // The synchronization write failed too.
+    assert(fragments.size() == 3 && ble.tx_needs_delimiter_);
+    fail_at = 0;
+    ble.Notify("next event\n", 2);
+    assert(fragments.size() == 5 && fragments[3] == std::string("\0\n", 2));
+    assert(fragments[4] == "next event\n" && !ble.tx_needs_delimiter_);
+    ble.OnDisconnected();
+    assert(!ble.upload_buffer_);
+}
+''')
+
     def test_factory_discovery_keeps_the_existing_mini_program_name(self):
         source = (ROOT / 'main/boards/common/wzh/wzh_ble_service.cc').read_text()
         method = queue_function(source, 'void BleService::StartAdvertising(')
@@ -34,7 +148,7 @@ class BleParityTests(unittest.TestCase):
 #define CONFIG_WZH_FACTORY_BLE 1
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
-constexpr int BLE_HS_FOREVER = -1, BLE_HS_EALREADY = 2;
+constexpr int BLE_HS_FOREVER = -1, BLE_HS_EALREADY = 2, kAdvertisingRetryMs = 500;
 constexpr int BLE_HS_ADV_F_DISC_GEN = 1, BLE_HS_ADV_F_BREDR_UNSUP = 2, BLE_HS_ADV_TX_PWR_LVL_AUTO = 0;
 constexpr int BLE_GAP_CONN_MODE_UND = 0, BLE_GAP_DISC_MODE_GEN = 0;
 struct ble_hs_adv_fields {
@@ -45,12 +159,17 @@ struct ble_hs_adv_fields {
 };
 struct ble_gap_adv_params { int conn_mode, disc_mode; };
 std::string primary_name;
-bool factory_uuid = false;
-int duration = 0, result = 0;
+bool synchronized = true, advertising = false;
+int advertising_uuid = 0, response_result = 0, retry_ms = 0;
+int duration = 0, result = 0, attempts = 0;
+const int kServiceUuid = 2;
 const int& FactoryBleUuid() { static const int uuid = 1; return uuid; }
+bool ble_hs_synced() { return synchronized; }
+bool ble_gap_adv_active() { return advertising; }
 int ble_gap_adv_rsp_set_fields(const ble_hs_adv_fields* f) {
-    factory_uuid = f->num_uuids128 == 1 && f->uuids128 == &FactoryBleUuid();
-    return 0;
+    assert(f->num_uuids128 == 1 && f->uuids128_is_complete);
+    advertising_uuid = *f->uuids128;
+    return response_result;
 }
 int ble_gap_adv_set_fields(const ble_hs_adv_fields* f) {
     primary_name.assign(reinterpret_cast<const char*>(f->name), f->name_len);
@@ -59,6 +178,7 @@ int ble_gap_adv_set_fields(const ble_hs_adv_fields* f) {
 }
 int ble_gap_adv_start(int, void*, int timeout, ble_gap_adv_params*, void(*)(void*), void*) {
     duration = timeout;
+    ++attempts;
     return result;
 }
 struct BleService {
@@ -69,28 +189,49 @@ struct BleService {
     bool factory_adv_next_ = false;
     int own_addr_type_ = 0;
     static void GapEvent(void*) {}
+    void ScheduleAdvertising(uint32_t wait) { retry_ms = wait; }
     void StartAdvertising();
 };
 ''' + method + r'''
 int main() {
     BleService ble;
     ble.StartAdvertising();
-    assert(primary_name == "RedPanda-1234" && duration == 1500 && !factory_uuid);
+    assert(primary_name == "RedPanda-1234" && duration == 1500 && advertising_uuid == kServiceUuid);
     result = BLE_HS_EALREADY;
     ble.StartAdvertising();
     assert(ble.factory_adv_next_);
     result = 0;
     ble.StartAdvertising();
-    assert(primary_name == "WZH2-r-012345671234" && duration == 1500 && factory_uuid);
+    assert(primary_name == "WZH2-r-012345671234" && duration == 1500 &&
+           advertising_uuid == FactoryBleUuid());
     ble.conn_handle_ = 1;
     ble.StartAdvertising();
     assert(primary_name == "WZH2-r-012345671234" && !ble.factory_adv_next_);
     ble.conn_handle_ = 0xffff;
     ble.StartAdvertising();
-    assert(primary_name == "RedPanda-1234" && !factory_uuid);
+    assert(primary_name == "RedPanda-1234" && advertising_uuid == kServiceUuid);
     ble.factory_adv_name_ = {};
     ble.StartAdvertising();
     assert(primary_name == "RedPanda-1234" && duration == BLE_HS_FOREVER);
+    const int before = attempts;
+    synchronized = false;
+    ble.StartAdvertising();
+    synchronized = true;
+    advertising = true;
+    ble.StartAdvertising();
+    advertising = false;
+    assert(attempts == before);
+    response_result = 5;
+    ble.StartAdvertising();
+    assert(attempts == before && retry_ms == kAdvertisingRetryMs);
+    response_result = 0;
+    retry_ms = 0;
+    result = 5;
+    ble.StartAdvertising();
+    assert(attempts == before + 1 && retry_ms == kAdvertisingRetryMs);
+    result = 0;
+    ble.StartAdvertising();
+    assert(attempts == before + 2 && advertising_uuid == kServiceUuid);
 }
 ''')
 

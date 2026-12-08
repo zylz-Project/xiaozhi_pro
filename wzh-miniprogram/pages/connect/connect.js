@@ -4,6 +4,7 @@ const MockClient = require('../../services/mock')
 const products = require('../../services/products')
 const store = require('../../services/store')
 const fmt = require('../../utils/format')
+const { readViewport } = require('../../utils/window')
 
 // 最近设备在扫描列表置顶，由用户点选。
 const LAST_KEY = 'panda-last-device'
@@ -40,20 +41,6 @@ function isDevtools() {
   // Only the simulator gets the mock transport. PC WeChat must still try real
   // Bluetooth so a desktop session cannot silently mask a broken device link.
   return p === 'devtools'
-}
-
-function windowInfo() {
-  try {
-    if (wx.getWindowInfo) return wx.getWindowInfo()
-    return wx.getSystemInfoSync()
-  } catch (e) { return { statusBarHeight: 20 } }
-}
-
-function safeAreaBottom(info) {
-  const h = Number(info.windowHeight) || 0
-  const safe = info.safeArea
-  if (!h || !safe || typeof safe.bottom !== 'number') return 0
-  return Math.max(0, Math.round(h - safe.bottom))
 }
 
 function readLast() {
@@ -119,7 +106,7 @@ Page({
   },
 
   onLoad(options) {
-    const info = windowInfo()
+    const { statusBarHeight, safeBottom } = readViewport()
     const picked = options && options.toy ? products.normalizeId(options.toy) : ''
     const toy = products.get(picked || store.getToy())
     this.mock = false
@@ -131,8 +118,8 @@ Page({
     this.lastDevice = readLast()
     this._guidePending = null
     this.setData({
-      statusBarHeight: info.statusBarHeight || 20,
-      safeBottom: safeAreaBottom(info),
+      statusBarHeight,
+      safeBottom,
       heroIcon: toy.icon,
       isDevtools: isDevtools(),
       activeToy: picked,
@@ -146,14 +133,16 @@ Page({
 
   onShow() {
     this._visible = true
+    const { statusBarHeight, safeBottom } = readViewport()
+    this.setData({ statusBarHeight, safeBottom })
     this.startScan()
   },
 
   onHide() {
     this._visible = false
     ++this._scanId
-    if (this.client && this.client.stopScan) this.client.stopScan()
-    this.setData({ scanning: false })
+    this.releaseUnclaimedClient()
+    this.setData({ scanning: false, connecting: false })
   },
 
   onUnload() {
@@ -161,9 +150,14 @@ Page({
     this._visible = false
     ++this._scanId
     if (this._guideTimer) clearTimeout(this._guideTimer)
-    if (this.client && !this.connected) {
-      try { this.client.close() } catch (e) {}
-    }
+    this.releaseUnclaimedClient()
+  },
+
+  releaseUnclaimedClient() {
+    if (!this.client || this.connected) return
+    const client = this.client
+    this.client = null
+    Promise.resolve(client.close()).catch(() => {})
   },
 
   getClient() {
@@ -205,7 +199,7 @@ Page({
     const all = list || this.data.devices || []
     const active = this.data.activeToy
     const name = this.data.activeName
-    const visible = active ? all.filter(d => d.product === active) : all
+    const visible = active ? all.filter(d => d.product === active || !d.product) : all
     const lastFound = visible.some(d => d.isLast)
     this.setData({
       devices: all,
@@ -251,7 +245,8 @@ Page({
     this.setData({ scanning: true, error: '', demoAvailable: false, bleLabel: this.mock ? '演示模式' : '正在准备蓝牙' })
     this.renderDevices([])
     try {
-      if (client.stopScan) await client.stopScan()
+      if (restart) await client.close()
+      else if (client.stopScan) await client.stopScan()
       if (!current()) return
       this.setData({ bleLabel: this.mock ? '演示模式' : '正在寻找附近设备' })
       const list = await client.scan(undefined, partial => show(partial, true))
@@ -277,33 +272,47 @@ Page({
     if (this.data.connecting) return
     const id = e.currentTarget.dataset.id
     const item = this.data.devices.find(d => d.deviceId === id)
-    if (!item) return
+    if (!item || !item.live) return
     this.connectTo(item)
   },
 
   async connectTo(item) {
     if (!item || !this._visible || this.data.connecting) return
+    const app = getApp()
     const client = this.client || this.getClient()
-    ++this._scanId
+    const connectId = ++this._scanId
+    const current = () => this._visible && !this._unloaded && connectId === this._scanId
     this.setData({ scanning: false, connecting: true, connectingName: item.name, error: '' })
     try {
       const res = await client.connect(item.deviceId, item)
-      if (this._unloaded) {
+      if (!current()) {
         await client.close()
         return
       }
       const product = products.detectProduct(res.device || item)
       store.setToy(product.id)
       writeLast({ deviceId: item.deviceId, name: item.name, product: product.id, identity: res.device && res.device.identity })
-      const app = getApp()
       app.setBle(client, this.mock)
       app.globalData.toy = product.id
       app.globalData.lastStatus = res.status || null
       this.connected = true
-      wx.redirectTo({ url: '/pages/device/device?toy=' + product.id })
+      await new Promise((resolve, reject) => {
+        wx.redirectTo({
+          url: '/pages/device/device?toy=' + product.id,
+          success: resolve,
+          fail: () => reject(new Error('无法打开设备详情，请重试'))
+        })
+      })
     } catch (err) {
-      try { await client.close() } catch (e) {}
-      if (this._unloaded) return
+      try {
+        if (app.globalData.ble === client) {
+          this.connected = false
+          await app.releaseBle(client)
+        } else {
+          await client.close()
+        }
+      } catch (e) {}
+      if (!current()) return
       this.setData({
         connecting: false,
         error: err.message || '连接失败，请重试'

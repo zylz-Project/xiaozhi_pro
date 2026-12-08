@@ -1,10 +1,12 @@
 #include "wzh_factory_reset.h"
 
+#include <esp_log.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <nvs.h>
+#include <algorithm>
 
 #include "board.h"
 #include "ssid_manager.h"
@@ -34,6 +36,18 @@ bool ClearOnboarding() {
         result = nvs_commit(handle);
     nvs_close(handle);
     return (result == ESP_OK || result == ESP_ERR_NVS_NOT_FOUND) && ResetOnboardingProgress();
+}
+
+bool ClearSavedNetworks() {
+    auto& networks = SsidManager::GetInstance();
+    auto previous = networks.GetSsidList();
+    const bool wifi_cleared = networks.ClearChecked();
+    const bool cleared = wifi_cleared && Board::GetInstance().ClearNetworkPreference();
+    if (wifi_cleared && !cleared && !networks.RestoreListChecked(previous))
+        ESP_LOGE("WzhReset", "Cannot restore Wi-Fi credentials after reset failed");
+    for (auto& entry : previous)
+        std::fill(entry.password.begin(), entry.password.end(), '\0');
+    return cleared;
 }
 }  // namespace
 
@@ -84,10 +98,7 @@ void FactoryReset::RunReset() {
         }
     };
     operations.clear_onboarding = ClearOnboarding;
-    operations.clear_wifi = []() {
-        return Board::GetInstance().ClearNetworkPreference() &&
-               SsidManager::GetInstance().ClearChecked();
-    };
+    operations.clear_wifi = ClearSavedNetworks;
     operations.report = [this](const FactoryResetPolicy::Progress& progress) {
         std::lock_guard<std::mutex> lock(mutex_);
         switch (progress.phase) {
@@ -129,14 +140,17 @@ void FactoryReset::RunReset() {
 void FactoryReset::FactoryResetStatus(cJSON* out) {
     std::string phase, error_code;
     size_t current, total;
+    uint32_t request;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         phase = reset_phase_;
         error_code = reset_error_;
         current = reset_current_;
         total = reset_total_;
+        request = reset_request_;
     }
     cJSON_AddBoolToObject(out, "ok", true);
+    cJSON_AddNumberToObject(out, "request", request);
     cJSON_AddStringToObject(out, "phase", phase.c_str());
     cJSON_AddNumberToObject(out, "current", current);
     cJSON_AddNumberToObject(out, "total", total);
@@ -170,7 +184,7 @@ void FactoryReset::FactoryResetStatus(cJSON* out) {
     }
 }
 
-bool FactoryReset::StartFactoryReset(std::string& code, std::string& message) {
+bool FactoryReset::StartFactoryReset(std::string& code, std::string& message, uint32_t* request) {
     bool expected = false;
     if (!reset_running_.compare_exchange_strong(expected, true)) {
         code = "RESET_BUSY";
@@ -190,21 +204,30 @@ bool FactoryReset::StartFactoryReset(std::string& code, std::string& message) {
         message = "设备正在忙，请稍后重试";
         return false;
     }
+    uint32_t started_request;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         reset_phase_ = "checking";
         reset_error_.clear();
         reset_current_ = reset_total_ = 0;
+        started_request = ++reset_request_;
     }
     if (xTaskCreate(ResetTask, "wzh_reset", 12288, this, 2, nullptr) != pdPASS) {
-        voice_tts::EndVoiceReset();
-        reset_running_.store(false);
-        if (options_.end_factory_reset)
-            options_.end_factory_reset();
         code = "RESET_UNAVAILABLE";
         message = "设备忙，请稍后重试";
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reset_phase_ = "failed";
+            reset_error_ = code;
+        }
+        voice_tts::EndVoiceReset();
+        if (options_.end_factory_reset)
+            options_.end_factory_reset();
+        reset_running_.store(false);
         return false;
     }
+    if (request)
+        *request = started_request;
     code.clear();
     message.clear();
     return true;

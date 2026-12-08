@@ -178,7 +178,7 @@ public:
     bool IsExternalVoicePreviewActive()const{return external_voice_preview_active_.load();}
     bool HandleConversationUnavailable();
     void ServiceWakeWordRearm(){audio_service_.wake=true;}
-    void ToggleConversation();void HandleToggleConversationEvent();
+    void ToggleConversation();void StartConversation();void HandleToggleConversationEvent(bool toggle=true);
     void ContinueOpenAudioChannel(ListeningMode);void StartListeningAudio();void SetListeningMode(ListeningMode);
     bool FlushEarlyAudio(uint32_t);void ClearEarlyAudio();
     void StopInteraction(bool play_exit_sound=false);
@@ -327,7 +327,7 @@ int main(){
     def application(self, preview=False):
         source=(ROOT/'main/application.cc').read_text()
         methods='\n'.join(queue_function(source,'void Application::'+name+'(') for name in [
-            'ToggleConversation','HandleToggleConversationEvent','ContinueOpenAudioChannel',
+            'ToggleConversation','StartConversation','HandleToggleConversationEvent','ContinueOpenAudioChannel',
             'StopInteraction','StartListeningAudio','SetListeningMode','ClearEarlyAudio'])
         methods += '\n' + '\n'.join(queue_function(source,'bool Application::'+name+'(') for name in [
             'HandleConversationUnavailable','FlushEarlyAudio'])
@@ -679,6 +679,24 @@ int main(){
     assert(app.state==kDeviceStateListening&&app.protocol.opens==1);
     board.maintenance=true;app.ToggleConversation();app.Drain();
     assert(app.state==kDeviceStateIdle&&!app.protocol.opened);
+}
+''')
+
+    def test_explicit_start_cannot_toggle_an_existing_conversation_or_undo_a_stop(self):
+        self.run_cpp(self.application()+r'''
+int main(){
+    Application app;app.Install();
+    app.StartConversation();
+    app.Button(); // Physical start wins before the scheduled phone request runs.
+    app.Drain();
+    assert(app.state==kDeviceStateListening&&app.protocol.opens==1&&app.protocol.closes==0);
+    app.StartConversation();app.Drain();
+    assert(app.state==kDeviceStateListening&&app.protocol.closes==0);
+    app.Button();app.Drain();assert(app.state==kDeviceStateIdle&&app.protocol.closes==1);
+    app.StartConversation();app.StopInteraction();app.Drain();
+    assert(app.state==kDeviceStateIdle&&app.protocol.opens==1);
+    app.StartConversation();app.StartConversation();app.Drain();
+    assert(app.state==kDeviceStateListening&&app.protocol.opens==2);
 }
 ''')
 

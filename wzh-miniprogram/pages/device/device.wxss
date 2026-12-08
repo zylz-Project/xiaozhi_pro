@@ -181,7 +181,7 @@
     height: 1623.08rpx;
     overflow: hidden;
     border-radius: 103.85rpx;
-    isolation: isolate;
+    z-index: 0;
     background: var(--wall-1, #f7eadb);
     box-shadow:
       0 80.77rpx 173.08rpx -73.08rpx rgba(55,35,18,.46),
@@ -272,8 +272,12 @@
   /* Wallpaper */
   .wallpaper {
     position: absolute;
-    inset: 0;
-    z-index: -2;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 0;
+    pointer-events: none;
     overflow: hidden;
     background:
       radial-gradient(115% 76% at 18% 0%, var(--wall-glow, #fff6e8) 0%, rgba(255,246,232,0) 56%),
@@ -988,8 +992,8 @@
     animation: sheetIn .34s cubic-bezier(.2,.8,.2,1) both;
   }
   .phone.expanded .sheet-more.console {
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
     overflow: hidden;
     padding: 0;
   }
@@ -1125,16 +1129,23 @@
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
-  .con-actions { display: flex; align-items: center; gap: 11.54rpx; flex: 0 0 auto; }
-  .con-manual {
-    display: inline-flex;
-    flex: 0 0 max-content;
-    max-width: 190rpx;
-    width: max-content !important;
-    margin: 0 !important;
+  .con-actions {
+    display: grid;
+    grid-template-columns: 84.62rpx 166rpx 84.62rpx;
     align-items: center;
     gap: 11.54rpx;
+  }
+  .console .con-actions > button {
+    box-sizing: border-box;
+    width: 100% !important;
+    min-width: 0 !important;
+    margin: 0 !important;
     height: 84.62rpx;
+  }
+  .con-manual {
+    display: flex;
+    align-items: center;
+    gap: 11.54rpx;
     padding: 0 17.31rpx 0 11.54rpx;
     border: 1.92rpx solid rgba(255,255,255,.58);
     border-radius: 30.77rpx;
@@ -1163,9 +1174,6 @@
   .con-close {
     display: grid;
     place-items: center;
-    flex: 0 0 84.62rpx;
-    width: 84.62rpx;
-    height: 84.62rpx;
     border: 1.92rpx solid rgba(255,255,255,.58);
     border-radius: 50%;
     color: var(--ink-2);
@@ -1353,9 +1361,9 @@
   .console { padding-bottom: 0; }
   .console button { font: inherit; }
   .con-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
     gap: 23.08rpx;
     padding: 1.92rpx 0 7.69rpx;
   }
@@ -1397,6 +1405,13 @@
     font-size: 19.23rpx;
     line-height: 1.15;
     color: var(--ink-2);
+  }
+  .con-eyebrow,
+  .con-title,
+  .con-sub {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
   .con-mic {
     display: grid;
@@ -3767,16 +3782,13 @@
 
 
 /* ---------- mini program shell ---------- */
-/* The native scroll-view caches its viewport when it is created. While the
-   sheet slides up its flex height is still small, so the lower half of the
-   console stays unpainted. Give it an explicit height instead of flex:1. */
-.console-scroll { flex: none; height: calc(100vh - var(--menu-bottom, 86px) - 8px - 12rpx - 131rpx - var(--safe-bottom, 0px)); }
+/* Fill the grid row until the page measures the scroll-view in pixels. */
+.console-scroll { width: 100%; min-width: 0; height: 100%; }
 page { width: 100%; height: 100%; overflow: hidden; }
 .page, .stage, .phone-col, .phone-label, .under { display: none !important; }
-.phone { width: 100vw; height: 100vh; border-radius: 0; box-shadow: none; --sheet-h: 654rpx; }
+.phone { width: 100%; height: var(--window-height, 100vh); border-radius: 0; box-shadow: none; --sheet-h: 654rpx; -webkit-text-size-adjust: 100%; }
 .sheet { top: auto; height: var(--sheet-h); bottom: 12rpx; }
 .phone.expanded .sheet { top: 108rpx; height: auto; bottom: 12rpx; }
-.phone.expanded .sheet-more.console { display: flex; }
 .manual-sheet { top: 108rpx; bottom: 12rpx; }
 .manual-frame { display: block; width: 100%; height: 100%; }
 button { padding: 0; margin: 0; background: transparent; border: 0; line-height: inherit; font-size: inherit; color: inherit; text-align: inherit; overflow: visible; }
@@ -3793,7 +3805,7 @@ input { border: 0; outline: none; }
 .tx-p { display: block; margin: 1em 0; }
 .tx-h1, .tx-h2, .tx-h3, .tx-h4 { display: block; margin: .6em 0; font-weight: 650; }
 .tx-label { display: block; }
-.wifi-modal .modal-card { max-height: 84vh; }
+.wifi-modal .modal-card { max-height: calc(var(--window-height, 100vh) * .84); }
 .wifi-body, .wifi-options { display: flex; flex-direction: column; gap: 10rpx; }
 .wifi-current { display: flex; align-items: center; gap: 10rpx; padding: 10rpx 12rpx; border: 1rpx solid var(--card-border); border-radius: 14rpx; background: var(--card-bg); }
 .wifi-current .ico { width: 16rpx; height: 16rpx; color: var(--accent-deep); }
@@ -3852,13 +3864,10 @@ input { border: 0; outline: none; }
 
 /* fixed rail drift is driven from device.js via scroll-left (drag + auto-drift). */
 
-.con-head-main { flex: 1; min-width: 0; }
+.con-head-main { min-width: 0; }
 .con-guide {
   display: grid;
   place-items: center;
-  flex: 0 0 84.62rpx;
-  width: 84.62rpx;
-  height: 84.62rpx;
   overflow: hidden;
   border: 1.92rpx solid rgba(255,255,255,.58);
   border-radius: 50%;
@@ -3950,20 +3959,20 @@ input { border: 0; outline: none; }
 /* The web prototype assumed a 390x844 artboard with a 18px status bar.
    On a phone the status bar is taller; anchor brand/orb/expanded sheet to it. */
 .brand { top: calc(var(--safe-top, 34.62rpx) + 34px); }
-.orb-wrap { top: calc(var(--safe-top, 34.62rpx) + 78px); }
+.phone {
+  --sheet-bottom: calc(12px + var(--safe-bottom, 0px));
+  --orb-top: calc(var(--safe-top, 34.62rpx) + 78px);
+  --orb-space: max(0px, calc(var(--window-height, 100vh) - var(--orb-top) - var(--sheet-h) - var(--sheet-bottom) - 8px));
+}
+.orb-wrap { top: var(--orb-top); height: min(565.38rpx, var(--orb-space)); }
+.orb-wrap .orb { width: min(511.54rpx, var(--orb-space)); height: min(511.54rpx, var(--orb-space)); }
+.orb .panda { max-width: 62.1%; max-height: 62.1%; }
 .phone.expanded .sheet { top: calc(var(--safe-top, 34.62rpx) + 38px); }
 .manual-sheet { top: calc(var(--safe-top, 34.62rpx) + 38px); }
-.sheet { bottom: calc(12px + var(--safe-bottom, 0px)); }
+.sheet { bottom: var(--sheet-bottom); }
 .manual-sheet { bottom: calc(12px + var(--safe-bottom, 0px)); }
 
 
-
-/* ---------- WeChat renderer stacking fix ---------- */
-/* The DevTools/WeChat renderer paints the page and .phone backgrounds above a
-   negative-z-index .wallpaper child, hiding every sibling. Keep the wallpaper
-   as the bottom layer and make the two opaque backgrounds transparent. */
-page { background: transparent; }
-.phone { isolation: auto; background: transparent; }
 
 /* ---------- company brand + three-toy entry ---------- */
 .brand {
@@ -4018,7 +4027,7 @@ page { background: transparent; }
 .brand-chev { flex: 0 0 18rpx; width: 18rpx; height: 18rpx; margin-left: 2rpx; opacity: .34; }
 
 .toy-modal { z-index: 26; }
-.toy-modal .modal-card { max-height: 76vh; }
+.toy-modal .modal-card { max-height: calc(var(--window-height, 100vh) * .76); }
 .toy-body { display: flex; flex-direction: column; gap: 12rpx; }
 .toy-option {
   display: flex;
@@ -4300,7 +4309,7 @@ page { background: transparent; }
   right: 20rpx;
   top: calc(var(--menu-bottom, 86px) + 8px);
 }
-.manual-body { padding: calc(var(--safe-top, 34.62rpx) + 14px) 0 calc(30rpx + var(--safe-bottom, 0px)); }
+.manual-body { min-height: 0; height: 100%; padding: calc(var(--safe-top, 34.62rpx) + 14px) 0 calc(30rpx + var(--safe-bottom, 0px)); }
 .mn-page {
   padding: 0 26.92rpx 44rpx;
   color: var(--ink);

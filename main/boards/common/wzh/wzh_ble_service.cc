@@ -62,6 +62,7 @@ namespace {
 const char* const kTag = "WzhBle";
 
 constexpr uint16_t kPreferredMtu = 247;
+constexpr uint32_t kAdvertisingRetryMs = 500;
 struct RxFragment {
     uint32_t generation;
     uint8_t bytes[512];
@@ -177,6 +178,8 @@ const char* StateName(DeviceState state) {
 }
 
 const char* SignalText(int rssi) {
+    if (rssi >= 0)
+        return "未获取";
     if (rssi >= -55)
         return "强";
     if (rssi >= -70)
@@ -185,6 +188,8 @@ const char* SignalText(int rssi) {
 }
 
 int SignalBars(int rssi) {
+    if (rssi >= 0)
+        return 0;
     if (rssi >= -55)
         return 4;
     if (rssi >= -67)
@@ -236,11 +241,18 @@ struct WifiConnectArgs {
     std::string ssid;
     std::string password;
     uint32_t generation;
+    int request;
     bool cellular;
 };
 
-struct VoiceWatchArgs {
+struct SessionWatchArgs {
     wzh::BleService* service;
+    uint32_t generation;
+    uint32_t request;
+};
+
+struct VoiceWatchArgs {
+    SessionWatchArgs session;
     std::string name;
 };
 
@@ -361,6 +373,15 @@ bool BleService::Prepare() {
         worker_ = nullptr;
         return false;
     }
+    advertising_callout_ready_ =
+        ble_npl_callout_init(
+            &advertising_callout_, nimble_port_get_dflt_eventq(),
+            [](ble_npl_event* event) {
+                static_cast<BleService*>(ble_npl_event_get_arg(event))->StartAdvertising();
+            },
+            this) == 0;
+    if (!advertising_callout_ready_)
+        ESP_LOGW(kTag, "BLE 广播重试定时器创建失败");
     prepared_ = true;
     ESP_LOGI(kTag, "BLE 控制器已预初始化");
     return true;
@@ -403,8 +424,12 @@ void BleService::HostTask(void*) {
 
 void BleService::OnReset(int reason) {
     ESP_LOGW(kTag, "NimBLE 复位，reason=%d", reason);
-    if (g_instance && g_instance->conn_handle_.load() != 0xFFFF)
-        g_instance->OnDisconnected();
+    if (auto* self = g_instance) {
+        if (self->advertising_callout_ready_)
+            ble_npl_callout_stop(&self->advertising_callout_);
+        if (self->conn_handle_.load() != 0xFFFF)
+            self->OnDisconnected();
+    }
 }
 
 void BleService::OnSync() {
@@ -421,33 +446,42 @@ void BleService::OnSync() {
         ESP_LOGE(kTag, "BLE 地址类型推断失败: %d", rc);
         return;
     }
-    self->StartAdvertising();
+    self->ScheduleAdvertising();
+}
+
+void BleService::ScheduleAdvertising(uint32_t delay_ms) {
+    if (!advertising_callout_ready_) {
+        if (delay_ms == 0)
+            StartAdvertising();
+        return;
+    }
+    const auto ticks = std::max<ble_npl_time_t>(1, ble_npl_time_ms_to_ticks32(delay_ms));
+    if (ble_npl_callout_reset(&advertising_callout_, ticks) != BLE_NPL_OK)
+        ESP_LOGW(kTag, "BLE 广播重试定时器启动失败");
 }
 
 void BleService::StartAdvertising() {
-    if (!started_.load() || conn_handle_.load() != 0xFFFF)
+    if (!started_.load() || conn_handle_.load() != 0xFFFF || !ble_hs_synced() ||
+        ble_gap_adv_active())
         return;
 
     ble_hs_adv_fields fields = {};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     std::string_view name = adv_name_;
     int duration = BLE_HS_FOREVER;
+    ble_hs_adv_fields response = {};
+    response.uuids128 = &kServiceUuid;
+    response.num_uuids128 = 1;
+    response.uuids128_is_complete = 1;
 #if CONFIG_WZH_FACTORY_BLE
     if (!factory_adv_name_.empty()) {
         // Both scanners expect their full product name in the primary packet.
         // Alternate names on the same address; either client uses the same GATT host.
         duration = 1500;
-        if (factory_adv_next_)
-            name = factory_adv_name_;
-        ble_hs_adv_fields response = {};
         if (factory_adv_next_) {
+            name = factory_adv_name_;
             response.uuids128 = &FactoryBleUuid();
-            response.num_uuids128 = 1;
-            response.uuids128_is_complete = 1;
         }
-        const int rc = ble_gap_adv_rsp_set_fields(&response);
-        if (rc != 0)
-            ESP_LOGW(kTag, "BLE 扫描响应设置失败: %d", rc);
     }
 #endif
     fields.name = reinterpret_cast<const uint8_t*>(name.data());
@@ -456,9 +490,13 @@ void BleService::StartAdvertising() {
     fields.tx_pwr_lvl_is_present = 1;
     fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
 
-    int rc = ble_gap_adv_set_fields(&fields);
+    int rc = ble_gap_adv_rsp_set_fields(&response);
+    if (rc == 0)
+        rc = ble_gap_adv_set_fields(&fields);
     if (rc != 0) {
         ESP_LOGW(kTag, "BLE 广播字段设置失败: %d", rc);
+        ScheduleAdvertising(kAdvertisingRetryMs);
+        return;
     }
 
     ble_gap_adv_params params = {};
@@ -467,6 +505,7 @@ void BleService::StartAdvertising() {
     rc = ble_gap_adv_start(own_addr_type_, nullptr, duration, &params, GapEvent, this);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGW(kTag, "BLE 广播启动失败: %d", rc);
+        ScheduleAdvertising(kAdvertisingRetryMs);
     } else if (rc == 0) {
 #if CONFIG_WZH_FACTORY_BLE
         if (!factory_adv_name_.empty()) {
@@ -479,17 +518,22 @@ void BleService::StartAdvertising() {
 }
 
 void BleService::OnDisconnected() {
+    {
+        std::lock_guard lock(session_mutex_);
+        conn_handle_.store(0xFFFF);
+        rx_generation_.fetch_add(1);
+        tx_needs_delimiter_ = false;
+        ReleaseUpload();
+        wifi_result_ = {};
+    }
 #if CONFIG_WZH_FACTORY_BLE
     ResetFactoryBleConnection();
     factory_adv_next_ = false;
 #endif
-    conn_handle_.store(0xFFFF);
-    rx_generation_.fetch_add(1);
     if (mini_program_connected_) {
         mini_program_connected_ = false;
         NotifyOnboarding(OnboardingEvent::kBleDisconnected);
     }
-    ResetSession();
 }
 
 int BleService::GapEvent(struct ble_gap_event* event, void* arg) {
@@ -500,20 +544,21 @@ int BleService::GapEvent(struct ble_gap_event* event, void* arg) {
     switch (event->type) {
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
+                std::lock_guard lock(self->session_mutex_);
                 self->mtu_.store(23);
                 self->conn_handle_.store(event->connect.conn_handle);
                 ESP_LOGI(kTag, "手机已连接，conn=%u", event->connect.conn_handle);
             } else {
-                self->StartAdvertising();
+                self->ScheduleAdvertising();
             }
             break;
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGI(kTag, "手机断开，reason=%d", event->disconnect.reason);
             self->OnDisconnected();
-            self->StartAdvertising();
+            self->ScheduleAdvertising();
             break;
         case BLE_GAP_EVENT_ADV_COMPLETE:
-            self->StartAdvertising();
+            self->ScheduleAdvertising();
             break;
         case BLE_GAP_EVENT_MTU:
             self->mtu_.store(event->mtu.value);
@@ -608,10 +653,7 @@ void BleService::WorkerTask(void* arg) {
     }
 }
 
-void BleService::ResetSession() { ReleaseUpload(); }
-
 void BleService::ReleaseUpload() {
-    std::lock_guard<std::mutex> lock(upload_mutex_);
     if (upload_buffer_ != nullptr) {
         free(upload_buffer_);
         upload_buffer_ = nullptr;
@@ -622,12 +664,13 @@ void BleService::ReleaseUpload() {
     upload_name_.clear();
 }
 
-void BleService::Notify(std::string_view payload) {
-    const auto generation =
-        xTaskGetCurrentTaskHandle() == worker_ ? request_generation_ : rx_generation_.load();
-    std::lock_guard<std::mutex> lock(tx_mutex_);
-    const uint16_t conn = conn_handle_.load();
-    if (!started_.load() || conn == 0xFFFF || generation != rx_generation_.load())
+bool BleService::IsCurrentSession(uint32_t generation) const {
+    return started_.load() && conn_handle_.load() != 0xFFFF && generation == rx_generation_.load();
+}
+
+void BleService::Notify(std::string_view payload, uint32_t generation) {
+    std::lock_guard tx_lock(tx_mutex_);
+    if (!IsCurrentSession(generation))
         return;
 
     uint16_t mtu = mtu_.load();
@@ -638,18 +681,21 @@ void BleService::Notify(std::string_view payload) {
         fragment = 20;
 
     for (size_t offset = 0; offset < payload.size(); offset += fragment) {
-        if (generation != rx_generation_.load() || conn != conn_handle_.load())
-            break;
-        size_t length = std::min(fragment, payload.size() - offset);
-        struct os_mbuf* om = ble_hs_mbuf_from_flat(payload.data() + offset, length);
-        if (om == nullptr) {
-            ESP_LOGW(kTag, "BLE 通知缓冲不足");
-            break;
-        }
-        int rc = ble_gatts_notify_custom(conn, g_tx_value_handle, om);
-        if (rc != 0) {
-            ESP_LOGW(kTag, "BLE 通知失败: %d", rc);
-            break;
+        const size_t length = std::min(fragment, payload.size() - offset);
+        {
+            // GAP callbacks publish the connection and generation under this
+            // lock. Keep the handle valid through this notification attempt.
+            std::lock_guard session_lock(session_mutex_);
+            if (!IsCurrentSession(generation))
+                return;
+            // A failed notification can leave half a JSON frame at the phone.
+            // NUL makes that line invalid even if only its newline was lost.
+            if (offset == 0 && tx_needs_delimiter_ && !NotifyFragment(std::string_view("\0\n", 2)))
+                return;
+            tx_needs_delimiter_ = true;
+            if (!NotifyFragment(payload.substr(offset, length)))
+                return;
+            tx_needs_delimiter_ = offset + length < payload.size();
         }
         if (offset + length < payload.size()) {
             vTaskDelay(pdMS_TO_TICKS(8));
@@ -657,15 +703,27 @@ void BleService::Notify(std::string_view payload) {
     }
 }
 
-void BleService::SendJson(cJSON* envelope) {
-    char* text = cJSON_PrintUnformatted(envelope);
+bool BleService::NotifyFragment(std::string_view bytes) {
+    auto* packet = ble_hs_mbuf_from_flat(bytes.data(), bytes.size());
+    if (packet == nullptr) {
+        ESP_LOGW(kTag, "BLE 通知缓冲不足");
+        return false;
+    }
+    const int rc = ble_gatts_notify_custom(conn_handle_.load(), g_tx_value_handle, packet);
+    if (rc != 0)
+        ESP_LOGW(kTag, "BLE 通知失败: %d", rc);
+    return rc == 0;
+}
+
+void BleService::SendJson(cJSON* envelope, uint32_t generation) {
+    char* text = IsCurrentSession(generation) ? cJSON_PrintUnformatted(envelope) : nullptr;
     cJSON_Delete(envelope);
     if (text != nullptr) {
         // Reuse the terminating byte for the wire delimiter instead of making
         // a second copy of the response just to add a newline.
         const size_t length = std::strlen(text);
         text[length] = '\n';
-        Notify(std::string_view(text, length + 1));
+        Notify(std::string_view(text, length + 1), generation);
         cJSON_free(text);
     }
 }
@@ -675,7 +733,7 @@ void BleService::SendResponse(int id, cJSON* data) {
     cJSON_AddNumberToObject(out, "id", id);
     cJSON_AddBoolToObject(out, "ok", 1);
     cJSON_AddItemToObject(out, "data", data != nullptr ? data : cJSON_CreateObject());
-    SendJson(out);
+    SendJson(out, request_generation_);
 }
 
 void BleService::SendError(int id, int code, const char* message) {
@@ -686,14 +744,14 @@ void BleService::SendError(int id, int code, const char* message) {
     cJSON_AddNumberToObject(error, "code", code);
     cJSON_AddStringToObject(error, "message", message != nullptr ? message : "");
     cJSON_AddItemToObject(out, "error", error);
-    SendJson(out);
+    SendJson(out, request_generation_);
 }
 
-void BleService::SendEvent(const char* event, cJSON* data) {
+void BleService::SendEvent(const char* event, cJSON* data, uint32_t generation) {
     cJSON* out = cJSON_CreateObject();
     cJSON_AddStringToObject(out, "event", event);
     cJSON_AddItemToObject(out, "data", data != nullptr ? data : cJSON_CreateObject());
-    SendJson(out);
+    SendJson(out, generation);
 }
 
 void BleService::HandleLine(const char* line) {
@@ -777,6 +835,8 @@ void BleService::HandleLine(const char* line) {
         HandleVoiceRename(id, data);
     } else if (op == "voice_delete") {
         HandleVoiceDelete(id, data);
+    } else if (op == "voice_operation_status") {
+        HandleVoiceOperationStatus(id, data);
     } else if (op == "voice_record") {
         HandleVoiceRecord(id, data);
     } else if (op == "voice_record_cancel") {
@@ -832,7 +892,15 @@ void BleService::HandleLine(const char* line) {
             SendResponse(id, nullptr);
         }
     } else if (op == "reset_factory") {
-        HandleResetFactory(id);
+        HandleResetFactory(id, data);
+    } else if (op == "reset_status") {
+        if (config_.console == nullptr) {
+            SendError(id, 1011, "恢复出厂服务不可用");
+        } else {
+            cJSON* out = cJSON_CreateObject();
+            config_.console->FactoryResetStatus(out);
+            SendResponse(id, out);
+        }
     } else if (op == "voice_create") {
         SendError(id, 1003, "请通过 voice_upload_begin/chunk/end 上传音频");
     } else {
@@ -861,11 +929,14 @@ void BleService::HandleChat(int id, bool start) {
             SendError(id, 1010, "首次使用引导进行中，请先完成引导");
             return;
         }
-        if (app.GetDeviceState() != kDeviceStateIdle) {
-            SendError(id, 1010, "设备正在对话或连接中");
+        const auto state = app.GetDeviceState();
+        if (Board::GetInstance().IsAudioMaintenanceActive() ||
+            (state != kDeviceStateIdle && state != kDeviceStateConnecting &&
+             state != kDeviceStateListening && state != kDeviceStateSpeaking)) {
+            SendError(id, 1010, "设备当前无法开始对话，请稍后重试");
             return;
         }
-        app.ToggleConversation();
+        app.StartConversation();
     } else {
         app.StopInteraction(true);
     }
@@ -960,6 +1031,10 @@ void BleService::HandleVoiceRename(int id, cJSON* data) {
         SendError(id, 1003, "音色名称不合法");
         return;
     }
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "statusPoll"))) {
+        StartVoiceCommand(id, "rename", voice_id, name);
+        return;
+    }
     VoiceOperation result = voice_tts::RenameManagedVoice(voice_id, name);
     if (result != VoiceOperation::kOk) {
         SendError(id, VoiceErrorCode(result), "重命名失败");
@@ -977,21 +1052,50 @@ void BleService::HandleVoiceDelete(int id, cJSON* data) {
         SendError(id, 1003, "缺少音色 id");
         return;
     }
-    if (voice_id == CurrentVoiceId()) {
-        VoiceOperation select =
-            voice_tts::SelectKnownVoice(voice_tts::kBuiltinVoices[0].id, []() { return false; });
-        if (select != VoiceOperation::kOk) {
-            SendError(id, VoiceErrorCode(select), "无法切回默认音色");
-            return;
-        }
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "statusPoll"))) {
+        StartVoiceCommand(id, "delete", voice_id, {});
+        return;
     }
-    VoiceOperation result = voice_tts::DeleteManagedVoice(voice_id);
+    VoiceOperation result = voice_tts::DeleteManagedVoice(voice_id, true);
     if (result != VoiceOperation::kOk) {
         SendError(id, VoiceErrorCode(result), "删除失败");
         return;
     }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddStringToObject(out, "id", voice_id.c_str());
+    SendResponse(id, out);
+}
+
+void BleService::StartVoiceCommand(int id, const char* command, const std::string& voice_id,
+                                   const std::string& name) {
+    const uint32_t request = VoiceManagement().Command(command, voice_id, name);
+    if (request == 0) {
+        SendError(id, 1010, "声音服务正在处理，请稍后重试");
+        return;
+    }
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "accepted", true);
+    cJSON_AddNumberToObject(out, "request", request);
+    SendResponse(id, out);
+}
+
+void BleService::HandleVoiceOperationStatus(int id, cJSON* data) {
+    const auto* item = cJSON_GetObjectItemCaseSensitive(data, "request");
+    if (!cJSON_IsNumber(item) ||
+        !(item->valuedouble > 0 && item->valuedouble <= static_cast<double>(UINT32_MAX)) ||
+        item->valuedouble != static_cast<uint32_t>(item->valuedouble)) {
+        SendError(id, 1003, "音色操作编号无效");
+        return;
+    }
+    const auto request = static_cast<uint32_t>(item->valuedouble);
+    const char* status = VoiceManagement().OperationStatus(request);
+    if (!status) {
+        SendError(id, 1008, "音色操作结果已失效，请刷新音色列表");
+        return;
+    }
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddNumberToObject(out, "request", request);
+    cJSON_AddStringToObject(out, "status", status);
     SendResponse(id, out);
 }
 
@@ -1011,24 +1115,25 @@ void BleService::HandleVoiceRecord(int id, cJSON* data) {
         SendError(id, 1010, "设备当前无法录音");
         return;
     }
+    const uint32_t request = app.DeviceVoiceEnrollmentRequest();
     // New clients poll the authoritative status and do not need an extra
     // internal-RAM task for the entire cloud operation. Keep events for old clients.
     if (!cJSON_IsTrue(data == nullptr ? nullptr
                                       : cJSON_GetObjectItemCaseSensitive(data, "statusPoll"))) {
-        auto* args = new VoiceWatchArgs{this, name};
-        if (xTaskCreate(
-                [](void* arg) {
-                    VoiceWatchTask(arg);
-                    vTaskDelete(nullptr);
-                },
-                "wzh_ble_voice", 3072, args, 3, nullptr) != pdPASS) {
+        auto* args = new (std::nothrow) VoiceWatchArgs{{this, request_generation_, request}, name};
+        if (!args || xTaskCreate(
+                         [](void* arg) {
+                             VoiceWatchTask(arg);
+                             vTaskDelete(nullptr);
+                         },
+                         "wzh_ble_voice", 3072, args, 3, nullptr) != pdPASS) {
             delete args;
             ESP_LOGW(kTag, "录音状态任务创建失败");
         }
     }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "accepted", 1);
-    cJSON_AddNumberToObject(out, "request", app.DeviceVoiceEnrollmentRequest());
+    cJSON_AddNumberToObject(out, "request", request);
     cJSON_AddStringToObject(out, "name", name.c_str());
     SendResponse(id, out);
 }
@@ -1049,25 +1154,33 @@ void BleService::HandleUploadBegin(int id, cJSON* data) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(upload_mutex_);
-    if (upload_buffer_ != nullptr) {
-        SendError(id, 1010, "已有上传任务进行中");
+    int error = 0;
+    {
+        std::lock_guard lock(session_mutex_);
+        if (!IsCurrentSession(request_generation_))
+            return;
+        if (upload_buffer_ != nullptr) {
+            error = 1010;
+        } else {
+            const size_t size = 1 + name.size() + static_cast<size_t>(bytes);
+            upload_buffer_ =
+                static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (upload_buffer_ == nullptr) {
+                error = 1000;
+            } else {
+                upload_buffer_[0] = static_cast<uint8_t>(name.size());
+                memcpy(upload_buffer_ + 1, name.data(), name.size());
+                upload_size_ = size;
+                upload_total_ = static_cast<size_t>(bytes);
+                upload_offset_ = 0;
+                upload_name_ = std::move(name);
+            }
+        }
+    }
+    if (error != 0) {
+        SendError(id, error, error == 1010 ? "已有上传任务进行中" : "设备内存不足");
         return;
     }
-    size_t size = 1 + name.size() + static_cast<size_t>(bytes);
-    uint8_t* buffer =
-        static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (buffer == nullptr) {
-        SendError(id, 1000, "设备内存不足");
-        return;
-    }
-    buffer[0] = static_cast<uint8_t>(name.size());
-    memcpy(buffer + 1, name.data(), name.size());
-    upload_buffer_ = buffer;
-    upload_size_ = size;
-    upload_total_ = static_cast<size_t>(bytes);
-    upload_offset_ = 0;
-    upload_name_ = name;
 
     cJSON* out = cJSON_CreateObject();
     cJSON_AddNumberToObject(out, "bytes", bytes);
@@ -1089,7 +1202,9 @@ void BleService::HandleUploadChunk(int id, cJSON* data) {
     size_t received = 0, total = 0;
     const char* failure = nullptr;
     {
-        std::lock_guard<std::mutex> lock(upload_mutex_);
+        std::lock_guard lock(session_mutex_);
+        if (!IsCurrentSession(request_generation_))
+            return;
         if (!upload_buffer_) {
             failure = "尚未开始上传";
         } else {
@@ -1121,23 +1236,24 @@ void BleService::HandleUploadChunk(int id, cJSON* data) {
 void BleService::HandleUploadEnd(int id) {
     uint8_t* buffer = nullptr;
     size_t size = 0;
+    const char* failure = nullptr;
     {
-        std::lock_guard<std::mutex> lock(upload_mutex_);
+        std::lock_guard lock(session_mutex_);
+        if (!IsCurrentSession(request_generation_))
+            return;
         if (upload_buffer_ == nullptr) {
-            SendError(id, 1003, "尚未开始上传");
-            return;
+            failure = "尚未开始上传";
+        } else if (upload_offset_ != upload_total_) {
+            failure = "音频数据不完整";
+        } else {
+            buffer = std::exchange(upload_buffer_, nullptr);
+            size = upload_size_;
+            ReleaseUpload();
         }
-        if (upload_offset_ != upload_total_) {
-            SendError(id, 1003, "音频数据不完整");
-            return;
-        }
-        buffer = upload_buffer_;
-        size = upload_size_;
-        upload_buffer_ = nullptr;
-        upload_size_ = 0;
-        upload_total_ = 0;
-        upload_offset_ = 0;
-        upload_name_.clear();
+    }
+    if (failure) {
+        SendError(id, 1003, failure);
+        return;
     }
 
     const uint32_t request = VoiceManagement().Upload(buffer, size);
@@ -1153,7 +1269,12 @@ void BleService::HandleUploadEnd(int id) {
 }
 
 void BleService::HandleUploadCancel(int id) {
-    ReleaseUpload();
+    {
+        std::lock_guard lock(session_mutex_);
+        if (!IsCurrentSession(request_generation_))
+            return;
+        ReleaseUpload();
+    }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "cancelled", 1);
     SendResponse(id, out);
@@ -1228,7 +1349,25 @@ void BleService::HandleWifiStatus(int id) {
     cJSON_AddStringToObject(out, "band", BandText(channel).c_str());
     cJSON_AddStringToObject(out, "signal", SignalText(rssi));
     cJSON_AddNumberToObject(out, "bars", SignalBars(rssi));
+    WifiResult result;
+    {
+        std::lock_guard lock(session_mutex_);
+        result = wifi_result_;
+    }
+    if (result.request != 0)
+        cJSON_AddItemToObject(out, "result", BuildWifiResult(result));
     SendResponse(id, out);
+}
+
+cJSON* BleService::BuildWifiResult(const WifiResult& result) {
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddNumberToObject(out, "request", result.request);
+    cJSON_AddStringToObject(out, "state", result.connected ? "connected" : "failed");
+    cJSON_AddStringToObject(out, "transport", result.cellular ? "cellular" : "wifi");
+    cJSON_AddStringToObject(out, "ssid", result.ssid.c_str());
+    if (!result.message.empty())
+        cJSON_AddStringToObject(out, "message", result.message.c_str());
+    return out;
 }
 
 void BleService::HandleWifiConnect(int id, cJSON* data) {
@@ -1252,8 +1391,9 @@ void BleService::StartNetworkConnect(int id, std::string ssid, std::string passw
         return;
     }
     auto* args = new (std::nothrow)
-        WifiConnectArgs{this, ssid, std::move(password), request_generation_, cellular};
-    if (!args || xTaskCreate(WifiConnectTask, "wzh_ble_wifi", 5120, args, 3, nullptr) != pdPASS) {
+        WifiConnectArgs{this, ssid, std::move(password), request_generation_, id, cellular};
+    TaskHandle_t task = nullptr;
+    if (!args || xTaskCreate(WifiConnectTask, "wzh_ble_wifi", 5120, args, 3, &task) != pdPASS) {
         delete args;
         wifi_connecting_.store(false);
         SendError(id, 1010, "设备内存不足，无法开始连接");
@@ -1262,12 +1402,16 @@ void BleService::StartNetworkConnect(int id, std::string ssid, std::string passw
 
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "accepted", 1);
+    cJSON_AddNumberToObject(out, "request", id);
     cJSON_AddStringToObject(out, "transport", cellular ? "cellular" : "wifi");
     cJSON_AddStringToObject(out, "ssid", ssid.c_str());
     SendResponse(id, out);
+    // A trial can finish immediately when 4G is already available. Give the
+    // phone its request number before emitting the result.
+    xTaskNotifyGive(task);
 }
 
-void BleService::HandleResetFactory(int id) {
+void BleService::HandleResetFactory(int id, cJSON* data) {
     if (wifi_connecting_.load()) {
         SendError(id, 1010, "正在连接网络，请稍后重试");
         return;
@@ -1278,7 +1422,8 @@ void BleService::HandleResetFactory(int id) {
     }
     std::string code;
     std::string message;
-    if (!config_.console->StartFactoryReset(code, message)) {
+    uint32_t request = 0;
+    if (!config_.console->StartFactoryReset(code, message, &request)) {
         int mapped = 1011;
         if (code == "NET_OFFLINE")
             mapped = 1005;
@@ -1289,16 +1434,23 @@ void BleService::HandleResetFactory(int id) {
         SendError(id, mapped, message.empty() ? "恢复出厂失败" : message.c_str());
         return;
     }
-    if (xTaskCreate(
-            [](void* arg) {
-                ResetWatchTask(arg);
-                vTaskDelete(nullptr);
-            },
-            "wzh_ble_reset", 4096, this, 3, nullptr) != pdPASS) {
-        ESP_LOGW(kTag, "恢复出厂状态任务创建失败");
+    const bool status_poll = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "statusPoll"));
+    if (!status_poll) {
+        auto* args = new (std::nothrow) SessionWatchArgs{this, request_generation_, request};
+        if (!args || xTaskCreate(
+                         [](void* arg) {
+                             ResetWatchTask(arg);
+                             vTaskDelete(nullptr);
+                         },
+                         "wzh_ble_reset", 4096, args, 3, nullptr) != pdPASS) {
+            delete args;
+            ESP_LOGW(kTag, "恢复出厂状态任务创建失败");
+        }
     }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "accepted", 1);
+    cJSON_AddBoolToObject(out, "statusPoll", status_poll);
+    cJSON_AddNumberToObject(out, "request", request);
     SendResponse(id, out);
 }
 
@@ -1403,12 +1555,15 @@ cJSON* BleService::BuildStatusObject() {
         cJSON_AddNullToObject(status, "battery");
     cJSON_AddBoolToObject(status, "charging", charging);
 
-    double temperature = 0;
     cJSON* temperature_item = cJSON_GetObjectItem(status, "temperature_c");
-    if (cJSON_IsNumber(temperature_item))
-        temperature = temperature_item->valuedouble;
-    cJSON_AddNumberToObject(status, "temp", temperature);
-    cJSON_AddStringToObject(status, "tempState", temperature >= 55 ? "偏高" : "正常");
+    if (cJSON_IsNumber(temperature_item)) {
+        const double temperature = temperature_item->valuedouble;
+        cJSON_AddNumberToObject(status, "temp", temperature);
+        cJSON_AddStringToObject(status, "tempState", temperature >= 55 ? "偏高" : "正常");
+    } else {
+        cJSON_AddNullToObject(status, "temp");
+        cJSON_AddStringToObject(status, "tempState", "未获取");
+    }
 
     int volume = 0;
     cJSON* audio = cJSON_GetObjectItem(status, "audio");
@@ -1545,6 +1700,7 @@ bool BleService::ResolveVoice(cJSON* data, std::string& id, std::string& name) {
 }
 
 void BleService::WifiConnectTask(void* arg) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     {
         std::unique_ptr<WifiConnectArgs> job(static_cast<WifiConnectArgs*>(arg));
         auto* self = job->service;
@@ -1565,62 +1721,65 @@ void BleService::WifiConnectTask(void* arg) {
             }
         }
         std::fill(job->password.begin(), job->password.end(), '\0');
-        self->wifi_connecting_.store(false);
-        if (self->rx_generation_.load() == job->generation) {
-            cJSON* result = cJSON_CreateObject();
-            cJSON_AddStringToObject(result, "state", saved ? "connected" : "failed");
-            cJSON_AddStringToObject(result, "transport", job->cellular ? "cellular" : "wifi");
-            cJSON_AddStringToObject(result, "ssid", job->ssid.c_str());
-            if (error) {
-                cJSON_AddStringToObject(result, "message", error);
-            } else if (!saved) {
-                const char* message = "无法开始连接，请稍后重试";
-                switch (failure) {
-                    case WifiTrialFailure::Authentication:
-                        message = "Wi-Fi 认证失败或握手超时，请确认密码并靠近路由器";
-                        break;
-                    case WifiTrialFailure::Dhcp:
-                        message = "已连接到路由器，获取 IP 地址超时";
-                        break;
-                    case WifiTrialFailure::Association:
-                        message = "未能连接到路由器，请确认网络可用并重试";
-                        break;
-                    case WifiTrialFailure::Save:
-                        message = "已连接 Wi-Fi，保存网络失败，请重试";
-                        break;
-                    default:
-                        break;
-                }
-                cJSON_AddStringToObject(result, "message", message);
+        if (!saved && !error) {
+            switch (failure) {
+                case WifiTrialFailure::Authentication:
+                    error = "Wi-Fi 认证失败或握手超时，请确认密码并靠近路由器";
+                    break;
+                case WifiTrialFailure::Dhcp:
+                    error = "已连接到路由器，获取 IP 地址超时";
+                    break;
+                case WifiTrialFailure::Association:
+                    error = "未能连接到路由器，请确认网络可用并重试";
+                    break;
+                case WifiTrialFailure::Save:
+                    error = "已连接 Wi-Fi，保存网络失败，请重试";
+                    break;
+                default:
+                    error = "无法开始连接，请稍后重试";
+                    break;
             }
-            self->SendEvent("wifi_state", result);
         }
+        const WifiResult result{job->request, saved, job->cellular, std::move(job->ssid),
+                                error ? error : ""};
+        {
+            std::lock_guard lock(self->session_mutex_);
+            if (self->IsCurrentSession(job->generation))
+                self->wifi_result_ = result;
+        }
+        self->wifi_connecting_.store(false);
+        if (self->IsCurrentSession(job->generation))
+            self->SendEvent("wifi_state", BuildWifiResult(result), job->generation);
     }
     vTaskDelete(nullptr);
 }
 
 void BleService::VoiceWatchTask(void* arg) {
-    auto* args = static_cast<VoiceWatchArgs*>(arg);
-    auto* self = args->service;
-    std::string name = args->name;
-    delete args;
+    const std::unique_ptr<VoiceWatchArgs> args(static_cast<VoiceWatchArgs*>(arg));
+    const auto [self, generation, request] = args->session;
+    auto& app = Application::GetInstance();
     std::string last;
     for (int i = 0; i < 240; ++i) {
         vTaskDelay(pdMS_TO_TICKS(500));
-        if (!self->started_.load())
+        if (!self->IsCurrentSession(generation) || request != app.DeviceVoiceEnrollmentRequest())
             return;
-        std::string status = Application::GetInstance().DeviceVoiceEnrollmentStatus();
+        std::string status = app.DeviceVoiceEnrollmentStatus();
         if (status != last) {
             last = status;
             cJSON* data = cJSON_CreateObject();
             cJSON_AddStringToObject(data, "status", status.c_str());
-            cJSON_AddStringToObject(data, "name", name.c_str());
+            cJSON_AddNumberToObject(data, "request", request);
+            cJSON_AddStringToObject(data, "name", args->name.c_str());
             if (status == "failed") {
-                const char* reason = Application::GetInstance().DeviceVoiceEnrollmentFailure();
+                const char* reason = app.DeviceVoiceEnrollmentFailure();
                 if (reason != nullptr && reason[0] != '\0')
                     cJSON_AddStringToObject(data, "reason", reason);
             }
-            self->SendEvent("voice_record", data);
+            if (request != app.DeviceVoiceEnrollmentRequest()) {
+                cJSON_Delete(data);
+                return;
+            }
+            self->SendEvent("voice_record", data, generation);
         }
         if (status == "success" || status == "failed" || status == "cancelled") {
             return;
@@ -1629,38 +1788,29 @@ void BleService::VoiceWatchTask(void* arg) {
 }
 
 void BleService::ResetWatchTask(void* arg) {
-    auto* self = static_cast<BleService*>(arg);
+    const auto* args = static_cast<SessionWatchArgs*>(arg);
+    const auto [self, generation, request] = *args;
+    delete args;
     std::string last;
-    for (int i = 0; i < 240; ++i) {
-        if (!self->started_.load() || self->config_.console == nullptr)
-            return;
-        cJSON* status = cJSON_CreateObject();
-        self->config_.console->FactoryResetStatus(status);
-        std::string phase = JsonString(status, "phase");
-        if (phase != last) {
-            last = phase;
-            cJSON* data = cJSON_CreateObject();
-            cJSON* phase_item = cJSON_GetObjectItem(status, "phase");
-            cJSON* current_item = cJSON_GetObjectItem(status, "current");
-            cJSON* total_item = cJSON_GetObjectItem(status, "total");
-            cJSON* error_item = cJSON_GetObjectItem(status, "error");
-            if (phase_item != nullptr) {
-                cJSON_AddItemToObject(data, "phase", cJSON_Duplicate(phase_item, 1));
+    int last_current = -1, last_total = -1;
+    while (self->IsCurrentSession(generation) && self->config_.console != nullptr) {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> status(cJSON_CreateObject(), cJSON_Delete);
+        if (status) {
+            self->config_.console->FactoryResetStatus(status.get());
+            if (cJSON_GetNumberValue(cJSON_GetObjectItem(status.get(), "request")) != request)
+                return;
+            const std::string phase = JsonString(status.get(), "phase");
+            const int current = JsonInt(status.get(), "current", 0);
+            const int total = JsonInt(status.get(), "total", 0);
+            if (phase != last || current != last_current || total != last_total) {
+                last = phase;
+                last_current = current;
+                last_total = total;
+                self->SendEvent("reset", status.release(), generation);
             }
-            if (current_item != nullptr) {
-                cJSON_AddItemToObject(data, "current", cJSON_Duplicate(current_item, 1));
-            }
-            if (total_item != nullptr) {
-                cJSON_AddItemToObject(data, "total", cJSON_Duplicate(total_item, 1));
-            }
-            if (error_item != nullptr) {
-                cJSON_AddItemToObject(data, "error", cJSON_Duplicate(error_item, 1));
-            }
-            self->SendEvent("reset", data);
+            if (phase == "failed" || phase == "rebooting")
+                return;
         }
-        cJSON_Delete(status);
-        if (phase == "failed" || phase == "rebooting")
-            return;
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 }

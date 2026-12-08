@@ -59,12 +59,17 @@ int main(){
  assert(voice_tts::SaveAliVoice("other") && voice_tts::LoadPreviousAliVoice()=="newvoice");
  assert(!voice_tts::ForgetPreviousAliVoice("other"));
  assert(voice_tts::ForgetPreviousAliVoice("newvoice") && voice_tts::LoadPreviousAliVoice().empty());
+ assert(voice_tts::SaveAliVoiceSelection("selected", "prior"));
+ assert(voice_tts::LoadAliVoice()=="selected"&&voice_tts::LoadPreviousAliVoice()=="prior");
+ fail_commit=true;assert(!voice_tts::SaveAliVoiceSelection("fallback", "prior"));fail_commit=false;
+ assert(voice_tts::LoadAliVoice()=="selected"&&voice_tts::LoadPreviousAliVoice()=="prior");
  assert(voice_tts::SaveAliKey("keep-key"));
  assert(voice_tts::ClearAliVoiceSelection());
  assert(voice_tts::LoadAliVoice().empty()&&voice_tts::LoadPreviousAliVoice().empty());
  assert(voice_tts::LoadAliKey()=="keep-key"&&stored.count("ali_voice")==0);
  stored["ali_pair"]={'b','a','d'};assert(voice_tts::LoadAliVoice().empty());
  assert(!voice_tts::SaveAliVoice("must-not-overwrite-corrupt"));
+ assert(!voice_tts::SaveAliVoiceSelection("must-not-overwrite-corrupt", ""));
  assert(stored["ali_pair"].size()==3);
 }
 ''')
